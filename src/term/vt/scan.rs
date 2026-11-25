@@ -229,22 +229,35 @@ impl Scanner {
         self.state = State::Ground;
         f(Seq::EscChar(']'));
       }
+      // A DCS reply comes in one burst: one that stalls was Alt+P and
+      // the keys typed after it.
+      State::Dcs | State::DcsEsc if self.mode == ScanMode::Input => {
+        let mut keys = std::mem::take(&mut self.body);
+        if matches!(self.state, State::DcsEsc) {
+          keys.push(0x1B);
+        }
+        self.state = State::Ground;
+        f(Seq::EscChar('P'));
+        self.feed(&keys, &mut f);
+      }
       _ => (),
     }
   }
 
   /// True while a lone ESC (or an `ESC _` / `ESC P` / `ESC ]` that may yet
-  /// become a reply) is waiting to see whether more bytes follow.
+  /// become a reply, or a DCS reply not finished) is waiting to see
+  /// whether more bytes follow.
   #[cfg_attr(windows, allow(dead_code))]
   pub fn esc_pending(&self) -> bool {
-    matches!(
-      self.state,
+    match self.state {
       State::Esc
-        | State::MaybeApc
-        | State::MaybeDcs
-        | State::MaybeDecrpss
-        | State::MaybeOsc
-    )
+      | State::MaybeApc
+      | State::MaybeDcs
+      | State::MaybeDecrpss
+      | State::MaybeOsc => true,
+      State::Dcs | State::DcsEsc => self.mode == ScanMode::Input,
+      _ => false,
+    }
   }
 
   /// An `ESC P` and the digit after it that turned out to be Alt+P and
@@ -919,6 +932,32 @@ mod tests {
       })
     });
     assert_eq!(items, vec![Item::EscChar('P'), Item::Text("1".into())]);
+    // A DCS that stalls was Alt+P and what was typed after it, given back
+    // when the read ends.
+    for (typed, keys) in [
+      (&b"\x1bP1$x"[..], vec![Item::Text("1$x".into())]),
+      (
+        b"\x1bP>a\x1b",
+        vec![Item::Text(">a".into()), Item::Ctl(0x1B)],
+      ),
+    ] {
+      let mut scanner = Scanner::new(ScanMode::Input);
+      let mut items = collect(&mut scanner, &[typed]);
+      assert!(items.is_empty() && scanner.esc_pending(), "{typed:?}");
+      while scanner.esc_pending() {
+        scanner.flush(|seq| {
+          items.push(match seq {
+            Seq::EscChar(c) => Item::EscChar(c),
+            Seq::Text(t) => Item::Text(t.to_string()),
+            Seq::Ctl(b) => Item::Ctl(b),
+            _ => unreachable!(),
+          })
+        });
+      }
+      let want: Vec<Item> =
+        [Item::EscChar('P')].into_iter().chain(keys).collect();
+      assert_eq!(items, want, "{typed:?}");
+    }
     assert_eq!(
       scan_input(&[b"\x1bP>|kitty 0.40\x1b\\"]),
       vec![Item::Dcs(b">|kitty 0.40".to_vec())]
