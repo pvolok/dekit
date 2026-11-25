@@ -65,7 +65,7 @@ impl Painter {
   pub fn reset(out: &mut Vec<u8>, caps: &TermCaps) {
     out.extend_from_slice(emit::SGR_RESET.as_bytes());
     emit::dec_set(out, emit::DecMode::ShowCursor);
-    emit::cursor_style(out, CursorStyle::default());
+    emit::cursor_style(out, CursorStyle::Default, caps.cursor_reset);
     emit::osc_link(out, None);
     if caps.kitty.graphics.is_some() {
       emit::kitty_graphics(out, "a=d,d=A,q=2", b"");
@@ -332,7 +332,7 @@ impl Painter {
       self.pos = Some(pos);
     }
     if self.cursor_style != Some(frame.cursor_style) {
-      emit::cursor_style(out, frame.cursor_style);
+      emit::cursor_style(out, frame.cursor_style, self.caps.cursor_reset);
       self.cursor_style = Some(frame.cursor_style);
     }
   }
@@ -469,6 +469,29 @@ mod tests {
     let out = paint(&mut painter, &frame(replaced));
     let s = String::from_utf8_lossy(&out);
     assert!(s.contains("\x1b[1;1H\u{6d4b}"), "{s:?}");
+  }
+
+  #[test]
+  fn default_cursor_style_is_the_terminals_own() {
+    let caps = TermCaps {
+      cursor_reset: 2,
+      ..TermCaps::full().without(Feature::Sync)
+    };
+    let mut out = Vec::new();
+    Painter::reset(&mut out, &caps);
+    assert!(
+      String::from_utf8_lossy(&out).contains("\x1b[2 q"),
+      "{out:?}"
+    );
+    let mut painter = Painter::new(caps);
+    let s = String::from_utf8(paint(&mut painter, &frame_of("a"))).unwrap();
+    assert!(s.contains("\x1b[2 q") && !s.contains("\x1b[0 q"), "{s:?}");
+    let s =
+      String::from_utf8(paint(&mut painter, &frame_of("a\x1b[5 q"))).unwrap();
+    assert!(s.ends_with("\x1b[5 q"), "{s:?}");
+    let s =
+      String::from_utf8(paint(&mut painter, &frame_of("a\x1b[0 q"))).unwrap();
+    assert!(s.ends_with("\x1b[2 q"), "{s:?}");
   }
 
   #[test]

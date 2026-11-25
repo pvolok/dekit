@@ -85,9 +85,15 @@ pub fn cup(out: &mut Vec<u8>, row: u16, col: u16) {
   out.push(b'H');
 }
 
-pub fn cursor_style(out: &mut Vec<u8>, style: CursorStyle) {
+/// DECSCUSR. `Default` is written as `reset`, the parameter that gives
+/// the terminal back its own cursor (`TermCaps::cursor_reset`).
+pub fn cursor_style(out: &mut Vec<u8>, style: CursorStyle, reset: u8) {
+  let ps = match style {
+    CursorStyle::Default => reset,
+    style => style as u8,
+  };
   out.extend_from_slice(b"\x1b[");
-  num(out, style as i64);
+  num(out, ps as i64);
   out.extend_from_slice(b" q");
 }
 
@@ -1187,8 +1193,12 @@ mod tests {
     assert_eq!(out, b"\x1b[1;1H");
 
     out.clear();
-    cursor_style(&mut out, CursorStyle::BlinkingBar);
+    cursor_style(&mut out, CursorStyle::BlinkingBar, 2);
     assert_eq!(out, b"\x1b[5 q");
+
+    out.clear();
+    cursor_style(&mut out, CursorStyle::Default, 2);
+    assert_eq!(out, b"\x1b[2 q");
 
     out.clear();
     kitty_push(&mut out, 15);

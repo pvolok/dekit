@@ -18,7 +18,9 @@ use crate::protocol::caps::{
 use crate::term::modes::{KITTY_ALL_FLAGS, KITTY_TEXT};
 use crate::{
   error::ResultLogger,
-  term::{Geometry, Rgb, Size, TermEvent, color::ColorDepth, vt::emit},
+  term::{
+    CursorStyle, Geometry, Rgb, Size, TermEvent, color::ColorDepth, vt::emit,
+  },
 };
 
 use self::{
@@ -89,6 +91,8 @@ struct Probe {
   terminal: Option<String>,
   /// OSC 11's answer: the default background color.
   background: Option<Rgb>,
+  /// DECRQSS's answer for DECSCUSR: the cursor style dekit started in.
+  cursor_style: Option<u8>,
 }
 
 impl TermDriver {
@@ -405,6 +409,8 @@ impl TermDriver {
         if let Some(name) = body.strip_prefix(b">|") {
           self.probe.terminal =
             Some(String::from_utf8_lossy(name).into_owned());
+        } else if let Some(ps) = reported_cursor_style(body) {
+          self.probe.cursor_style = Some(ps);
         }
       }
       InternalTermEvent::BackgroundColor(rgb) => {
@@ -641,6 +647,10 @@ fn write_probes(seq: &mut Vec<u8>) {
     seq.extend_from_slice(b"\x1b[>0q");
     // Synchronized output.
     seq.extend_from_slice(b"\x1b[?2026$p");
+    // The cursor style (DECRQSS for DECSCUSR), to give it back at exit.
+    // A terminal that prints it instead has it painted over by the first
+    // frame.
+    seq.extend_from_slice(b"\x1bP$q q\x1b\\");
     // Cell and text area size in pixels.
     seq.extend_from_slice(b"\x1b[16t\x1b[14t");
     // Kitty graphics: a 1x1 RGB query image.
@@ -821,6 +831,29 @@ fn caps_from_probe(probe: &Probe, env: &Env) -> TermCaps {
       .background
       .map(background_of)
       .or_else(|| background_of_colorfgbg(&env.colorfgbg)),
+    cursor_reset: cursor_reset(probe.cursor_style, env),
+  }
+}
+
+/// The DECSCUSR parameter in a DECRQSS answer (`DCS 1 $ r Ps SP q ST`).
+fn reported_cursor_style(body: &[u8]) -> Option<u8> {
+  match body {
+    [b'1', b'$', b'r', ps @ b'0'..=b'6', b' ', b'q'] => Some(ps - b'0'),
+    _ => None,
+  }
+}
+
+/// The DECSCUSR parameter that puts the cursor back as it was. A shape
+/// the terminal reported is restored as is. Otherwise `0`, which most
+/// terminals take as their configured cursor: kitty and mintty report a
+/// blinking block (1) for that, and where 0 is a blinking block it is
+/// the same as 1. rxvt does not answer, and 0 is a blinking block there,
+/// so it gets its compiled default, a steady block.
+fn cursor_reset(reported: Option<u8>, env: &Env) -> u8 {
+  match reported {
+    Some(ps @ 2..=6) => ps,
+    None if env.term.starts_with("rxvt") => 2,
+    _ => 0,
   }
 }
 
@@ -851,6 +884,9 @@ impl Drop for TermDriver {
 
     // Save/Restore does not work on tmux. So we just show cursor.
     emit::dec_set(&mut seq, emit::DecMode::ShowCursor);
+    // Whatever style was painted last (it may be painted by the runner,
+    // out of sight here), the cursor goes back as it was.
+    emit::cursor_style(&mut seq, CursorStyle::Default, self.caps.cursor_reset);
     seq.extend_from_slice(emit::RESTORE_CURSOR.as_bytes());
 
     self.stdout.write_all(&seq).log_ignore();
@@ -903,6 +939,7 @@ mod tests {
       da1: Some(vec![62, 4, 22]),
       terminal: Some("kitty(0.40.0)".to_string()),
       background: Some(Rgb(0xff, 0xff, 0xff)),
+      cursor_style: Some(6),
     };
     let caps = caps_from_probe(&probe, &env("xterm-kitty", ""));
     assert_eq!(
@@ -918,6 +955,7 @@ mod tests {
     );
     assert_eq!(caps.widths, WidthPolicy::agreed());
     assert_eq!(caps.background, Some(Background::Light));
+    assert_eq!(caps.cursor_reset, 6);
 
     // A terminal that answered nothing: safe assumptions.
     let silent = Probe::default();
@@ -976,6 +1014,36 @@ mod tests {
     assert_eq!(of(&probe(None), &env("15;0")), dark);
     assert_eq!(of(&probe(None), &env("default;default")), None);
     assert_eq!(of(&probe(None), &env("")), None);
+  }
+
+  #[test]
+  fn cursor_reset_restores_the_reported_style() {
+    let xterm = env("xterm-256color", "");
+    let rxvt = env("rxvt-unicode-256color", "");
+    // A shape the terminal reported is put back as is.
+    assert_eq!(cursor_reset(Some(2), &xterm), 2);
+    assert_eq!(cursor_reset(Some(5), &xterm), 5);
+    // A blinking block is the default where 0 means the configured
+    // cursor (kitty, mintty), and the same as 0 elsewhere.
+    assert_eq!(cursor_reset(Some(1), &xterm), 0);
+    assert_eq!(cursor_reset(Some(0), &xterm), 0);
+    assert_eq!(cursor_reset(None, &xterm), 0);
+    // rxvt does not answer: its compiled default, a steady block. A
+    // terminal that answers is not rxvt, whatever TERM says.
+    assert_eq!(cursor_reset(None, &rxvt), 2);
+    assert_eq!(cursor_reset(Some(4), &rxvt), 4);
+    assert_eq!(cursor_reset(Some(1), &rxvt), 0);
+  }
+
+  #[test]
+  fn reported_cursor_style_takes_only_a_valid_answer() {
+    assert_eq!(reported_cursor_style(b"1$r2 q"), Some(2));
+    assert_eq!(reported_cursor_style(b"1$r0 q"), Some(0));
+    assert_eq!(reported_cursor_style(b"1$r7 q"), None);
+    assert_eq!(reported_cursor_style(b"0$r"), None);
+    // tmux's answer has a stray ` q` before the parameter.
+    assert_eq!(reported_cursor_style(b"1$r q0 q"), None);
+    assert_eq!(reported_cursor_style(b">|kitty"), None);
   }
 
   #[test]

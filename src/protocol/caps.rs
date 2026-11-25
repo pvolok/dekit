@@ -26,6 +26,11 @@ pub struct TermCaps {
   /// `tui.theme: auto` follows it.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub background: Option<Background>,
+  /// The DECSCUSR parameter that gives the terminal back its own cursor,
+  /// what `CursorStyle::Default` is painted as. `0` means the configured
+  /// cursor on most terminals but a blinking block on xterm and rxvt, so
+  /// the client asks the terminal for its style instead.
+  pub cursor_reset: u8,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -256,6 +261,7 @@ impl Default for TermCaps {
       kitty: KittyCaps::default(),
       widths: WidthPolicy::default(),
       background: None,
+      cursor_reset: 0,
     }
   }
 }
@@ -276,6 +282,7 @@ impl TermCaps {
       },
       widths: WidthPolicy::agreed(),
       background: None,
+      cursor_reset: 0,
     }
   }
 
@@ -305,6 +312,7 @@ mod tests {
     assert_eq!(partial.features, TermCaps::default().features);
     assert_eq!(partial.widths, WidthPolicy::default());
     assert_eq!(partial.background, None);
+    assert_eq!(partial.cursor_reset, 0);
     let light = TermCaps {
       background: Some(Background::Light),
       ..TermCaps::default()

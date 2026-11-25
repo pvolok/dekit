@@ -71,6 +71,9 @@ enum State {
   MaybeApc,
   /// Input mode: `ESC P` seen; a DCS reply if its first byte fits.
   MaybeDcs,
+  /// Input mode: `ESC P 0` or `ESC P 1` seen (the digit in the body); a
+  /// DECRQSS reply if `$` follows.
+  MaybeDecrpss,
   /// Input mode: `ESC ]` seen; an OSC reply if a digit follows.
   MaybeOsc,
 }
@@ -178,6 +181,10 @@ impl Scanner {
       }
       State::MaybeApc => out.extend_from_slice(b"\x1b_"),
       State::MaybeDcs => out.extend_from_slice(b"\x1bP"),
+      State::MaybeDecrpss => {
+        out.extend_from_slice(b"\x1bP");
+        out.extend_from_slice(&self.body);
+      }
       State::MaybeOsc => out.extend_from_slice(b"\x1b]"),
       State::Skip => {
         out.extend_from_slice(b"\x1bX");
@@ -214,6 +221,10 @@ impl Scanner {
         self.state = State::Ground;
         f(Seq::EscChar('P'));
       }
+      State::MaybeDecrpss => {
+        self.state = State::Ground;
+        self.alt_p_digit(&mut f);
+      }
       State::MaybeOsc => {
         self.state = State::Ground;
         f(Seq::EscChar(']'));
@@ -228,8 +239,21 @@ impl Scanner {
   pub fn esc_pending(&self) -> bool {
     matches!(
       self.state,
-      State::Esc | State::MaybeApc | State::MaybeDcs | State::MaybeOsc
+      State::Esc
+        | State::MaybeApc
+        | State::MaybeDcs
+        | State::MaybeDecrpss
+        | State::MaybeOsc
     )
+  }
+
+  /// An `ESC P` and the digit after it that turned out to be Alt+P and
+  /// the digit typed.
+  fn alt_p_digit<F: for<'a> FnMut(Seq<'a>)>(&mut self, f: &mut F) {
+    f(Seq::EscChar('P'));
+    let digit = [self.body[0]];
+    self.body.clear();
+    f(Seq::Text(std::str::from_utf8(&digit).unwrap_or("")));
   }
 
   pub fn feed<F: for<'a> FnMut(Seq<'a>)>(&mut self, input: &[u8], mut f: F) {
@@ -560,14 +584,28 @@ impl Scanner {
           }
         }
         State::MaybeDcs => {
-          // The only DCS a terminal sends unasked-for here is XTVERSION's
-          // `DCS > | name ST`.
+          // The DCS answers the probe gets: XTVERSION's `DCS > | name ST`
+          // and DECRQSS's `DCS 1 $ r ... ST` (`DCS 0 $ r ST` when unknown).
           if b == b'>' {
             self.body.clear();
             self.state = State::Dcs;
+          } else if matches!(b, b'0' | b'1') {
+            self.body.clear();
+            self.body.push(b);
+            self.state = State::MaybeDecrpss;
+            i += 1;
           } else {
             self.state = State::Ground;
             f(Seq::EscChar('P'));
+          }
+        }
+        State::MaybeDecrpss => {
+          if b == b'$' {
+            self.state = State::Dcs;
+          } else {
+            // Alt+P and a digit after all; the byte is reprocessed.
+            self.state = State::Ground;
+            self.alt_p_digit(&mut f);
           }
         }
         State::MaybeOsc => {
@@ -853,19 +891,45 @@ mod tests {
       scan_input(&[b"\x1b_Gi=31;OK\x1b\\"]),
       vec![Item::Apc(b"Gi=31;OK".to_vec())]
     );
-    // ESC P likewise: only XTVERSION's reply (`DCS > | ...`) is a DCS;
-    // Alt+P followed by anything else is a chord.
+    // ESC P likewise: only XTVERSION's (`DCS > | ...`) and DECRQSS's
+    // (`DCS 1 $ r ...`) replies are a DCS; Alt+P followed by anything
+    // else is a chord.
     assert_eq!(
       scan_input(&[b"\x1bPx"]),
       vec![Item::EscChar('P'), Item::Text("x".into())]
     );
     assert_eq!(
-      scan_input(&[b"\x1bP1"]),
-      vec![Item::EscChar('P'), Item::Text("1".into())]
+      scan_input(&[b"\x1bP1x"]),
+      vec![
+        Item::EscChar('P'),
+        Item::Text("1".into()),
+        Item::Text("x".into())
+      ]
     );
+    // A digit is held until `$` would follow; a read that ends there is
+    // Alt+P and the digit.
+    let mut scanner = Scanner::new(ScanMode::Input);
+    let mut items = collect(&mut scanner, &[b"\x1bP1"]);
+    assert!(items.is_empty() && scanner.esc_pending());
+    scanner.flush(|seq| {
+      items.push(match seq {
+        Seq::EscChar(c) => Item::EscChar(c),
+        Seq::Text(t) => Item::Text(t.to_string()),
+        _ => unreachable!(),
+      })
+    });
+    assert_eq!(items, vec![Item::EscChar('P'), Item::Text("1".into())]);
     assert_eq!(
       scan_input(&[b"\x1bP>|kitty 0.40\x1b\\"]),
       vec![Item::Dcs(b">|kitty 0.40".to_vec())]
+    );
+    assert_eq!(
+      scan_input(&[b"\x1bP1", b"$r2 q\x1b\\"]),
+      vec![Item::Dcs(b"1$r2 q".to_vec())]
+    );
+    assert_eq!(
+      scan_input(&[b"\x1bP0$r\x1b\\"]),
+      vec![Item::Dcs(b"0$r".to_vec())]
     );
     // ESC ] too: an OSC reply starts with its number.
     assert_eq!(

@@ -55,6 +55,7 @@ painted as a true-color terminal with `italic`, `strikethrough`, and
 - `features`: a list of names. A feature listed is drawn and one not listed is not; a name the runner does not know is dropped. The names: `italic` (SGR 3), `strikethrough` (SGR 9), `underline-styles` (SGR 4:2 to 4:5), `underline-colors` (SGR 58), `hyperlinks` (OSC 8), `sync` (mode 2026, paints wrapped so they show at once), `focus` (mode 1004, focus events arrive), `sixel`.
 - `kitty`: `{keyboard, graphics?}`: the kitty keyboard protocol flags the terminal accepted, and when it speaks the graphics protocol, a list of what of it works beyond placing images: `placeholders` (Unicode placeholders) and `animation` (frames and controls).
 - `widths`: `{vs16_wide, zwj_joins, flags_wide}`: whether the terminal shows an emoji with VS16, a ZWJ sequence, and a pair of regional indicators as two columns, each `true`, `false`, or left out when not measured. Cells not known to agree are addressed explicitly, which is safe on any terminal.
+- `cursor_reset`: the DECSCUSR parameter (`CSI Ps SP q`) that gives the terminal back its own cursor style, sent wherever the session shows the default style. Defaults to `0`.
 
 ## Client events
 

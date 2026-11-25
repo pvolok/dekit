@@ -779,7 +779,7 @@ mod tests {
       // `atch2`: the terminal's capabilities and cell size.
       (
         "attach",
-        r#"{"caps":{"colors":"true-color","features":["italic","strikethrough","underline-styles","underline-colors","hyperlinks","sync","focus"],"kitty":{"graphics":["placeholders","animation"],"keyboard":31},"widths":{"flags_wide":true,"vs16_wide":true,"zwj_joins":true}},"cell_height":20,"cell_width":10,"height":24,"target":"web/dev","width":80}"#,
+        r#"{"caps":{"colors":"true-color","cursor_reset":0,"features":["italic","strikethrough","underline-styles","underline-colors","hyperlinks","sync","focus"],"kitty":{"graphics":["placeholders","animation"],"keyboard":31},"widths":{"flags_wide":true,"vs16_wide":true,"zwj_joins":true}},"cell_height":20,"cell_width":10,"height":24,"target":"web/dev","width":80}"#,
       ),
       ("upgrade", r#"{"binary":"/opt/dekit/bin/dekit"}"#),
       ("command", r#"{"command":"up"}"#),

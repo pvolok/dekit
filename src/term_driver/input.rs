@@ -645,6 +645,10 @@ mod tests {
       decode(&[b"\x1bP>|kitty 0.40\x1b\\"]),
       vec![E::DcsReply(b">|kitty 0.40".to_vec())]
     );
+    assert_eq!(
+      decode(&[b"\x1bP1$r2 q\x1b\\"]),
+      vec![E::DcsReply(b"1$r2 q".to_vec())]
+    );
     assert_eq!(decode(&[b"\x1b[I"]), vec![E::FocusGained]);
     assert_eq!(decode(&[b"\x1b[O"]), vec![E::FocusLost]);
     assert_eq!(decode(&[b"\x1b[5;10R"]), vec![E::CursorPos(9, 4)]);
