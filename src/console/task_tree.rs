@@ -551,12 +551,11 @@ impl TaskTree {
     }
   }
 
-  /// Selects the task at a path, opening the groups it is in.
+  /// Selects the row at a path, a task's or a group's, opening the groups
+  /// it is in.
   pub fn select_path(&mut self, path: &str) {
     self.reveal(path);
-    if let Some(path) =
-      self.paths.values().find(|p| p.as_str() == path).cloned()
-    {
+    if let Ok(path) = TaskPath::new(path) {
       self.select(&path);
     }
   }
@@ -984,6 +983,18 @@ mod tests {
     assert_eq!(shown(&mut tree), ["a/", "  a/b/", "    a/b/c*", "d"]);
   }
 
+  /// A group made from its tasks' paths is selected by its path too, as
+  /// a selection is put back after the list comes again.
+  #[test]
+  fn selects_a_group_by_path() {
+    let mut tree = tree(&["a/b/c", "d"]);
+    tree.fold(FoldOp::Close, Some("**"));
+    assert_eq!(shown(&mut tree), ["a/*", "d"]);
+    tree.select_path("d");
+    tree.select_path("a/b");
+    assert_eq!(shown(&mut tree), ["a/", "  a/b/*", "d"]);
+  }
+
   #[test]
   fn selects_tasks_by_number() {
     let mut tree = tree(&["web/ui", "db", "web/api"]);
@@ -994,6 +1005,29 @@ mod tests {
       tree.current().map(|t| t.id),
       Some(TaskId(2)),
       "past the end selects the last task"
+    );
+  }
+
+  /// The first row listed keeps the selection as the rest is listed in
+  /// order, and a collapsed folder stays collapsed: the console opens on
+  /// its first row, a project's group when it shows every runner.
+  #[test]
+  fn the_first_row_listed_stays_selected() {
+    let mut tree = TaskTree::new();
+    tree.add_folder(TaskId(2), TaskPath::new("tools").unwrap(), None, true);
+    tree.add(task(3, "tools/cache"), Some(TaskId(2)));
+    tree.add(task(4, "docker"), Some(TaskId(3)));
+    assert_eq!(shown(&mut tree), ["tools/*", "docker"]);
+
+    let mut tree = TaskTree::new();
+    tree.add_folder(TaskId(1), TaskPath::new("proj").unwrap(), None, false);
+    let tools = TaskPath::new("proj/tools").unwrap();
+    tree.add_folder(TaskId(2), tools, Some(TaskId(1)), true);
+    tree.add(task(3, "proj/tools/cache"), Some(TaskId(2)));
+    tree.add(task(4, "proj/docker"), Some(TaskId(3)));
+    assert_eq!(
+      shown(&mut tree),
+      ["proj/*", "  proj/tools/", "  proj/docker"]
     );
   }
 

@@ -58,8 +58,6 @@ pub struct Runner {
   pub status: ConfigStatus,
   status_dirty: bool,
   status_running: bool,
-  /// Its list came in once.
-  listed: bool,
 }
 
 /// A runner's list order, by its own ids: what each task and folder is
@@ -162,7 +160,6 @@ impl App {
       status: ConfigStatus::default(),
       status_dirty: true,
       status_running: false,
-      listed: false,
     });
     let tx = self.tx.clone();
     link.watch(move |event| {
@@ -469,19 +466,6 @@ impl App {
     }
     if let Some(path) = selected {
       self.state.tasks.select_path(&path);
-    }
-    // The console opens on the first task of the runner it opened on.
-    let first = self.runners.first().is_some_and(|runner| runner.id == id);
-    let Some(runner) = self.runner_mut(id) else {
-      return;
-    };
-    let listed = std::mem::replace(&mut runner.listed, true);
-    let on_group = matches!(
-      self.state.tasks.selected(),
-      None | Some((_, Node::Group(_)))
-    );
-    if first && !listed && on_group {
-      self.state.tasks.select_task(0);
     }
   }
 
@@ -918,6 +902,119 @@ mod tests {
     .await;
     shows(&["renamed", "alpha"]).await;
 
+    pc.send(KernelCommand::Quit);
+    tokio::time::timeout(Duration::from_secs(5), kernel)
+      .await
+      .unwrap()
+      .unwrap();
+  }
+
+  /// The console opens on its first row, a folder or a task, and a
+  /// collapsed folder stays collapsed: wherever a folder's entry is.
+  #[tokio::test]
+  async fn the_console_opens_on_its_first_row() {
+    // A path ending in '/' is a collapsed folder; a '*' marks the row
+    // selected.
+    let issue = ["docker", "ai/web", "tools/", "tools/cache"];
+    opens(&issue, &["docker*", "ai", "web", "tools"]).await;
+    opens(&["tools/", "tools/cache", "docker"], &["tools*", "docker"]).await;
+  }
+
+  /// Checks that a console on a runner listing `entries` in order draws
+  /// the names `want` has down its list, '*' on the one selected.
+  async fn opens(entries: &[&str], want: &[&str]) {
+    use crate::{
+      command::{Command, execute},
+      console::{
+        app::{Setup, Started, start},
+        theme::Theme,
+      },
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{
+          FolderDef, FolderSettings, KernelCommand, Place, Registration,
+        },
+        task_key::TaskSpaceId,
+      },
+      protocol::TermCaps,
+      term::{Color, Geometry},
+    };
+    const NAMES: [&str; 5] = ["docker", "ai", "web", "tools", "cache"];
+
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    let config = Arc::new(Config::make_default());
+    for entry in entries {
+      match entry.strip_suffix('/') {
+        Some(path) => {
+          let folder = Registration::Folder(FolderDef {
+            id: pc.alloc_id(),
+            space: TaskSpaceId::default_space(),
+            path: TaskPath::new(path).unwrap(),
+            place: Place::Last,
+            settings: FolderSettings {
+              collapsed: true,
+              origin: None,
+            },
+          });
+          let results = pc.register_tasks(vec![folder]).await.unwrap();
+          assert!(results.iter().all(Result::is_ok), "{results:?}");
+        }
+        None => {
+          let add = Command::Add {
+            target: Target::glob(entry),
+            spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+            place: Place::Keep,
+            start: false,
+            defaults: true,
+            origin: None,
+          };
+          execute(&pc, &config, &add).await.unwrap();
+        }
+      }
+    }
+    let ctx =
+      crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+    let link =
+      Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
+    let caps = TermCaps::default();
+    let selected_bg = Theme::resolve(config.tui.theme, caps.background)
+      .block
+      .selected_bg;
+    let Started { screen, .. } = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps,
+      links: vec![link.unwrap()],
+      all_runners: false,
+      follow_user_config: false,
+    });
+    // Each name down the list as drawn, and whether its row is selected.
+    let drawn = || {
+      let frame = screen.load();
+      (0..frame.size.height)
+        .filter_map(|row| {
+          let text = frame.row_text(row, 0, 30);
+          let name = NAMES.into_iter().find(|name| {
+            text.split(['│', ' ', '/', '…']).any(|word| word == *name)
+          })?;
+          let cell = frame.cell(row, 2)?;
+          let selected = frame.style(cell).bg == Color::from(selected_bg);
+          Some(format!("{name}{}", if selected { "*" } else { "" }))
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut shown = drawn();
+    for _ in 0..200 {
+      if shown == want {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+      shown = drawn();
+    }
+    assert_eq!(shown, want, "listing {entries:?}");
     pc.send(KernelCommand::Quit);
     tokio::time::timeout(Duration::from_secs(5), kernel)
       .await

@@ -12,6 +12,9 @@
   in vim: `gg`, `<C-w>v`
 - `keymap.global` holds bindings for every focus. Its defaults start
   with `<leader>`
+- Fix the console opening on a collapsed folder instead of the first
+  row (#255). It opens on the first row, a folder or a task, and leaves
+  a collapsed folder collapsed
 
 ## 0.10.3 - 2026-10-25
 
