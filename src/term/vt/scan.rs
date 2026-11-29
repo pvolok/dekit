@@ -229,9 +229,9 @@ impl Scanner {
         self.state = State::Ground;
         f(Seq::EscChar(']'));
       }
-      // A DCS reply comes in one burst: one that stalls was Alt+P and
-      // the keys typed after it.
-      State::Dcs | State::DcsEsc if self.mode == ScanMode::Input => {
+      // A DCS that stalls before it looks like a reply was Alt+P and the
+      // keys typed after it.
+      State::Dcs | State::DcsEsc if self.dcs_may_be_keys() => {
         let mut keys = std::mem::take(&mut self.body);
         if matches!(self.state, State::DcsEsc) {
           keys.push(0x1B);
@@ -255,9 +255,20 @@ impl Scanner {
       | State::MaybeDcs
       | State::MaybeDecrpss
       | State::MaybeOsc => true,
-      State::Dcs | State::DcsEsc => self.mode == ScanMode::Input,
+      State::Dcs | State::DcsEsc => self.dcs_may_be_keys(),
       _ => false,
     }
+  }
+
+  /// Input mode: whether the DCS body so far may still be keys typed
+  /// after Alt+P. One that starts as a reply does, XTVERSION's `>|` or
+  /// DECRQSS's `1$r` / `0$r`, is a reply, and is waited for to its end
+  /// however its reads come.
+  fn dcs_may_be_keys(&self) -> bool {
+    self.mode == ScanMode::Input
+      && ![&b">|"[..], b"1$r", b"0$r"]
+        .iter()
+        .any(|start| self.body.starts_with(start))
   }
 
   /// An `ESC P` and the digit after it that turned out to be Alt+P and
@@ -966,6 +977,20 @@ mod tests {
       scan_input(&[b"\x1bP1", b"$r2 q\x1b\\"]),
       vec![Item::Dcs(b"1$r2 q".to_vec())]
     );
+    // A reply split by a stall is waited for to its end once it starts
+    // as one.
+    for (head, tail, body) in [
+      (&b"\x1bP1$r2"[..], &b" q\x1b\\"[..], &b"1$r2 q"[..]),
+      (b"\x1bP>|kit", b"ty 0.40\x1b\\", b">|kitty 0.40"),
+      (b"\x1bP0$r\x1b", b"\\", b"0$r"),
+    ] {
+      let mut scanner = Scanner::new(ScanMode::Input);
+      assert!(collect(&mut scanner, &[head]).is_empty());
+      assert!(!scanner.esc_pending(), "{head:?}");
+      scanner.flush(|_| panic!("given back as keys: {head:?}"));
+      let items = collect(&mut scanner, &[tail]);
+      assert_eq!(items, vec![Item::Dcs(body.to_vec())], "{head:?}");
+    }
     assert_eq!(
       scan_input(&[b"\x1bP0$r\x1b\\"]),
       vec![Item::Dcs(b"0$r".to_vec())]
