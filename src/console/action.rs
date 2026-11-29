@@ -134,9 +134,14 @@ pub enum Action {
     #[serde(with = "key_spec")]
     key: Key,
   },
-  /// Send the key that ran it to the task: the leader, as the end of
-  /// the binding that types it.
-  SendLeader,
+  /// Take the next binding from the table `keymap.<table>` instead of
+  /// the focus's own, for one binding.
+  OpenTable {
+    table: String,
+  },
+  /// Send the task the keys that opened the table the binding is in;
+  /// nothing from the focus's tables.
+  SendOpener,
 }
 
 impl Action {
@@ -224,7 +229,8 @@ impl Action {
       Action::ToggleKeymapWindow => "Toggle help".to_string(),
       Action::ToggleTheme => "Toggle dark/light theme".to_string(),
       Action::SendKey { key } => format!("Send {} key", key.spec()),
-      Action::SendLeader => "Send the leader key".to_string(),
+      Action::OpenTable { table } => format!("Open the {table} keys"),
+      Action::SendOpener => "Send the keys that opened these".to_string(),
     }
   }
 }

@@ -17,7 +17,7 @@ use crate::{
   console::{
     action::{Action, CopyMove, RunnerTab, ScrollUnit},
     app_layout::AppLayout,
-    keymap::{Keymap, KeymapGroup, Lookup},
+    keymap::{Keymap, KeymapGroup, Lookup, Pending, Ran},
     link::{Link, RunnerEvent},
     modal::{
       commands_menu::CommandsMenuModal,
@@ -128,7 +128,7 @@ pub fn start(setup: Setup) -> Started {
       scope: Scope::Tasks,
       tasks: TaskTree::new(),
       hide_keymap_window: !setup.config.tui.tips.show,
-      pending_keys: Vec::new(),
+      pending: Pending::default(),
       quitting: false,
       header: Default::default(),
       unsaved_hit: None,
@@ -344,7 +344,7 @@ impl App {
     );
     render_term(layout.term, grid, &self.state, shown.as_deref(), theme);
     let mut hints = layout.keymap;
-    if hints.height == 0 && !self.state.pending_keys.is_empty() {
+    if hints.height == 0 && self.state.pending.is_active() {
       // Zoomed, or without the hints: the keys that can follow still
       // show, over the bottom of the screen, as nothing else says that
       // a binding is half typed.
@@ -528,29 +528,21 @@ impl App {
       return;
     }
     if let Some(modal) = &mut self.modal {
-      self.state.pending_keys.clear();
+      self.state.pending.clear();
       let result = modal.handle_key(&key);
       self.modal_result(result);
       return;
     }
-    let mid_binding = !self.state.pending_keys.is_empty();
+    let mid_binding = self.state.pending.is_active();
     if mid_binding && matches!(key.code, KeyCode::Modifier(_)) {
       // Shift on its way to the next key.
       return;
     }
     let group = self.state.keymap_group();
-    match self
-      .keymap
-      .lookup(group, &mut self.state.pending_keys, &key)
-    {
-      Lookup::Action(action) => {
-        let action = match action {
-          // As it was typed, which is the leader's character on the
-          // layout in use.
-          Action::SendLeader => Action::SendKey { key },
-          action => action.clone(),
-        };
-        self.handle_action(action)
+    match self.keymap.lookup(group, &mut self.state.pending, &key) {
+      Lookup::Action(action, ran) => {
+        let action = action.clone();
+        self.run_action(action, &ran);
       }
       // Unbound keys go to the process; in copy mode the keymap is the
       // whole vocabulary, so they are dropped rather than fed to the
@@ -564,10 +556,16 @@ impl App {
   }
 
   pub(super) fn handle_action(&mut self, action: Action) {
+    self.run_action(action, &Ran::default());
+  }
+
+  /// Runs an action with the keys behind it; none for an action from
+  /// anywhere but a key's binding.
+  fn run_action(&mut self, action: Action, ran: &Ran) {
     match action {
       Action::Batch { cmds } => {
         for cmd in cmds {
-          self.handle_action(cmd);
+          self.run_action(cmd, ran);
         }
       }
 
@@ -799,8 +797,17 @@ impl App {
       Action::SendKey { key } => {
         self.to_pane(PaneCtl::Input(TermEvent::Key(key)))
       }
-      // Only a key press has a key to send, and `handle_key` sends it.
-      Action::SendLeader => (),
+      // A binding of `open-table` alone opens it in the keymap. Here it
+      // is part of one, as in a batch, or from no key at all.
+      Action::OpenTable { table } => match self.keymap.has_table(&table) {
+        true => self.state.pending.open(&table, ran.keys.clone()),
+        false => self.toast(format!("No key table '{table}'"), true),
+      },
+      Action::SendOpener => {
+        for key in &ran.opener {
+          self.handle_action(Action::SendKey { key: key.clone() });
+        }
+      }
     }
   }
 

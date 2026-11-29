@@ -349,6 +349,25 @@ fn decode_csi_u(p: &Params) -> Option<Key> {
   let kind = keys::event_kind(kind);
   let state_from_mods = keys::mask_state(wire);
 
+  // WezTerm on macOS sends what Ctrl made of a printable key, a C0
+  // control, as its code: `1::97;5` for Ctrl and `ф` on a Russian
+  // layout, `13::109;5` for `ь`. The base-layout key says it was a
+  // printable one, which Tab, Enter and Esc are not: the control goes
+  // back to the character it is Ctrl of.
+  let code = match char::from_u32(code) {
+    Some(c @ '\x01'..='\x1A')
+      if base_code.is_some() && mods.contains(KeyMods::CONTROL) =>
+    {
+      c as u32 + 0x60
+    }
+    Some(c @ '\x1B'..='\x1F')
+      if base_code.is_some() && mods.contains(KeyMods::CONTROL) =>
+    {
+      c as u32 + 0x40
+    }
+    _ => code,
+  };
+
   let (mut keycode, state_from_keycode) =
     if let Some((code, state)) = keys::functional_key(code) {
       (code, state)
@@ -581,6 +600,20 @@ mod tests {
     assert_eq!(layout[0].code, KeyCode::Char('\u{444}'));
     assert_eq!(layout[0].base, Some('a'));
     assert_eq!(layout[0].text, None);
+    // WezTerm on macOS: Ctrl's control code for a key, with its base.
+    assert_eq!(keys_of(&[b"\x1b[1::97;5u"]), vec![key("<C-a>")]);
+    let released = keys_of(&[b"\x1b[1::97;5:3u"]);
+    assert_eq!(released[0].plain(), key("<C-a>"));
+    assert_eq!(released[0].base, None);
+    // `ь`, `х`: not Enter, not Esc. AZERTY's q, on the a key, stays q.
+    assert_eq!(keys_of(&[b"\x1b[13::109;5u"]), vec![key("<C-m>")]);
+    assert_eq!(keys_of(&[b"\x1b[27::91;5u"]), vec![key("<C-[>")]);
+    let azerty = keys_of(&[b"\x1b[17::97;5u"]);
+    assert_eq!(azerty[0].plain(), key("<C-q>"));
+    // Without a base, the codes are the keys they always were.
+    assert_eq!(keys_of(&[b"\x1b[13;5u"]), vec![key("<C-Enter>")]);
+    assert_eq!(keys_of(&[b"\x1b[9;5u"]), vec![key("<C-Tab>")]);
+    assert_eq!(keys_of(&[b"\x1b[27;5u"]), vec![key("<C-Esc>")]);
     let texted = keys_of(&[b"\x1b[97;1;98:99u"]);
     assert_eq!(texted[0].text.as_deref(), Some("bc"));
     // Functional keys.

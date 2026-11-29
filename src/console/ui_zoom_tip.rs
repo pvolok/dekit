@@ -28,7 +28,7 @@ pub fn render_zoom_tip(
       let prompt = " To exit zoom mode press ";
       grid.draw_text(line.take_left(prompt.width() as u16), prompt, text);
       let key_attrs = Style::default().bg(bg).fg(theme.block.key.into());
-      grid.draw_text(line, &keys_label(keys), key_attrs);
+      grid.draw_text(line, &keys_label(&keys), key_attrs);
     }
     None => {
       grid.draw_text(line, " No key bound to exit the zoom mode", text);

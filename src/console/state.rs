@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::console::{
-  keymap::KeymapGroup, task_tree::TaskTree, task_view::TaskView,
+  keymap::{KeymapGroup, Pending},
+  task_tree::TaskTree,
+  task_view::TaskView,
   ui_header::HeaderHits,
 };
 use crate::kernel::{task::TaskId, task_path::TaskPath};
 use crate::term::grid::Rect;
-use crate::term::key::Key;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -47,8 +48,8 @@ pub struct State {
   pub scope: Scope,
   pub tasks: TaskTree,
   pub hide_keymap_window: bool,
-  /// The keys typed of a binding that takes more.
-  pub pending_keys: Vec<Key>,
+  /// How far typing is into a binding.
+  pub pending: Pending,
   pub quitting: bool,
   /// The clickable parts of the header as last drawn.
   pub header: HeaderHits,

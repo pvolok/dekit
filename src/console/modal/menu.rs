@@ -50,10 +50,7 @@ impl MenuItem {
   ) -> Self {
     MenuItem {
       label: label.into(),
-      keys: keymap
-        .keys(KeymapGroup::Tasks, &action)
-        .unwrap_or_default()
-        .to_vec(),
+      keys: keymap.keys(KeymapGroup::Tasks, &action).unwrap_or_default(),
       action,
       enabled: true,
       separated: false,

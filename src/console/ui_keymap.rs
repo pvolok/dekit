@@ -34,8 +34,8 @@ pub fn render_keymap(
   };
 
   let group = state.keymap_group();
-  let pending = &state.pending_keys;
-  if !pending.is_empty() {
+  let pending = &state.pending;
+  if pending.is_active() {
     // Half of a binding is typed: the keys that can follow.
     for (key, action) in keymap.next_keys(group, pending) {
       let desc = action.map_or_else(|| "...".to_string(), Action::desc);
@@ -69,10 +69,10 @@ pub fn render_keymap(
 
   for action in items {
     if let Some(keys) = keymap.keys(group, action) {
-      hint(keys_label(keys), action.desc());
+      hint(keys_label(&keys), action.desc());
     }
   }
-  // And the keys that more keys follow, the leader for one.
+  // And the keys that more keys follow, `<C-a>` for one.
   for key in keymap.prefix_keys(group) {
     hint(key.to_string(), "...".to_string());
   }

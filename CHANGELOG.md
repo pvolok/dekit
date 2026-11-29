@@ -10,8 +10,15 @@
 - `dekit logs [TARGET...]`
 - A key binding can be several keys typed one after another, written as
   in vim: `gg`, `<C-w>v`
-- `keymap.global` holds bindings for every focus. Its defaults start
-  with `<leader>`
+- `keymap.global` holds bindings for every focus, over the focus's own
+- `keymap.<name>` is a table of bindings that `open-table` opens for
+  the next binding, from any key; `send-opener` sends the keys that
+  opened it, and `<opener>` binds them. By default `<C-a>` opens
+  `leader`: `<C-a><Tab>` toggles the focus, and `<C-a><C-a>` sends
+  `<C-a>` to the task
+- Key bindings work on non-Latin layouts: a key that types no ASCII
+  character counts as the US key in its place, when the terminal
+  reports it
 - Fix the console opening on a collapsed folder instead of the first
   row (#255). It opens on the first row, a folder or a task, and leaves
   a collapsed folder collapsed

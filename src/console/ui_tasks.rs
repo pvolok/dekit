@@ -180,7 +180,7 @@ pub fn render_tasks(
     grid.draw_text(hint.take_top(1), "No tasks yet.", dim);
     match keymap.keys(KeymapGroup::Tasks, &Action::ShowAddTask) {
       Some(keys) => {
-        let line = format!("Press {} to add one,", keys_label(keys));
+        let line = format!("Press {} to add one,", keys_label(&keys));
         grid.draw_text(hint.take_top(1), &line, dim);
         grid.draw_text(hint.take_top(1), "or right-click here.", dim);
       }

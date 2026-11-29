@@ -113,7 +113,7 @@ impl Modal for CommandsMenuModal {
       // the search.
       let mut rest = area.inner((0, 1, 0, 2));
       if let Some(keys) = keymap.keys(KeymapGroup::Tasks, &item.action) {
-        let key = keys_label(keys);
+        let key = keys_label(&keys);
         grid.draw_text(rest.take_right(key.width() as u16), &key, style.key);
         rest.take_right(1);
       }

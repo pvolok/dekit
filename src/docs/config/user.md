@@ -92,81 +92,100 @@ config reads back as asked (|start/runners|).
 
 ## Keymap
 
-`keymap` has four groups: `tasks` when the task list has focus, `term`
-when the task's terminal has focus, `term_copy` in copy mode, and
-`global`, which holds in all three, after the group's own. Each maps
-keys to an action: a name, or an object with `action` and its fields.
-`null` removes a binding, and `reset: true` drops a group's defaults.
+`keymap` holds tables of bindings by name. The focus picks one of four:
+`tasks` when the task list has focus, `term` when the task's terminal
+has focus, `term_copy` in copy mode, and `global`, which holds in all
+three, over the focus's own. Each maps keys to an action: a name, or an
+object with `action` and its fields. `null` removes a binding, and
+`reset: true` drops a table's defaults.
 
 Keys are written as in vim. A character is its key, and `<...>` names
 the others: `<C-a>`, `<M-1>`, `<Down>`, `<F5>`, `<Space>`, `<lt>` for
 `<`. A name without its `<>` is an error, not its letters. Quote a key
 that YAML would read as something else: `"?"`.
 
+On a non-Latin layout, a key that types no ASCII character and that no
+binding takes counts as the key a US layout has in its place, when the
+terminal says which that is (the kitty keyboard protocol's base-layout
+key): `<C-ф>` on a Russian layout is `<C-a>`, and `я` is `z`. A binding
+of the key as typed comes first, and an ASCII character is always the
+key meant, so AZERTY's `<C-q>` stays `<C-q>`.
+
 Several keys in a row are typed one after another: `gg`, `<C-w>v`.
 Nothing times them out. The console waits for the next key, the hints
 at the bottom show the keys that can follow, and any other key, `<Esc>`
-for one, drops what was typed. So a group binds a key or the sequences
+for one, drops what was typed. So a table binds a key or the sequences
 that start with it, not both: a binding takes the place of the ones it
 starts and of the ones that start it. Of two such in one file the later
 one stays, with a warning.
 
-### Leader
+### Tables
 
-`<leader>` in a binding is the leader, `` ` `` unless `keymap.leader`
-names another key. The default bindings in `global` start with it, so they also work in the
-task's terminal, where every other key goes to the task:
+Any other name in `keymap` is a table of your own. `open-table` opens a
+table for the next binding, which comes from it alone; once that runs,
+or a key it doesn't bind is typed, `<Esc>` for one, the focus's
+tables are back.
+An `open-table` in a `batch` opens the table with the batch's keys.
+`send-opener`, in a table, sends the task the keys that opened it, and
+`<opener>`, as a binding's keys, is those keys while the table is open.
+A key the table binds itself comes first. So `<opener>: send-opener`
+passes on whatever key opened the table.
+
+By default `<C-a>` in `global` opens `leader`, whose keys work in the
+task's terminal too, where every other key goes to the task:
 
 :::commands
-- cmd: <leader>j, <leader>k
+- cmd: <C-a><Tab>
+  desc: toggle-focus, between the task list and the terminal
+- cmd: <C-a>j, <C-a>k
   desc: next-task, prev-task
-- cmd: <leader>h, <leader>l
+- cmd: <C-a>h, <C-a>l
   desc: focus-tasks, focus-term, as the two sit on screen
-- cmd: <leader>1 ... <leader>9
+- cmd: <C-a>1 ... <C-a>9
   desc: "select-task {index: 0} ... 8"
-- cmd: <leader>z
+- cmd: <C-a>z
   desc: zoom
-- cmd: "<leader>["
+- cmd: "<C-a>["
   desc: copy-mode-enter
-- cmd: "<leader>:"
+- cmd: "<C-a>:"
   desc: show-commands-menu
-- cmd: <leader>s
+- cmd: <C-a>s
   desc: show-runner-select
-- cmd: <leader>?
+- cmd: <C-a>?
   desc: toggle-keymap-window
-- cmd: <leader>d
+- cmd: <C-a>d
   desc: detach
-- cmd: <leader>q
+- cmd: <C-a>q
   desc: show-quit
-- cmd: <leader>t, then s, x, X, r, R, e, a, C, d, y
-  desc: what the key does to the selected task in `tasks`, as `<leader>tr` is restart-task
-- cmd: <leader><leader>
-  desc: send-leader, which types the leader's own character into the task
+- cmd: <C-a>t, then s, x, X, r, R, e, a, C, d, y
+  desc: what the key does to the selected task in `tasks`, as `<C-a>tr` is restart-task
+- cmd: <C-a><C-a>
+  desc: "`<opener>: send-opener`, which sends `<C-a>` to the task"
 :::
 
-`keymap.leader` names another key, which stops being whatever the
-groups had it as, and `global` takes any binding:
+To open `leader` with another key, bind that key in its place. A table
+can be opened from several places, as `<Space>` in the task list here,
+where `<Space><Space>` sends `<Space>`, and tables can open tables:
 
 ```yaml
 keymap:
-  leader: <C-b>
   global:
-    <leader>r: restart-task
-    <F5>: restart-all
+    <C-a>: null
+    <C-b>: {action: open-table, table: leader}
+  tasks:
+    <Space>: {action: open-table, table: leader}
+  leader:
+    w: {action: open-table, table: window}
+  window:
+    l: focus-term
 ```
 
-:::fields kind=config
-- key: keymap.leader
-  type: string
-  default: "`"
-  desc: The key `<leader>` stands for.
-:::
+A table no binding opens, and an `open-table` with no such table, are
+warned of.
 
 Default bindings in `tasks`:
 
 :::commands
-- cmd: <C-a>
-  desc: toggle-focus, between the task list and the terminal (in every group)
 - cmd: q, Q
   desc: show-quit
 - cmd: j <Down>, k <Up>

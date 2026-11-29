@@ -4,24 +4,26 @@ use indexmap::IndexMap;
 use crate::cfg::{CfgNode, CfgObj};
 use crate::console::action::{Action, CopyMove, FoldOp, RunnerTab, ScrollUnit};
 use crate::console::keymap::{Keymap, KeymapGroup};
+#[cfg(test)]
+use crate::term::key::KeyMods;
 use crate::term::key::{Key, KeyCode};
 
-/// One key of a binding as the config spells it.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum SeqKey {
-  /// `<leader>`: whatever key `keymap.leader` names.
-  Leader,
-  Key(Key),
-}
+/// The table `<C-a>` opens by default.
+const LEADER: &str = "leader";
+const OPENER: &str = "<opener>";
 
 /// The keys of a binding, typed one after another, in vim notation:
-/// `gg`, `<C-w>v`, `<leader>z`. A character is its own key and `<...>`
-/// names one.
+/// `gg`, `<C-w>v`. A character is its own key and `<...>` names one.
+/// `<opener>`, alone, is whatever keys opened the table, and has no
+/// keys of its own.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct KeySeq(Vec<SeqKey>);
+pub struct KeySeq(Vec<Key>);
 
 impl KeySeq {
   pub fn parse(text: &str) -> Result<KeySeq> {
+    if text.eq_ignore_ascii_case(OPENER) {
+      return Ok(KeySeq(Vec::new()));
+    }
     // A key's name without its `<>` would be its letters one by one.
     if !text.starts_with('<')
       && text.chars().count() > 1
@@ -38,12 +40,13 @@ impl KeySeq {
         _ => ch.len_utf8(),
       };
       let (spec, tail) = rest.split_at(len);
-      keys.push(if spec.eq_ignore_ascii_case("<leader>") {
-        SeqKey::Leader
-      } else if spec.starts_with('<') && len > 1 {
-        SeqKey::Key(Key::parse(spec)?)
+      if spec.eq_ignore_ascii_case(OPENER) {
+        bail!("'{OPENER}' is a binding's keys alone, not part of them");
+      }
+      keys.push(if spec.starts_with('<') && len > 1 {
+        Key::parse(spec)?
       } else {
-        SeqKey::Key(KeyCode::Char(ch).into())
+        KeyCode::Char(ch).into()
       });
       rest = tail;
     }
@@ -53,17 +56,13 @@ impl KeySeq {
     Ok(KeySeq(keys))
   }
 
-  fn keys(&self, leader: &Key) -> Vec<Key> {
-    let key = |key: &SeqKey| match key {
-      SeqKey::Leader => leader.clone(),
-      SeqKey::Key(key) => key.clone(),
-    };
-    self.0.iter().map(key).collect()
-  }
-
   /// Whether one is the other or starts it. Nothing times a sequence
-  /// out, so a group can bind only one of the two.
+  /// out, so a table can bind only one of the two. The opener is keys
+  /// only once a table is open, and gives way to the table's own.
   fn overlaps(&self, other: &KeySeq) -> bool {
+    if self.0.is_empty() || other.0.is_empty() {
+      return false;
+    }
     let len = self.0.len().min(other.0.len());
     self.0[..len] == other.0[..len]
   }
@@ -71,32 +70,45 @@ impl KeySeq {
 
 impl From<Key> for KeySeq {
   fn from(key: Key) -> Self {
-    KeySeq(vec![SeqKey::Key(key)])
+    KeySeq(vec![key])
   }
 }
 
 type Bindings = IndexMap<KeySeq, Action>;
 
+/// The tables of bindings by name: the groups' and any the config adds
+/// for `open-table`.
 #[derive(Clone, Debug)]
 pub struct KeymapConfig {
-  leader: Key,
-  groups: [Bindings; KeymapGroup::ALL.len()],
+  tables: IndexMap<String, Bindings>,
 }
 
 impl Default for KeymapConfig {
   fn default() -> Self {
-    let mut keymap = Self::classic();
-    keymap.add_global_defaults();
+    let mut keymap = Self::base();
+    let open = Action::OpenTable {
+      table: LEADER.to_string(),
+    };
+    keymap.bind(KeymapGroup::Global.table(), "<C-a>", open);
+    keymap.add_leader_defaults();
     keymap
   }
 }
 
 impl KeymapConfig {
-  /// The bindings mprocs has: nothing global, so no leader either.
+  /// The bindings mprocs has: no tables but the groups', and `<C-a>`
+  /// toggles the focus.
   pub fn classic() -> Self {
+    let mut keymap = Self::base();
+    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
+      keymap.bind(group.table(), "<C-a>", Action::ToggleFocus);
+    }
+    keymap
+  }
+
+  fn base() -> Self {
     let mut keymap = Self {
-      leader: KeyCode::Char('`').into(),
-      groups: Default::default(),
+      tables: IndexMap::new(),
     };
     keymap.add_defaults();
     keymap
@@ -105,50 +117,53 @@ impl KeymapConfig {
   /// Takes the file's `keymap`, giving what there is to warn of.
   pub fn merge(&mut self, obj: &CfgObj<'_>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
-    let keymap = match obj.get("keymap") {
-      Some(node) => node.as_obj()?,
-      None => return Ok(warnings),
+    let Some(node) = obj.get("keymap") else {
+      return Ok(warnings);
     };
-    let groups = [
-      ("global", KeymapGroup::Global),
-      ("tasks", KeymapGroup::Tasks),
-      ("term", KeymapGroup::Term),
-      ("term_copy", KeymapGroup::Copy),
-    ];
-    let mut known = vec!["leader"];
-    known.extend(groups.iter().map(|(name, _)| *name));
-    keymap.known_keys(&known)?;
-    if let Some(leader) = keymap.get("leader") {
-      self.leader = match KeySeq::parse(leader.as_str()?)?.0.as_slice() {
-        [SeqKey::Key(key)] => key.clone(),
-        _ => return Err(leader.error("expected one key")),
-      };
-      // The key is the leader's now: what it ran or started would
-      // keep the leader from being one.
-      let taken = KeySeq::from(self.leader.clone());
-      for bindings in &mut self.groups {
-        bindings.retain(|keys, _| !keys.overlaps(&taken));
+    let keymap = node.as_obj()?;
+    // All of it or none: an error leaves the keymap as it was.
+    let mut tables = self.tables.clone();
+    for (name, table) in keymap.iter() {
+      let bindings = tables.entry(name.to_string()).or_default();
+      add_keys(bindings, &table, &mut warnings)?;
+    }
+    self.tables = tables;
+    // A table nothing opens is most likely a name spelled wrong.
+    let mut opened = Vec::new();
+    for action in self.tables.values().flat_map(|bindings| bindings.values()) {
+      tables_opened(action, &mut opened);
+    }
+    for (name, _) in keymap.iter() {
+      let group = KeymapGroup::ALL.iter().any(|group| group.table() == name);
+      if !group && !opened.contains(&name) {
+        let unused = format!("no binding opens the table '{name}'");
+        warnings.push(node.error(unused).to_string());
       }
     }
-    for (name, group) in groups {
-      if let Some(node) = keymap.get(name) {
-        add_keys(self.group_mut(group), &node, &mut warnings)?;
+    for table in opened {
+      if !self.tables.contains_key(table) {
+        let missing = format!("open-table names no table '{table}'");
+        warnings.push(node.error(missing).to_string());
       }
     }
     Ok(warnings)
   }
 
-  pub fn group_mut(&mut self, group: KeymapGroup) -> &mut Bindings {
-    &mut self.groups[group as usize]
+  fn table_mut(&mut self, table: &str) -> &mut Bindings {
+    self.tables.entry(table.to_string()).or_default()
   }
 
-  fn bind(&mut self, group: KeymapGroup, keys: &str, action: Action) {
+  pub fn group_mut(&mut self, group: KeymapGroup) -> &mut Bindings {
+    self.table_mut(group.table())
+  }
+
+  fn bind(&mut self, table: &str, keys: &str, action: Action) {
     let keys = KeySeq::parse(keys).expect("the keys of a default binding");
-    self.group_mut(group).insert(keys, action);
+    self.table_mut(table).insert(keys, action);
   }
 
   fn add_defaults(&mut self) {
-    use KeymapGroup::{Copy, Tasks, Term};
+    let [tasks, copy] = [KeymapGroup::Tasks.table(), KeymapGroup::Copy.table()];
 
     let scroll_up = |n, unit| Action::ScrollUp { n, unit };
     let scroll_down = |n, unit| Action::ScrollDown { n, unit };
@@ -157,10 +172,6 @@ impl KeymapConfig {
       target: Some("**".to_string()),
     };
     let ctrl_c = Key::parse("<C-c>").expect("a key");
-
-    for group in [Tasks, Term, Copy] {
-      self.bind(group, "<C-a>", Action::ToggleFocus);
-    }
 
     // Of two keys for an action, hints show the later one.
     for (keys, action) in [
@@ -201,16 +212,16 @@ impl KeymapConfig {
       ("?", Action::ToggleKeymapWindow),
       ("v", Action::CopyModeEnter),
     ] {
-      self.bind(Tasks, keys, action);
+      self.bind(tasks, keys, action);
     }
     #[cfg(debug_assertions)]
-    self.bind(Tasks, "T", Action::ToggleTheme);
+    self.bind(tasks, "T", Action::ToggleTheme);
     for index in 0..8 {
       let keys = format!("<M-{}>", index + 1);
-      self.bind(Tasks, &keys, Action::SelectTask { index });
+      self.bind(tasks, &keys, Action::SelectTask { index });
     }
 
-    for group in [Tasks, Copy] {
+    for group in [tasks, copy] {
       for (keys, action) in [
         ("<C-y>", scroll_up(3, ScrollUnit::Line)),
         ("<C-e>", scroll_down(3, ScrollUnit::Line)),
@@ -229,7 +240,7 @@ impl KeymapConfig {
       ("v", Action::CopyModeEnd),
       ("c", Action::CopyModeCopy),
     ] {
-      self.bind(Copy, keys, action);
+      self.bind(copy, keys, action);
     }
     for (arrow, letter, dir) in [
       ("<Up>", "k", CopyMove::Up),
@@ -238,16 +249,18 @@ impl KeymapConfig {
       ("<Left>", "h", CopyMove::Left),
     ] {
       for keys in [arrow, letter] {
-        self.bind(Copy, keys, Action::CopyModeMove { dir });
+        self.bind(copy, keys, Action::CopyModeMove { dir });
       }
     }
   }
 
-  /// The keys after the leader. `h` `j` `k` `l` go by where things are
-  /// on screen, the rest are tmux's where it has the same thing, and
-  /// `t` leads to the selected task's keys of the task list.
-  fn add_global_defaults(&mut self) {
+  /// The keys after `<C-a>`, for every focus. `h` `j` `k` `l` go by
+  /// where things are on screen, the rest are tmux's where it has the
+  /// same thing, and `t` leads to the selected task's keys of the task
+  /// list.
+  fn add_leader_defaults(&mut self) {
     let keys = [
+      ("<Tab>", Action::ToggleFocus),
       ("j", Action::NextTask),
       ("k", Action::PrevTask),
       ("h", Action::FocusTasks),
@@ -274,26 +287,39 @@ impl KeymapConfig {
       ("tC", Action::ShowDuplicateTask),
       ("td", Action::ShowRemoveTask),
       ("ty", Action::CopyTaskCommand),
-      ("<leader>", Action::SendLeader),
+      (OPENER, Action::SendOpener),
     ];
     for (keys, action) in keys {
-      self.bind(KeymapGroup::Global, &format!("<leader>{keys}"), action);
+      self.bind(LEADER, keys, action);
     }
     for index in 0..9 {
-      let keys = format!("<leader>{}", index + 1);
-      self.bind(KeymapGroup::Global, &keys, Action::SelectTask { index });
+      let keys = (index + 1).to_string();
+      self.bind(LEADER, &keys, Action::SelectTask { index });
     }
   }
 
   /// Build the runtime [`Keymap`] from the merged bindings.
   pub fn build(&self) -> Keymap {
     let mut keymap = Keymap::new();
-    for group in KeymapGroup::ALL {
-      for (keys, action) in &self.groups[group as usize] {
-        keymap.bind(group, keys.keys(&self.leader), action.clone());
+    for (table, bindings) in &self.tables {
+      for (keys, action) in bindings {
+        keymap.bind(table, keys.0.clone(), action.clone());
       }
     }
     keymap
+  }
+}
+
+/// The tables an action opens, a batch's among them.
+fn tables_opened<'a>(action: &'a Action, into: &mut Vec<&'a str>) {
+  match action {
+    Action::OpenTable { table } => into.push(table),
+    Action::Batch { cmds } => {
+      for cmd in cmds {
+        tables_opened(cmd, into);
+      }
+    }
+    _ => (),
   }
 }
 
@@ -350,7 +376,7 @@ fn add_keys(
 #[cfg(test)]
 mod tests {
   use crate::cfg::CfgDoc;
-  use crate::console::keymap::{Lookup, keys_label};
+  use crate::console::keymap::{Lookup, Pending, Ran, keys_label};
 
   use super::*;
 
@@ -374,7 +400,7 @@ mod tests {
     group: KeymapGroup,
     keys: &str,
   ) -> Option<&'a Action> {
-    config.groups[group as usize].get(&KeySeq::parse(keys).unwrap())
+    config.tables[group.table()].get(&KeySeq::parse(keys).unwrap())
   }
 
   #[test]
@@ -426,16 +452,15 @@ keymap:
 
   #[test]
   fn sequences_are_keys_one_after_another() {
-    let key = |text| SeqKey::Key(Key::parse(text).unwrap());
+    let key = |text| Key::parse(text).unwrap();
     assert_eq!(KeySeq::parse("gg").unwrap().0, [key("<g>"), key("<g>")]);
     assert_eq!(
       KeySeq::parse("<C-w>v<Enter>").unwrap().0,
       [key("<C-w>"), key("<v>"), key("<Enter>")]
     );
-    assert_eq!(
-      KeySeq::parse("<Leader>ё<").unwrap().0,
-      [SeqKey::Leader, key("<ё>"), key("<lt>")]
-    );
+    assert_eq!(KeySeq::parse("ё<").unwrap().0, [key("<ё>"), key("<lt>")]);
+    assert_eq!(KeySeq::parse("<Opener>").unwrap().0, []);
+    assert!(KeySeq::parse("<opener>x").is_err());
     assert!(KeySeq::parse("").is_err());
     assert!(KeySeq::parse("<Bogus>").is_err());
     // A name that lost its `<>` is not five keys.
@@ -454,15 +479,16 @@ keymap:
   tasks:
     gg: next-task
     q: null
-  global:
-    <leader>t: restart-task
+  leader:
+    t: restart-task
 "#,
     )
     .unwrap();
-    let global = |keys| bound(&config, KeymapGroup::Global, keys);
-    assert_eq!(global("<leader>t"), Some(&Action::RestartTask));
-    assert_eq!(global("<leader>tr"), None);
-    assert_eq!(global("<leader>z"), Some(&Action::Zoom));
+    let leader =
+      |keys: &str| config.tables[LEADER].get(&KeySeq::parse(keys).unwrap());
+    assert_eq!(leader("t"), Some(&Action::RestartTask));
+    assert_eq!(leader("tr"), None);
+    assert_eq!(leader("z"), Some(&Action::Zoom));
 
     let mut config = merged("keymap: {tasks: {gg: next-task}}").unwrap();
     merge(&mut config, "keymap: {tasks: {g: prev-task}}").unwrap();
@@ -482,60 +508,245 @@ keymap:
          <config>.keymap.tasks"]
     );
     // Taking a default's place is what a config is for.
-    assert!(warnings("keymap: {global: {<leader>t: zoom}}").is_empty());
+    assert!(warnings("keymap: {leader: {t: zoom}}").is_empty());
   }
 
-  #[test]
-  fn the_leader_is_set_once_for_every_binding() {
-    let config = merged("keymap: {leader: <C-b>}").unwrap();
-    let keymap = config.build();
-    let zoom = keymap.keys(KeymapGroup::Term, &Action::Zoom).unwrap();
-    assert_eq!(keys_label(zoom), "C-b z");
-
-    // Twice, it is sent on.
-    let mut pending = Vec::new();
-    let leader = Key::parse("<C-b>").unwrap();
-    let group = KeymapGroup::Term;
-    assert!(matches!(
-      keymap.lookup(group, &mut pending, &leader),
-      Lookup::Prefix
-    ));
-    assert!(matches!(
-      keymap.lookup(group, &mut pending, &leader),
-      Lookup::Action(Action::SendLeader)
-    ));
-
-    // And the key is the leader's, whatever it was bound to.
-    let key = Key::parse("<C-a>").unwrap();
-    let keymap = merged("keymap: {leader: <C-a>}").unwrap().build();
-    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
-      let mut pending = Vec::new();
-      assert!(matches!(
-        keymap.lookup(group, &mut pending, &key),
-        Lookup::Prefix
-      ));
+  /// Types the keys, giving the action of the last one with the keys
+  /// behind it, and where typing is after them.
+  fn type_keys(
+    keymap: &Keymap,
+    group: KeymapGroup,
+    keys: &[Key],
+  ) -> (Option<(Action, Ran)>, Pending) {
+    let mut pending = Pending::default();
+    let mut action = None;
+    for key in keys {
+      action = match keymap.lookup(group, &mut pending, key) {
+        Lookup::Action(action, ran) => Some((action.clone(), ran)),
+        Lookup::Prefix | Lookup::None => None,
+      };
     }
-    // Unless the file binds it next to that.
-    let yaml = "keymap: {leader: <C-a>, term: {<C-a>: toggle-focus}}";
-    let keymap = merged(yaml).unwrap().build();
-    assert!(matches!(
-      keymap.lookup(KeymapGroup::Term, &mut Vec::new(), &key),
-      Lookup::Action(Action::ToggleFocus)
-    ));
+    (action, pending)
+  }
 
-    assert!(merged("keymap: {leader: gg}").is_err());
-    assert!(merged("keymap: {leader: <leader>}").is_err());
+  fn press_keys(
+    keymap: &Keymap,
+    group: KeymapGroup,
+    keys: &[Key],
+  ) -> (Option<Action>, Pending) {
+    let (ran, pending) = type_keys(keymap, group, keys);
+    (ran.map(|(action, _)| action), pending)
+  }
+
+  fn press(
+    keymap: &Keymap,
+    group: KeymapGroup,
+    keys: &str,
+  ) -> (Option<Action>, Pending) {
+    press_keys(keymap, group, &KeySeq::parse(keys).unwrap().0)
+  }
+
+  /// The keys behind the action the keys run.
+  fn ran(keymap: &Keymap, group: KeymapGroup, keys: &str) -> Ran {
+    let keys = KeySeq::parse(keys).unwrap().0;
+    type_keys(keymap, group, &keys).0.expect("an action").1
+  }
+
+  fn action(keymap: &Keymap, group: KeymapGroup, keys: &str) -> Option<Action> {
+    press(keymap, group, keys).0
   }
 
   #[test]
-  fn classic_has_no_leader_keys() {
-    let config = KeymapConfig::classic();
-    let keymap = config.build();
-    let mut pending = Vec::new();
-    let leader = config.leader.clone();
-    assert!(matches!(
-      keymap.lookup(KeymapGroup::Term, &mut pending, &leader),
-      Lookup::None
-    ));
+  fn ctrl_a_opens_the_leader_table() {
+    let keymap = KeymapConfig::default().build();
+    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
+      assert!(press(&keymap, group, "<C-a>").1.is_active());
+      assert_eq!(
+        action(&keymap, group, "<C-a><Tab>"),
+        Some(Action::ToggleFocus)
+      );
+      assert_eq!(action(&keymap, group, "<C-a>tr"), Some(Action::RestartTask));
+      // Twice, it is sent on.
+      let sent = action(&keymap, group, "<C-a><C-a>");
+      assert_eq!(sent, Some(Action::SendOpener));
+      assert_eq!(ran(&keymap, group, "<C-a><C-a>").opener, [key("<C-a>")]);
+    }
+    let toggle = keymap.keys(KeymapGroup::Term, &Action::ToggleFocus);
+    assert_eq!(keys_label(&toggle.unwrap()), "C-a Tab");
+    let sent = keymap.keys(KeymapGroup::Term, &Action::SendOpener);
+    assert_eq!(keys_label(&sent.unwrap()), "C-a C-a");
+  }
+
+  #[test]
+  fn any_binding_opens_any_table() {
+    let yaml = r#"
+keymap:
+  global:
+    <C-a>: null
+    <C-b>: {action: open-table, table: leader}
+  tasks:
+    <Space>: {action: open-table, table: leader}
+  leader:
+    w: {action: open-table, table: window}
+  window:
+    l: focus-term
+"#;
+    assert_eq!(warnings(yaml), Vec::<String>::new());
+    let keymap = merged(yaml).unwrap().build();
+    let group = KeymapGroup::Tasks;
+    assert_eq!(action(&keymap, group, "<C-b>z"), Some(Action::Zoom));
+    assert_eq!(action(&keymap, group, "<Space>z"), Some(Action::Zoom));
+    assert_eq!(action(&keymap, group, "<C-b>wl"), Some(Action::FocusTerm));
+    assert_eq!(press(&keymap, group, "<C-b>w").1.opener(), [key("<w>")]);
+    // Each opener is sent on by itself twice.
+    for keys in ["<C-b><C-b>", "<Space><Space>"] {
+      assert_eq!(action(&keymap, group, keys), Some(Action::SendOpener));
+    }
+    // `<C-a>` is a key like any other then, and goes to the task.
+    assert_eq!(action(&keymap, KeymapGroup::Term, "<C-a>"), None);
+    let zoom = keymap.keys(KeymapGroup::Term, &Action::Zoom).unwrap();
+    assert_eq!(keys_label(&zoom), "C-b z");
+  }
+
+  #[test]
+  fn global_is_over_the_groups() {
+    let yaml = "keymap: {global: {j: zoom}, term: {<C-a>: toggle-focus}}";
+    let keymap = merged(yaml).unwrap().build();
+    assert_eq!(action(&keymap, KeymapGroup::Tasks, "j"), Some(Action::Zoom));
+    // The leader stays the leader.
+    let (bound, pending) = press(&keymap, KeymapGroup::Term, "<C-a>");
+    assert_eq!(bound, None);
+    assert!(pending.is_active());
+  }
+
+  #[test]
+  fn hints_skip_keys_another_table_takes() {
+    let yaml = "keymap: {global: {j: zoom, g: quit}, tasks: {gg: show-quit}}";
+    let keymap = merged(yaml).unwrap().build();
+    let tasks = KeymapGroup::Tasks;
+    // `j` zooms now; `<Down>` is still the next task.
+    let next = keymap.keys(tasks, &Action::NextTask).unwrap();
+    assert_eq!(keys_label(&next), "Down");
+    assert_eq!(keymap.keys(tasks, &Action::ShowQuit).unwrap(), [key("<q>")]);
+    assert!(!keymap.prefix_keys(tasks).contains(&&key("<g>")));
+  }
+
+  #[test]
+  fn a_batch_opens_a_table_with_its_keys() {
+    let yaml = r#"
+keymap:
+  global:
+    <F2>:
+      action: batch
+      cmds: [{action: zoom}, {action: open-table, table: win}]
+  win:
+    <opener>: send-opener
+"#;
+    assert_eq!(warnings(yaml), Vec::<String>::new());
+    let keymap = merged(yaml).unwrap().build();
+    let group = KeymapGroup::Term;
+    let ran = ran(&keymap, group, "<F2>");
+    assert_eq!(ran.keys, [key("<F2>")]);
+    // As the console opens it, running the batch.
+    let mut pending = Pending::default();
+    pending.open("win", ran.keys);
+    let Lookup::Action(action, ran) =
+      keymap.lookup(group, &mut pending, &key("<F2>"))
+    else {
+      panic!("no action");
+    };
+    assert_eq!(action, &Action::SendOpener);
+    assert_eq!(ran.opener, [key("<F2>")]);
+  }
+
+  #[test]
+  fn only_a_tables_binding_has_an_opener() {
+    let keymap = merged("keymap: {term: {<F5>: send-opener}}")
+      .unwrap()
+      .build();
+    let group = KeymapGroup::Term;
+    assert_eq!(action(&keymap, group, "<C-a>z"), Some(Action::Zoom));
+    assert_eq!(ran(&keymap, group, "<F5>").opener, []);
+  }
+
+  #[test]
+  fn a_keymap_with_an_error_is_not_taken_at_all() {
+    let mut config = KeymapConfig::default();
+    let yaml = "keymap: {global: {<F1>: zoom}, tasks: {<Bogus>: quit}}";
+    assert!(merge(&mut config, yaml).is_err());
+    assert_eq!(bound(&config, KeymapGroup::Global, "<F1>"), None);
+  }
+
+  #[test]
+  fn tables_nothing_opens_are_told() {
+    assert_eq!(
+      warnings("keymap: {lader: {x: zoom}}"),
+      ["no binding opens the table 'lader' at <config>.keymap"]
+    );
+    assert_eq!(
+      warnings("keymap: {global: {<F1>: {action: open-table, table: nope}}}"),
+      ["open-table names no table 'nope' at <config>.keymap"]
+    );
+  }
+
+  /// A key of another layout, with the US key in its place.
+  fn ru(code: char, base: char, mods: KeyMods) -> Key {
+    Key {
+      base: Some(base),
+      ..Key::new(KeyCode::Char(code), mods)
+    }
+  }
+
+  #[test]
+  fn keys_hold_on_another_layout() {
+    let keymap = KeymapConfig::default().build();
+    let ctrl_f = ru('ф', 'a', KeyMods::CONTROL);
+    let none = KeyMods::NONE;
+    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
+      let zoom = [ctrl_f.clone(), ru('я', 'z', none)];
+      assert_eq!(press_keys(&keymap, group, &zoom).0, Some(Action::Zoom));
+      let restart = [ctrl_f.clone(), ru('е', 't', none), ru('к', 'r', none)];
+      assert_eq!(
+        press_keys(&keymap, group, &restart).0,
+        Some(Action::RestartTask)
+      );
+      // The opener is kept as it matched, and sent on so.
+      let twice = [ctrl_f.clone(), ctrl_f.clone()];
+      let (sent, _) = type_keys(&keymap, group, &twice);
+      let (sent, ran) = sent.unwrap();
+      assert_eq!(sent, Action::SendOpener);
+      assert_eq!(ran.opener, [key("<C-a>")]);
+    }
+    let tasks = KeymapGroup::Tasks;
+    let next = [ru('о', 'j', none)];
+    assert_eq!(press_keys(&keymap, tasks, &next).0, Some(Action::NextTask));
+    // Text typed in the terminal is not taken.
+    let (bound, pending) = press_keys(&keymap, KeymapGroup::Term, &next);
+    assert_eq!(bound, None);
+    assert!(!pending.is_active());
+
+    // A Latin layout's keys are what they type: AZERTY has q where a US
+    // layout has a, and w where it has z.
+    let ctrl_q = [ru('q', 'a', KeyMods::CONTROL)];
+    let (bound, pending) = press_keys(&keymap, KeymapGroup::Term, &ctrl_q);
+    assert_eq!(bound, None);
+    assert!(!pending.is_active());
+    assert_eq!(press_keys(&keymap, tasks, &[ru('w', 'z', none)]).0, None);
+
+    // A binding of the key as typed comes first.
+    let keymap = merged("keymap: {tasks: {о: zoom}}").unwrap().build();
+    assert_eq!(press_keys(&keymap, tasks, &next).0, Some(Action::Zoom));
+  }
+
+  #[test]
+  fn classic_toggles_the_focus_with_ctrl_a() {
+    let keymap = KeymapConfig::classic().build();
+    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
+      assert_eq!(action(&keymap, group, "<C-a>"), Some(Action::ToggleFocus));
+    }
+  }
+
+  fn key(text: &str) -> Key {
+    Key::parse(text).unwrap()
   }
 }

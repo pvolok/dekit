@@ -128,6 +128,30 @@ impl Key {
     Key::new(self.code, self.mods)
   }
 
+  /// The key a US layout has in the same place, as a plain press, for
+  /// a key that types no ASCII character, when the terminal said which:
+  /// `<C-a>` for `<C-ф>`, `A` for `Ф`. Keymaps fall back to it, so
+  /// bindings work on non-Latin layouts. An ASCII character is the key
+  /// meant, wherever the layout has it: AZERTY's `<C-q>` is not `<C-a>`.
+  pub fn us_layout(&self) -> Option<Key> {
+    let base = self.base?;
+    if !matches!(self.code, KeyCode::Char(c) if !c.is_ascii()) {
+      return None;
+    }
+    let mut mods = self.mods;
+    // Shift is in the code when the terminal gave the shifted key, and
+    // in the modifiers otherwise.
+    let shifted = self.unshifted.is_some() || mods.contains(KeyMods::SHIFT);
+    let code = match shifted.then(|| us_shifted(base)).flatten() {
+      Some(shifted) => {
+        mods.remove(KeyMods::SHIFT);
+        shifted
+      }
+      None => base,
+    };
+    Some(Key::new(KeyCode::Char(code), mods))
+  }
+
   pub fn parse(text: &str) -> anyhow::Result<Key> {
     KeySpec::parse(text).map(Into::into)
   }
@@ -589,9 +613,53 @@ impl KeyParser<'_> {
   }
 }
 
+/// What Shift types on a key of a US layout.
+fn us_shifted(ch: char) -> Option<char> {
+  if ch.is_ascii_lowercase() {
+    return Some(ch.to_ascii_uppercase());
+  }
+  const PAIRS: &str = "1!2@3#4$5%6^7&8*9(0)-_=+[{]}\\|;:'\",<.>/?`~";
+  let mut pairs = PAIRS.chars();
+  while let (Some(plain), Some(shifted)) = (pairs.next(), pairs.next()) {
+    if plain == ch {
+      return Some(shifted);
+    }
+  }
+  None
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn us_layout_is_the_key_in_the_same_place() {
+    let key = |code, mods, unshifted, base| Key {
+      unshifted,
+      base,
+      ..Key::new(KeyCode::Char(code), mods)
+    };
+    let us = |key: Key| key.us_layout().map(|key| key.spec().to_string());
+    let ctrl = KeyMods::CONTROL;
+    let none = KeyMods::NONE;
+    assert_eq!(
+      us(key('ф', ctrl, None, Some('a'))).as_deref(),
+      Some("<C-a>")
+    );
+    // Shift as the terminal gave it, in the code or the modifiers.
+    assert_eq!(
+      us(key('Ф', none, Some('ф'), Some('a'))).as_deref(),
+      Some("<A>")
+    );
+    let shift = KeyMods::SHIFT;
+    assert_eq!(us(key('ф', shift, None, Some('a'))).as_deref(), Some("<A>"));
+    assert_eq!(us(key('ü', none, None, Some('['))).as_deref(), Some("<[>"));
+    // An ASCII character is meant as is: AZERTY's q, and `,` on the `/`
+    // key of a Russian layout.
+    assert_eq!(us(key('q', ctrl, None, Some('a'))), None);
+    assert_eq!(us(key(',', none, Some('.'), Some('/'))), None);
+    assert_eq!(us(key('a', ctrl, None, None)), None);
+  }
 
   #[test]
   fn parse() {
