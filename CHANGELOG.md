@@ -1,5 +1,7 @@
 ## Unreleased
 
+## 0.11.0 - 2026-12-03
+
 - `DEKIT_DATA_DIR` names dekit's data directory on every system, in
   place of the one under `XDG_DATA_HOME` or `LOCALAPPDATA`. On Windows
   the runners' records move with it, so a service running as SYSTEM can
