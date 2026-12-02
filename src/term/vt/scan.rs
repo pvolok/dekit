@@ -518,7 +518,9 @@ impl Scanner {
           }
         }
         State::Osc => {
-          if b == 0x07 || b == 0x9C {
+          // No 8-bit ST (0x9C): output is UTF-8, where 0x9C is a
+          // continuation byte (the `✳` in a title is E2 9C B3).
+          if b == 0x07 {
             self.state = State::Ground;
             f(Seq::Osc(&self.body));
           } else if b == 0x1B {
@@ -870,6 +872,11 @@ mod tests {
     assert_eq!(
       scan_output(&[b"\x1b]0;ti", b"tle\x1b", b"\\x"]),
       vec![Item::Osc(b"0;title".to_vec()), Item::Text("x".into())]
+    );
+    // A UTF-8 continuation byte 0x9C is body, not an 8-bit ST.
+    assert_eq!(
+      scan_output(&["\x1b]0;\u{2733} t\x07".as_bytes()]),
+      vec![Item::Osc("0;\u{2733} t".as_bytes().to_vec())]
     );
   }
 
