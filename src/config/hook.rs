@@ -49,7 +49,8 @@ pub fn watch_idle(
   tokio::spawn(async move {
     let mut active = false;
     while let Some(set) = watch.recv().await {
-      let was = std::mem::replace(&mut active, set.iter().any(|t| t.active));
+      let was =
+        std::mem::replace(&mut active, set.tasks.iter().any(|t| t.active));
       if was && !active {
         hook.run(&pc, &config, console.as_ref());
       }

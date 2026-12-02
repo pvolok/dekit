@@ -64,12 +64,11 @@ painted as a true-color terminal with `italic`, `strikethrough`, and
 - `paste` with `{text}`.
 - `focus` with `{gained}`.
 - `resize` with `{width, height, cell_width?, cell_height?}`: the client's new size in cells and, when its terminal said, the size of a cell in pixels.
-- `screen` with a screen command as params: `scroll {delta, unit}`, `copy-enter`, `copy-leave`, `copy-move {dir}`, `copy-select`, `copy-yank`. These act on the attached screen for every observer, as a tmux window would.
+- `screen` with a screen command as params: `scroll {delta, unit}`, `scroll-to-bottom`, `copy-enter`, `copy-leave`, `copy-move {dir}`, `copy-select`, `copy-yank`. These act on the attached screen for every observer, as a tmux window would.
 
 Keys, mouse, and pastes are interpreted by the attached task: a process
-task feeds them to its pty (in copy mode they drive the selection), a
-console treats them as UI input. Events that fail to decode are dropped,
-not fatal.
+task feeds them to its pty (in copy mode they drive the selection).
+Events that fail to decode are dropped, not fatal.
 
 ## Server events
 

@@ -2162,13 +2162,13 @@ fn names(set: Vec<SetTask>) -> Vec<(String, bool)> {
 }
 
 async fn next_set(
-  watch: &mut UnboundedReceiver<Vec<SetTask>>,
+  watch: &mut UnboundedReceiver<WatchedSet>,
 ) -> Vec<(String, bool)> {
   let set = tokio::time::timeout(Duration::from_secs(1), watch.recv())
     .await
     .expect("timed out waiting for the set")
     .expect("set watch closed");
-  names(set)
+  names(set.tasks)
 }
 
 fn set(tasks: &[(&str, bool)]) -> Vec<(String, bool)> {
@@ -3257,12 +3257,14 @@ async fn a_task_holds_at_most_one_timer() {
     |_| Box::new(crate::kernel::task::TargetTask),
   );
   let step = |kernel: &mut Kernel, timers: &mut StateTimers, command| {
+    let seq = kernel.graph.logs.seq();
     let _ = kernel.dispatch(KernelMessage { from: a, command });
-    kernel.after_dispatch(timers);
+    kernel.after_dispatch(timers, seq);
     (timers.queue.len(), timers.keys.len())
   };
   let mut timers = StateTimers::new();
-  kernel.after_dispatch(&mut timers);
+  let seq = kernel.graph.logs.seq();
+  kernel.after_dispatch(&mut timers, seq);
   for _ in 0..10 {
     // Running, under its ready timeout.
     assert_eq!(kernel.graph.tasks[&a].state, TaskState::Running);

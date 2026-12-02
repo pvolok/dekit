@@ -51,17 +51,46 @@ async fn print_logs(runner: &RunnerSpec, args: LogsArgs) -> anyhow::Result<()> {
       conn.hello().app
     );
   }
-  let request = RpcRequest::Logs {
-    targets: args.targets,
-    follow: args.follow,
-    lines: args.lines,
-    since_ms: args.since_ms,
-  };
-  let result: LogsResult =
-    serde_json::from_value(conn.request(request).await?)?;
   let color = io::stdout().is_terminal() && crate::help::help::color_enabled();
-  let mut printer = Printer::new(args.prefix, args.json, color, &result.tasks);
-  if !printer.print(&result.records)? || !args.follow {
+  let mut remaining = args.lines;
+  let mut after_seq = None;
+  let mut since_ms = args.since_ms;
+  let mut printer: Option<Printer> = None;
+  loop {
+    let request = RpcRequest::Logs {
+      targets: args.targets.clone(),
+      follow: args.follow,
+      lines: remaining,
+      since_ms,
+      after_seq,
+    };
+    let result: LogsResult =
+      serde_json::from_value(conn.request(request).await?)?;
+    let printer = printer.get_or_insert_with(|| {
+      Printer::new(args.prefix, args.json, color, &result.tasks)
+    });
+    if !printer.print(&result.records)? {
+      return Ok(());
+    }
+    if args.follow || !result.more {
+      break;
+    }
+    if let Some(left) = &mut remaining {
+      *left = left.saturating_sub(result.records.len());
+      if *left == 0 {
+        break;
+      }
+    }
+    let Some(last) = result.records.iter().rev().find_map(|r| r.seq) else {
+      break;
+    };
+    after_seq = Some(last);
+    since_ms = None;
+  }
+  let Some(mut printer) = printer else {
+    return Ok(());
+  };
+  if !args.follow {
     return Ok(());
   }
   loop {
@@ -109,11 +138,13 @@ impl Printer {
   /// to do.
   fn print(&mut self, records: &[RpcLogRecord]) -> anyhow::Result<bool> {
     let mut out = io::stdout().lock();
-    let written = records.iter().try_for_each(|record| {
-      let line = self.line(record);
-      writeln!(out, "{line}")?;
-      out.flush()
-    });
+    let written = records
+      .iter()
+      .try_for_each(|record| {
+        let line = self.line(record);
+        writeln!(out, "{line}")
+      })
+      .and_then(|()| out.flush());
     match written {
       Ok(()) => Ok(true),
       Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),

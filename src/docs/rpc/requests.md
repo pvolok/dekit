@@ -36,7 +36,7 @@ the same.
 - cmd: wait
   desc: "Params `{target?, command?, for?, timeout_ms?}`; result `{}`, or `{matched}` for a command, then the connection is a wait session (|rpc/requests#waits|). Feature `wait`."
 - cmd: logs
-  desc: "Params `{targets?, follow?, lines?, since_ms?}`, default every task (`**`); result `{tasks, records}`, then with `follow` the connection carries new records (|rpc/requests#logs|). Feature `logs`."
+  desc: "Params `{targets?, follow?, lines?, since_ms?, after_seq?}`, default every task (`**`); result `{tasks, records, more?}`, then with `follow` the connection carries new records (|rpc/requests#logs|). Feature `logs`."
 :::
 
 A target is written as on the command line (|start/targets|): a path, a
@@ -209,6 +209,10 @@ its `records` the last `lines` of what they logged (every one kept, by
 default), only those logged within the last `since_ms` if
 given, in the order they were logged; without `follow`, the lines the
 tasks are writing come last, as `open` records, unless `lines` is 0.
+When the records do not fit in one frame, without `follow` the result
+sets `more: true` (ask again with `after_seq` set to the last record's
+`seq`, and `open` records come on the final page); with `follow`, the
+rest of the backlog follows as `logs` events.
 
 A record is `{seq?, time_ms?, task, kind, ...}`: `seq` orders records
 across the runner's tasks, `time_ms` is when it was logged (ms since the

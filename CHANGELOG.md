@@ -1,8 +1,11 @@
 ## Unreleased
 
+- The console now runs in `dekit` rather than as a task in the
+  runner; an older runner needs `dekit runner upgrade` before the
+  console can show it
 - The console shows a service as `STARTING` until its ready check
   passes, and a task winding down as `STOPPING`, instead of `UP`; a
-  group's count takes only the tasks that are up
+  group's count takes only the tasks that are up (#253)
 - `projects:` in the user config lists your projects: roots, and
   `~/projects/*` for every dir in a folder. The console's `switch` tab (`<P>`)
   shows them, running or not
@@ -10,21 +13,32 @@
 - `toggle-all-projects`, in the console's commands menu, shows the
   tasks of every running project, each under a row of its own; again,
   it goes back to one project. It has no default key
-- `dekit logs [TARGET...]`
+- `dekit logs [TARGET...]` prints merged task logs with `-f`, `-n`,
+  `--since`, `--no-prefix`, and `--json`
 - A key binding can be several keys typed one after another, written as
   in vim: `gg`, `<C-w>v`
 - `keymap.global` holds bindings for every focus, over the focus's own
 - `keymap.<name>` is a table of bindings that `open-table` opens for
   the next binding, from any key; `send-opener` sends the keys that
-  opened it, and `<opener>` binds them. By default `<C-a>` opens
-  `leader`: `<C-a><Tab>` toggles the focus, and `<C-a><C-a>` sends
-  `<C-a>` to the task
+  opened it, and `<opener>` binds them. By default `<C-a>` in
+  `keymap.global` now opens `leader` instead of toggling focus directly:
+  `<C-a><Tab>` toggles the focus, and `<C-a><C-a>` sends `<C-a>` to the
+  task. User configs that previously unbound or rebound `<C-a>` in
+  `tasks`, `term`, or `term_copy` should unbind or rebind it in
+  `keymap.global`
+- `scroll-to-bottom`, bound to `<End>`, jumps back to the bottom of the
+  task screen or copy-mode snapshot
 - Key bindings work on non-Latin layouts: a key that types no ASCII
   character counts as the US key in its place, when the terminal
   reports it
+- Restore the terminal's own cursor style at exit instead of leaving
+  xterm/rxvt with a blinking block (#254)
 - Fix the console opening on a collapsed folder instead of the first
   row (#255). It opens on the first row, a folder or a task, and leaves
   a collapsed folder collapsed
+- RPC: `watch`, `write_back`, and `logs` methods; `reload` `plan`; the
+  `screen-state` event, `scroll-to-bottom` screen command, and
+  `cursor_reset` in terminal capabilities
 
 ## 0.10.3 - 2026-10-25
 

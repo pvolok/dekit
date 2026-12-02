@@ -201,7 +201,7 @@ pub enum KernelCommand {
   /// Sends the tasks the selectors match at once, and again whenever
   /// that changes: a task joins or leaves, is renamed, or becomes active
   /// or idle. Dropping the receiver ends it.
-  WatchSet(Vec<TaskSelector>, UnboundedSender<Vec<SetTask>>),
+  WatchSet(Vec<TaskSelector>, UnboundedSender<WatchedSet>),
   /// Waits until a set of tasks meets a condition (`WaitCond`),
   /// reporting on the request's channel; dropping the receiver ends it.
   Wait(Box<WaitRequest>),
@@ -328,6 +328,15 @@ pub struct SetTask {
   pub name: String,
   /// Starting, running, ready, stopping, or in backoff (coming back).
   pub active: bool,
+}
+
+/// A `WatchSet` snapshot, with the log store's `seq` before the kernel
+/// step that produced it so a follower doesn't miss records logged by a
+/// newly added task before the set update arrives.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatchedSet {
+  pub tasks: Vec<SetTask>,
+  pub seq: u64,
 }
 
 /// Where a task stands in a wait.
@@ -761,7 +770,7 @@ impl TaskContext {
   pub fn watch_set(
     &self,
     selectors: Vec<TaskSelector>,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Vec<SetTask>> {
+  ) -> tokio::sync::mpsc::UnboundedReceiver<WatchedSet> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     self.send(KernelCommand::WatchSet(selectors, tx));
     rx

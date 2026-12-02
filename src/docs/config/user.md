@@ -8,8 +8,9 @@ order: 50
 Key bindings, TUI settings, and the list of your projects are yours, so
 they live in your user config rather than in `dekit.yaml`: `~/.config/dekit/config.yaml`
 (`$XDG_CONFIG_HOME/dekit/config.yaml` when that is set,
-`%APPDATA%\dekit\config.yaml` on Windows). A runner reads it when it
-starts. If the file has an error, dekit warns and skips that part.
+`%APPDATA%\dekit\config.yaml` on Windows). The console reads it when it
+opens and reloads it when it changes. If the file has an error, dekit
+warns and skips that part.
 
 ```yaml
 tui:
@@ -73,8 +74,9 @@ list comes to.
 :::
 
 In the console, `<P>` lists the runner in focus, then the projects, then
-the other running runners. Picking one that runs selects its group in the
-task list; one that does not run is started, and added to it.
+the other running runners. Picking one switches the console to it
+(starting its runner if it is not up), or selects its group when
+all-projects mode is on.
 
 ## Agent
 
@@ -239,7 +241,7 @@ show-main-menu (the
 menu under the `dekit` badge, also by clicking it), detach, quit (stops
 the runner without saving, like |cli/runner/stop|),
 `{action: show-runner-select, tab: open}` to open a project from any
-directory (`tab` is `projects`, `recent`, or `open`), `{action: switch-runner, kind: project, root: /abs/path}` to
+directory (`tab` is `switch`, `recent`, or `open`), `{action: switch-runner, kind: project, root: /abs/path}` to
 show another runner's tasks, toggle-all-projects to show every running
 project's (|cli/attach|), and
 `{action: command, command: {...}}` to run any command from

@@ -18,7 +18,8 @@ use super::{
     KernelCommand, KernelMessage, KernelQuery, MoveError, MoveTask, Place,
     RegisterError, Registration, SetTask, SpaceSelector, TaskDescription,
     TaskExplain, TaskInfo, TaskSelector, TaskUpdate, Verb, WaitCond, WaitEvent,
-    WaitMark, WaitOn, WaitRequest, WaitTask, WaitVerdict, task_name,
+    WaitMark, WaitOn, WaitRequest, WaitTask, WaitVerdict, WatchedSet,
+    task_name,
   },
   namespace::Namespace,
   path_trie::PathConflict,
@@ -57,7 +58,7 @@ fn backoff_delay(attempts: u32) -> Duration {
 /// A `WatchSet` in progress, with the set as last sent.
 struct SetWatch {
   selectors: Vec<TaskSelector>,
-  sender: UnboundedSender<Vec<SetTask>>,
+  sender: UnboundedSender<WatchedSet>,
   last: Vec<SetTask>,
 }
 
@@ -754,13 +755,20 @@ impl Graph {
   fn watch_set(
     &mut self,
     selectors: Vec<TaskSelector>,
-    sender: UnboundedSender<Vec<SetTask>>,
+    sender: UnboundedSender<WatchedSet>,
   ) {
     // A watch whose receiver is gone goes now: without a state change,
     // `check_set_watches` would not get to it.
     self.set_watches.retain(|watch| !watch.sender.is_closed());
     let last = self.set_of(&selectors);
-    if sender.send(last.clone()).is_ok() {
+    let seq = self.logs.seq();
+    if sender
+      .send(WatchedSet {
+        tasks: last.clone(),
+        seq,
+      })
+      .is_ok()
+    {
       self.set_watches.push(SetWatch {
         selectors,
         sender,
@@ -769,7 +777,7 @@ impl Graph {
     }
   }
 
-  fn check_set_watches(&mut self) {
+  fn check_set_watches(&mut self, seq: u64) {
     let mut watches = std::mem::take(&mut self.set_watches);
     watches.retain_mut(|watch| {
       let set = self.set_of(&watch.selectors);
@@ -777,7 +785,7 @@ impl Graph {
         return !watch.sender.is_closed();
       }
       watch.last = set.clone();
-      watch.sender.send(set).is_ok()
+      watch.sender.send(WatchedSet { tasks: set, seq }).is_ok()
     });
     self.set_watches = watches;
   }
@@ -2998,7 +3006,8 @@ impl Kernel {
   pub async fn run(mut self) {
     // Made here, in the runtime whose clock it follows.
     let mut timers = StateTimers::new();
-    self.after_dispatch(&mut timers);
+    let seq = self.graph.logs.seq();
+    self.after_dispatch(&mut timers, seq);
     loop {
       // Deferred messages take one turn each, as if they had arrived
       // right after the thaw.
@@ -3023,10 +3032,11 @@ impl Kernel {
         },
       };
       self.graph.now = Instant::now();
+      let seq = self.graph.logs.seq();
       if self.dispatch(msg) {
         break;
       }
-      self.after_dispatch(&mut timers);
+      self.after_dispatch(&mut timers, seq);
       if self.graph.quitting && self.graph.no_active_tasks() {
         break;
       }
@@ -3035,14 +3045,14 @@ impl Kernel {
   }
 
   /// Settles and sets timers; skipped while frozen so nothing drives.
-  fn after_dispatch(&mut self, timers: &mut StateTimers) {
+  fn after_dispatch(&mut self, timers: &mut StateTimers, seq: u64) {
     if self.graph.frozen.is_some() {
       return;
     }
     self.graph.settle();
     let changed = std::mem::take(&mut self.graph.state_changed);
     if changed {
-      self.graph.check_set_watches();
+      self.graph.check_set_watches(seq);
     }
     self.graph.check_waits(changed);
     timers.update(&mut self.graph);

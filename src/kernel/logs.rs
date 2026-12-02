@@ -107,6 +107,11 @@ impl LogStore {
     self.inner.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
+  /// The last seq given out.
+  pub fn seq(&self) -> u64 {
+    self.lock().seq
+  }
+
   /// Gives the task a log. Records for a task without one are ignored,
   /// so a task removed while it still reports leaves nothing behind.
   pub fn add_task(&self, task: TaskId) {
@@ -194,6 +199,79 @@ impl LogStore {
       open,
       cursor,
     }
+  }
+
+  /// The tasks' records strictly after `after_seq` (up to `lines` of the
+  /// earliest ones, from `since` on if given) and their lines under way.
+  /// Used to continue a `logs` response that had to be split across
+  /// frames.
+  pub fn tail_after(
+    &self,
+    tasks: &[TaskId],
+    after_seq: u64,
+    lines: usize,
+    since: Option<SystemTime>,
+  ) -> Tail {
+    let inner = self.lock();
+    let mut records = Vec::new();
+    let mut open = Vec::new();
+    let mut next = HashMap::new();
+    for &task in tasks {
+      let Some(ring) = inner.rings.get(&task) else {
+        continue;
+      };
+      let recent = |time: SystemTime| since.is_none_or(|since| time >= since);
+      let from = ring.records.partition_point(|r| r.seq <= after_seq);
+      let kept = ring.records.range(from..).filter(|r| recent(r.time));
+      records.extend(kept.take(lines).cloned());
+      if let Some((time, line)) = &ring.open
+        && recent(*time)
+      {
+        open.push((task, line.clone()));
+      }
+      next.insert(task, ring.end());
+    }
+    records.sort_unstable_by_key(|r| r.seq);
+    records.truncate(lines);
+    let cursor = Cursor {
+      seq: inner.seq,
+      next,
+    };
+    Tail {
+      records,
+      open,
+      cursor,
+    }
+  }
+
+  /// Updates `cursor` when the watched set changes at `seq`: tasks that
+  /// left are dropped from it, and tasks new to it start right after
+  /// `seq` (even if `cursor.seq` already moved past `seq` before the
+  /// set update arrived). Returns true when a newly joined task already
+  /// has unread records after `seq`.
+  pub fn update_cursor(
+    &self,
+    cursor: &mut Cursor,
+    tasks: &[TaskId],
+    seq: u64,
+  ) -> bool {
+    let inner = self.lock();
+    cursor.next.retain(|id, _| tasks.contains(id));
+    let mut has_unread = false;
+    for &task in tasks {
+      if cursor.next.contains_key(&task) {
+        continue;
+      }
+      let Some(ring) = inner.rings.get(&task) else {
+        continue;
+      };
+      let idx = ring.records.partition_point(|r| r.seq <= seq);
+      if idx < ring.records.len() {
+        has_unread = true;
+      }
+      cursor.next.insert(task, ring.evicted + idx as u64);
+    }
+    has_unread
   }
 
   /// The tasks' records after `cursor`, merged by seq, which moves past
@@ -421,5 +499,49 @@ mod tests {
     lines(&store, A, &["a1"]);
     assert!(last.has_changed().unwrap());
     assert_eq!(*last.borrow_and_update(), 1);
+  }
+
+  #[test]
+  fn update_cursor_keeps_early_records_of_a_joining_task() {
+    let store = store();
+    lines(&store, A, &["a1"]);
+    let mut cursor = store.tail(&[A], usize::MAX, None).cursor;
+    // B joins the set at `join_seq`, logs immediately, and another read
+    // on `[A]` advances `cursor.seq` before the follower sees the set
+    // change.
+    let join_seq = store.seq();
+    store.push(B, [RecordKind::Started], None);
+    lines(&store, B, &["b1"]);
+    lines(&store, A, &["a2"]);
+    assert_eq!(read_texts(&store.read(&[A], &mut cursor)), ["a2"]);
+
+    assert!(store.update_cursor(&mut cursor, &[A, B], join_seq));
+    assert_eq!(
+      read_texts(&store.read(&[A, B], &mut cursor)),
+      [
+        format!(
+          "{:?}",
+          Item::Record(Record {
+            seq: 2,
+            time: store.tail(&[B], usize::MAX, None).records[0].time,
+            task: B,
+            kind: RecordKind::Started,
+          })
+        ),
+        "b1".into(),
+      ]
+    );
+  }
+
+  #[test]
+  fn tail_after_continues_from_seq() {
+    let store = store();
+    lines(&store, A, &["a1", "a2"]);
+    lines(&store, B, &["b1"]);
+    lines(&store, A, &["a3"]);
+    let tail = store.tail_after(&[A, B], 2, 1, None);
+    assert_eq!(texts(&tail.records), [(B, "b1".into())]);
+    let rest = store.tail_after(&[A, B], 3, usize::MAX, None);
+    assert_eq!(texts(&rest.records), [(A, "a3".into())]);
   }
 }

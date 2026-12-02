@@ -96,12 +96,12 @@ impl Projects {
 
   /// The roots an entry lists, and whether it is a `dir/*`.
   fn roots(&self, text: &str) -> anyhow::Result<(Vec<PathBuf>, bool)> {
-    if !(text.starts_with('/') || text == "~" || text.starts_with("~/")) {
+    if !is_valid_entry(text, cfg!(windows)) {
       bail!("'{text}' is not absolute or under ~/");
     }
     let (dir, all) = split_all(text);
     let Some(dir) = untilde(dir, self.home.as_deref()) else {
-      bail!("HOME is not set");
+      bail!("HOME (or USERPROFILE) is not set");
     };
     let dir = canonical(dir);
     if !all {
@@ -118,13 +118,54 @@ impl Projects {
   }
 }
 
-/// `dir/*` as the dir and true, else the path and false.
-fn split_all(text: &str) -> (&str, bool) {
-  match text.strip_suffix("/*") {
-    Some("") => ("/", true),
-    Some(dir) => (dir, true),
-    None => (text, false),
+fn is_valid_entry(text: &str, windows: bool) -> bool {
+  if text == "~"
+    || text.starts_with("~/")
+    || (windows && text.starts_with("~\\"))
+  {
+    return true;
   }
+  if windows {
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3
+      && bytes[0].is_ascii_alphabetic()
+      && bytes[1] == b':'
+      && matches!(bytes[2], b'\\' | b'/');
+    let unc = bytes.len() >= 2
+      && matches!((bytes[0], bytes[1]), (b'\\', b'\\') | (b'/', b'/'));
+    drive || unc
+  } else {
+    text.starts_with('/')
+  }
+}
+
+/// `dir/*` (or `dir\*` on Windows) as the dir and true, else the path
+/// and false.
+fn split_all(text: &str) -> (&str, bool) {
+  split_all_with(text, cfg!(windows))
+}
+
+fn split_all_with(text: &str, windows: bool) -> (&str, bool) {
+  let stripped = text.strip_suffix("/*").map(|dir| (dir, "/")).or_else(|| {
+    windows
+      .then(|| text.strip_suffix("\\*").map(|dir| (dir, "\\")))
+      .flatten()
+  });
+  let Some((dir, sep)) = stripped else {
+    return (text, false);
+  };
+  if dir.is_empty() {
+    return (sep, true);
+  }
+  // Keep the root separator on a drive root (`C:\*` -> `C:\`).
+  if windows
+    && dir.len() == 2
+    && dir.as_bytes()[0].is_ascii_alphabetic()
+    && dir.as_bytes()[1] == b':'
+  {
+    return (&text[..3], true);
+  }
+  (dir, true)
 }
 
 /// The dirs in `dir`, hidden ones left out, by name.
@@ -151,19 +192,30 @@ fn basename(root: &Path) -> String {
     .unwrap_or_else(|| root.display().to_string())
 }
 
-/// `~` and `~/...` under `home`; none when that is needed and there is
-/// no home. Any other path is as given.
+/// `~` and `~/...` (plus `~\...` on Windows) under `home`; none when
+/// that is needed and there is no home. Any other path is as given.
 pub fn untilde(path: &str, home: Option<&Path>) -> Option<PathBuf> {
-  if path != "~" && !path.starts_with("~/") {
-    return Some(PathBuf::from(path));
-  }
-  Some(match path.strip_prefix("~/") {
-    Some(rest) => home?.join(rest),
-    None => home?.to_path_buf(),
-  })
+  untilde_with(path, home, cfg!(windows))
 }
 
-/// A path, under `~/` when it is in `home`.
+fn untilde_with(
+  path: &str,
+  home: Option<&Path>,
+  windows: bool,
+) -> Option<PathBuf> {
+  if path == "~" {
+    return Some(home?.to_path_buf());
+  }
+  let rest = path
+    .strip_prefix("~/")
+    .or_else(|| windows.then(|| path.strip_prefix("~\\")).flatten());
+  match rest {
+    Some(rest) => Some(home?.join(rest)),
+    None => Some(PathBuf::from(path)),
+  }
+}
+
+/// A path, under `~/` (or `~\` on Windows) when it is in `home`.
 fn tilde_with(path: &Path, home: Option<&Path>) -> String {
   if let Some(home) = home
     && let Ok(rest) = path.strip_prefix(home)
@@ -172,7 +224,7 @@ fn tilde_with(path: &Path, home: Option<&Path>) -> String {
     return if rest.is_empty() {
       "~".to_string()
     } else {
-      format!("~/{rest}")
+      format!("~{}{rest}", std::path::MAIN_SEPARATOR)
     };
   }
   path.to_string_lossy().into_owned()
@@ -241,13 +293,52 @@ mod tests {
 
   #[test]
   fn tilde_paths() {
+    let sep = std::path::MAIN_SEPARATOR;
     let home = Path::new("/home/me");
-    assert_eq!(tilde_with(Path::new("/home/me/dev"), Some(home)), "~/dev");
+    assert_eq!(
+      tilde_with(&home.join("dev"), Some(home)),
+      format!("~{sep}dev")
+    );
     assert_eq!(tilde_with(home, Some(home)), "~");
     assert_eq!(tilde_with(Path::new("/srv/x"), Some(home)), "/srv/x");
     assert_eq!(untilde("~", Some(home)), Some(home.to_path_buf()));
     assert_eq!(untilde("~/dev", Some(home)), Some(home.join("dev")));
     assert_eq!(untilde("~/dev", None), None);
     assert_eq!(untilde("/srv", None), Some("/srv".into()));
+  }
+
+  #[test]
+  fn windows_paths_and_separators() {
+    assert!(is_valid_entry(r"C:\dev\app", true));
+    assert!(is_valid_entry("C:/dev/*", true));
+    assert!(is_valid_entry(r"\\server\share\proj", true));
+    assert!(is_valid_entry(r"~\dev\*", true));
+    assert!(is_valid_entry("~/dev/*", true));
+    assert!(is_valid_entry("~", true));
+    assert!(!is_valid_entry("C:dev", true));
+    assert!(!is_valid_entry(r"\dev", true));
+    assert!(!is_valid_entry("/dev", true));
+    assert!(!is_valid_entry("dev", true));
+
+    assert_eq!(split_all_with(r"C:\dev\*", true), (r"C:\dev", true));
+    assert_eq!(split_all_with("C:/dev/*", true), ("C:/dev", true));
+    assert_eq!(split_all_with(r"C:\*", true), (r"C:\", true));
+    assert_eq!(split_all_with("C:/*", true), ("C:/", true));
+    assert_eq!(split_all_with(r"~\*", true), ("~", true));
+    assert_eq!(
+      split_all_with(r"\\server\share\*", true),
+      (r"\\server\share", true)
+    );
+    assert_eq!(split_all_with(r"C:\dev", true), (r"C:\dev", false));
+
+    let home = Path::new("/users/me");
+    assert_eq!(
+      untilde_with(r"~\dev", Some(home), true),
+      Some(home.join("dev"))
+    );
+    assert_eq!(
+      untilde_with(r"~\dev", Some(home), false),
+      Some(PathBuf::from(r"~\dev"))
+    );
   }
 }

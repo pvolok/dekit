@@ -94,7 +94,8 @@ pub enum RpcRequest {
   /// What tasks logged: the last `lines` records of the tasks `targets`
   /// match (all of them by default), from `since_ms` ago on. With
   /// `follow`, the connection then carries new records for the rest of
-  /// it, as the set changes.
+  /// it, as the set changes. `after_seq` continues a response that set
+  /// `more`.
   Logs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     targets: Vec<Target>,
@@ -105,6 +106,8 @@ pub enum RpcRequest {
     lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_seq: Option<u64>,
   },
   /// Replace the runner live with the given binary.
   /// The reply comes from the new binary after activation, as
@@ -472,6 +475,10 @@ pub struct LogsResult {
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tasks: Vec<String>,
   pub records: Vec<RpcLogRecord>,
+  /// More records follow what fit in one frame: ask again with
+  /// `after_seq` set to the last record's `seq`.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub more: bool,
 }
 
 /// One record of a task's log. `seq` orders records across the runner's
@@ -708,12 +715,21 @@ mod tests {
         follow: false,
         lines: Some(100),
         since_ms: None,
+        after_seq: None,
       },
       RpcRequest::Logs {
         targets: vec![Target::glob("web/*"), Target::tag("db")],
         follow: true,
         lines: None,
         since_ms: Some(600_000),
+        after_seq: None,
+      },
+      RpcRequest::Logs {
+        targets: vec![Target::glob("web")],
+        follow: false,
+        lines: Some(50),
+        since_ms: None,
+        after_seq: Some(42),
       },
       RpcRequest::Watch { target: None },
       RpcRequest::Watch {
@@ -794,6 +810,7 @@ mod tests {
         "logs",
         r#"{"follow":true,"since_ms":600000,"targets":["web/*","+db"]}"#,
       ),
+      ("logs", r#"{"after_seq":42,"lines":50,"targets":["web"]}"#),
       ("watch", r#"null"#),
       ("watch", r#"{"target":"web/*"}"#),
       // `reload-plan`: the choices of a plan a dry reload answered.
@@ -1005,6 +1022,7 @@ mod tests {
           },
         ),
       ],
+      more: false,
     };
     let json = serde_json::to_string(&logs).unwrap();
     assert_eq!(

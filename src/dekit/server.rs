@@ -739,6 +739,7 @@ pub async fn dispatch_connection(
             follow: true,
             lines,
             since_ms,
+            after_seq,
           }) => {
             // Earlier requests are answered before the records start, as
             // for a wait.
@@ -764,6 +765,7 @@ pub async fn dispatch_connection(
                 targets,
                 lines,
                 since_ms,
+                after_seq,
               },
             )
             .await;
@@ -1073,11 +1075,13 @@ async fn handle_rpc(
       follow: false,
       lines,
       since_ms,
+      after_seq,
     } => {
       let params = LogsParams {
         targets,
         lines,
         since_ms,
+        after_seq,
       };
       logs(pc, params).await
     }
@@ -1644,6 +1648,7 @@ mod tests {
       follow: false,
       lines,
       since_ms: None,
+      after_seq: None,
     };
     request(
       &mut sender,
@@ -1699,6 +1704,7 @@ mod tests {
         follow: true,
         lines: None,
         since_ms: None,
+        after_seq: None,
       },
     )
     .await;
@@ -1752,6 +1758,206 @@ mod tests {
     quit(&ctx, kernel_handle).await;
   }
 
+  /// Records past `MAX_FRAME` (16 MiB) paginate via `more` / `after_seq`
+  /// for snapshot `logs` and split across `logs` events for `follow`.
+  #[tokio::test]
+  async fn large_logs_split_across_frames_for_snapshot_and_follow() {
+    let (ctx, ids, kernel_handle) = logs_fixture(&["web"]);
+    // 1,200 × 16 KiB ≈ 19.2 MiB (> MAX_FRAME = 16 MiB).
+    let count = 1_200usize;
+    let payload = "x".repeat(16 * 1024);
+    let batch: Vec<&str> = vec![payload.as_str(); count];
+    log(&ctx, ids[0], &batch, Some("tail-open"));
+
+    let (mut sender, mut receiver, connection) = serve_duplex(&ctx, None);
+    client_handshake(&mut sender, &mut receiver).await.unwrap();
+
+    // Non-follow snapshot paginates through every record plus the open line.
+    let mut after_seq = None;
+    let mut id = 1u64;
+    let mut pages = 0usize;
+    let mut seen_lines = 0usize;
+    let mut saw_open = false;
+    loop {
+      request(
+        &mut sender,
+        id,
+        RpcRequest::Logs {
+          targets: Vec::new(),
+          follow: false,
+          lines: None,
+          since_ms: None,
+          after_seq,
+        },
+      )
+      .await;
+      id += 1;
+      let result: crate::protocol::rpc::LogsResult =
+        serde_json::from_value(response(&mut receiver).await.unwrap()).unwrap();
+      pages += 1;
+      for record in &result.records {
+        match &record.kind {
+          crate::protocol::rpc::RpcLogKind::Line { text } => {
+            assert_eq!(text.len(), payload.len());
+            seen_lines += 1;
+          }
+          crate::protocol::rpc::RpcLogKind::Open { text } => {
+            assert_eq!(text, "tail-open");
+            assert!(!result.more, "open line must wait for the last page");
+            saw_open = true;
+          }
+          other => panic!("unexpected record: {other:?}"),
+        }
+      }
+      if !result.more {
+        break;
+      }
+      after_seq = result.records.iter().rev().find_map(|r| r.seq);
+      assert!(after_seq.is_some());
+    }
+    assert!(pages > 1, "expected multiple pages, got {pages}");
+    assert_eq!(seen_lines, count);
+    assert!(saw_open);
+
+    // Follow streams the oversized backlog across the ok response + events.
+    request(
+      &mut sender,
+      id,
+      RpcRequest::Logs {
+        targets: Vec::new(),
+        follow: true,
+        lines: None,
+        since_ms: None,
+        after_seq: None,
+      },
+    )
+    .await;
+    let first: crate::protocol::rpc::LogsResult =
+      serde_json::from_value(response(&mut receiver).await.unwrap()).unwrap();
+    assert!(!first.more);
+    let mut got = first.records.len();
+    assert!(got < count, "expected backlog to split across events");
+    while got < count {
+      let (name, ev) = next_event(&mut receiver).await;
+      assert_eq!(name, "logs");
+      let ev: crate::protocol::rpc::LogsResult =
+        serde_json::from_value(ev).unwrap();
+      got += ev.records.len();
+    }
+    assert_eq!(got, count);
+
+    // Oversized live batch also splits cleanly across events.
+    log(&ctx, ids[0], &batch, None);
+    let mut live = 0usize;
+    let mut live_events = 0usize;
+    while live < count {
+      let (name, ev) = next_event(&mut receiver).await;
+      assert_eq!(name, "logs");
+      let ev: crate::protocol::rpc::LogsResult =
+        serde_json::from_value(ev).unwrap();
+      live += ev.records.len();
+      live_events += 1;
+    }
+    assert_eq!(live, count);
+    assert!(
+      live_events > 1,
+      "expected live batch to split across events"
+    );
+
+    drop(sender);
+    drop(receiver);
+    timeout(Duration::from_secs(2), connection)
+      .await
+      .unwrap()
+      .unwrap();
+    quit(&ctx, kernel_handle).await;
+  }
+
+  /// A newly added task that starts and logs immediately does not lose
+  /// its initial records in `logs -f`, even when another task logs
+  /// concurrently.
+  #[tokio::test]
+  async fn following_logs_keeps_early_records_of_a_newly_added_task() {
+    use crate::kernel::{
+      logs::RecordKind,
+      task::{Effects, ExitInfo, Task, TaskCmd},
+    };
+
+    struct BurstTask(crate::kernel::kernel_message::TaskContext);
+    impl Task for BurstTask {
+      fn handle_cmd(&mut self, cmd: TaskCmd, fx: &mut Effects) {
+        if matches!(cmd, TaskCmd::Start(_)) {
+          self.0.logs().push(
+            self.0.task_id,
+            [
+              RecordKind::Started,
+              RecordKind::Line("first-line".into()),
+              RecordKind::Exited(ExitInfo::code(0)),
+            ],
+            None,
+          );
+          fx.started();
+          fx.stopped(ExitInfo::code(0));
+        }
+      }
+    }
+
+    let (ctx, ids, kernel_handle) = logs_fixture(&["web/a"]);
+    let (mut sender, mut receiver, connection) = serve_duplex(&ctx, None);
+    client_handshake(&mut sender, &mut receiver).await.unwrap();
+    request(
+      &mut sender,
+      1,
+      RpcRequest::Logs {
+        targets: vec![Target::glob("web/*")],
+        follow: true,
+        lines: None,
+        since_ms: None,
+        after_seq: None,
+      },
+    )
+    .await;
+    response(&mut receiver).await.unwrap();
+
+    // Register and autostart `web/b` while also logging on `web/a`.
+    let _b = ctx.pc.register(
+      TaskDef {
+        path: Some(TaskPath::new("web/b").unwrap()),
+        pinned: true,
+        ..Default::default()
+      },
+      Box::new(|tc| Box::new(BurstTask(tc))),
+    );
+    log(&ctx, ids[0], &["a-concurrent"], None);
+
+    let mut seen = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !seen.iter().any(|line| line == "web/b exited") {
+      let left = deadline.saturating_duration_since(std::time::Instant::now());
+      assert!(!left.is_zero(), "missed web/b records; saw {seen:?}");
+      let (name, ev) = timeout(left, next_event(&mut receiver)).await.unwrap();
+      assert_eq!(name, "logs");
+      seen.extend(logged(&ev));
+    }
+    let b_lines: Vec<&str> = seen
+      .iter()
+      .map(String::as_str)
+      .filter(|line| line.starts_with("web/b "))
+      .collect();
+    assert_eq!(
+      b_lines,
+      ["web/b started", "web/b line first-line", "web/b exited"]
+    );
+
+    drop(sender);
+    drop(receiver);
+    timeout(Duration::from_secs(2), connection)
+      .await
+      .unwrap()
+      .unwrap();
+    quit(&ctx, kernel_handle).await;
+  }
+
   /// The log store doesn't survive an upgrade: a following client is
   /// told so by the next image.
   #[tokio::test]
@@ -1767,6 +1973,7 @@ mod tests {
         follow: true,
         lines: None,
         since_ms: None,
+        after_seq: None,
       },
     )
     .await;
