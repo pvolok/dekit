@@ -29,7 +29,12 @@ pub fn render_tasks(
 ) {
   let style = theme.block.panel(state.scope == Scope::Tasks);
   let mut block = style.draw(grid, area);
-  block.title(&format!(" {} ", config.tui.sidebar.title), style.title);
+  let title = if state.all_projects {
+    "Projects"
+  } else {
+    config.tui.sidebar.title.as_str()
+  };
+  block.title(&format!(" {title} "), style.title);
   if state.quitting {
     block.title(" QUITTING ", style.alert);
   }
@@ -66,16 +71,18 @@ pub fn render_tasks(
   {
     // The top of the list: a line on the border above it, after the
     // title.
-    let title = config.tui.sidebar.title.width() as u16 + 3;
+    let title = title.width() as u16 + 3;
     let mut line = Rect::new(inner.x, area.y, inner.width, 1);
     line.take_left(title.min(line.width));
     grid.fill_area(line, '━', accent);
   }
+  let all_projects = state.all_projects;
   let tasks = &mut state.tasks;
   for list_row in tasks.rows(inner) {
     let Some((path, node)) = tasks.row(list_row.index) else {
       continue;
     };
+    let project = all_projects && path.depth() == 1;
     let hovered = state
       .hover
       .is_some_and(|(x, y)| list_row.area.contains(x, y));
@@ -102,12 +109,29 @@ pub fn render_tasks(
     let depth = path.depth().saturating_sub(1) as u16;
     let left = PAD + INDENT.saturating_mul(depth);
     let mut area = list_row.area.inner((0, 0, 0, left));
+    // A project's row, when every project is shown: its name in color,
+    // bold while it is open, and a rule to the count: `web ───── 2/3`.
+    if project {
+      grid.fill_area(area, '─', paint(theme.tasks.mark));
+    }
     let status = area.take_right(status_text.width() as u16);
     grid.draw_text(status, &status_text, paint(status_color));
 
+    let mut text = paint(if project {
+      theme.block.header_project
+    } else {
+      theme.block.text
+    });
+    if project
+      && let Node::Group(group) = node
+      && (!group.collapsed || group.is_empty())
+    {
+      text = text.set_bold(true);
+    }
     // Groups end like directories: `web/` open, `web/…` closed over what
     // is in it.
     let (name, suffix) = match node {
+      Node::Group(_) if project => (path.name(), " "),
       // A label equal to the path would repeat the groups above.
       Node::Task(task) => match &task.label {
         Some(label) if label != path.as_str() => (label.as_str(), ""),
@@ -131,9 +155,9 @@ pub fn render_tasks(
     let edited_area = name_area.take_right(edited_w);
     let suffix_area = name_area.take_right(suffix.width() as u16);
     if name.width() > name_area.width as usize {
-      grid.draw_text(name_area.take_right(1), "…", paint(theme.block.text));
+      grid.draw_text(name_area.take_right(1), "…", text);
     }
-    grid.draw_text(name_area, name, paint(theme.block.text));
+    grid.draw_text(name_area, name, text);
     grid.draw_text(suffix_area, suffix, paint(theme.tasks.mark));
     if edited {
       let mut dot = edited_area;

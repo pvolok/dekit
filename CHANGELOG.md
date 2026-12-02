@@ -7,6 +7,9 @@
   `~/projects/*` for every dir in a folder. The console's `switch` tab (`<P>`)
   shows them, running or not
 - `dekit project list` shows what the list comes to
+- `toggle-all-projects`, in the console's commands menu, shows the
+  tasks of every running project, each under a row of its own; again,
+  it goes back to one project. It has no default key
 - `dekit logs [TARGET...]`
 - A key binding can be several keys typed one after another, written as
   in vim: `gg`, `<C-w>v`

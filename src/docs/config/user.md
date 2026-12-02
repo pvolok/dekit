@@ -240,7 +240,8 @@ menu under the `dekit` badge, also by clicking it), detach, quit (stops
 the runner without saving, like |cli/runner/stop|),
 `{action: show-runner-select, tab: open}` to open a project from any
 directory (`tab` is `projects`, `recent`, or `open`), `{action: switch-runner, kind: project, root: /abs/path}` to
-move the attachment to another runner's console, and
+show another runner's tasks, toggle-all-projects to show every running
+project's (|cli/attach|), and
 `{action: command, command: {...}}` to run any command from
 |config/hooks|.
 

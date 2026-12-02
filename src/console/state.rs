@@ -66,6 +66,9 @@ pub struct State {
   pub drag: Option<Drag>,
   /// The shown task's screen is in copy mode.
   pub copy: bool,
+  /// Each running project's tasks under a row of its own, at the top of
+  /// the list; otherwise one project's tasks at the top.
+  pub all_projects: bool,
 }
 
 pub struct Toast {

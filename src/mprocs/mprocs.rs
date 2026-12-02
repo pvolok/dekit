@@ -270,7 +270,6 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
           geometry,
           caps,
           links: vec![link],
-          all_runners: false,
           follow_user_config: false,
         });
         let app = started.app.clone();

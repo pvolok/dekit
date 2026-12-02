@@ -175,6 +175,7 @@ fn menu_items() -> Vec<MenuItem> {
     Action::ShowRunnerSelect {
       tab: RunnerTab::Open,
     },
+    Action::ToggleAllProjects,
     Action::NextTask,
     Action::PrevTask,
     Action::Expand,

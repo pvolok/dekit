@@ -4,6 +4,7 @@
 //! start; and what the config of each would change, kept current.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,10 @@ pub struct Runner {
   pub status: ConfigStatus,
   status_dirty: bool,
   status_running: bool,
+  /// Its list being followed; aborted when it stops being shown.
+  watch: tokio::task::AbortHandle,
+  /// Its path to select once its list comes in.
+  select: Option<String>,
 }
 
 /// A runner's list order, by its own ids: what each task and folder is
@@ -124,20 +129,16 @@ impl App {
     TaskId(self.next_id)
   }
 
-  /// Shows a runner: last in the list, its group collapsed unless it is
-  /// the first.
+  /// Shows a runner: in the list by name, whatever order the runners
+  /// answer in, its group collapsed unless it is the first shown.
   pub(super) fn add_runner(&mut self, link: Link) -> RunnerId {
     self.next_runner += 1;
     let id = RunnerId(self.next_runner);
-    if let Some(spec) = link.runner().cloned() {
-      // A runner the console shows is a project used recently.
-      tokio::task::spawn_blocking(move || crate::runner::recent::touch(&spec));
-    }
-    let (name, folder) = match self.all_runners {
+    let key = list_key(&link);
+    let at = (self.runners).partition_point(|r| list_key(&r.link) <= key);
+    let (name, folder) = match self.state.all_projects {
       true => {
-        let base = link
-          .runner()
-          .map_or("runner".to_string(), |spec| path_name(&runner_name(spec)));
+        let base = base_name(&link);
         let names: Vec<&str> =
           self.runners.iter().map(|r| r.name.as_str()).collect();
         let name = unique(&base, |name| names.contains(&name));
@@ -146,13 +147,17 @@ impl App {
       false => (String::new(), None),
     };
     if let (Some(folder), Ok(path)) = (folder, TaskPath::new(name.as_str())) {
-      let after = self.runners.iter().rev().find_map(|runner| runner.folder);
+      let after = at.checked_sub(1).and_then(|at| self.runners[at].folder);
       let collapsed = !self.runners.is_empty();
       self.state.tasks.add_folder(folder, path, after, collapsed);
     }
-    self.runners.push(Runner {
+    let tx = self.tx.clone();
+    let watch = link.watch(move |event| {
+      let _ = tx.send(AppMsg::Runner(id, event));
+    });
+    let runner = Runner {
       id,
-      link: link.clone(),
+      link,
       name,
       folder,
       local: HashMap::new(),
@@ -160,12 +165,39 @@ impl App {
       status: ConfigStatus::default(),
       status_dirty: true,
       status_running: false,
-    });
-    let tx = self.tx.clone();
-    link.watch(move |event| {
-      let _ = tx.send(AppMsg::Runner(id, event));
-    });
+      watch,
+      select: None,
+    };
+    self.runners.insert(at, runner);
     id
+  }
+
+  /// Shows a runner opened by hand: one the console opened on, or picked
+  /// to be shown. It is a project used recently, as one shown because it
+  /// runs is not.
+  pub(super) fn open_runner(&mut self, link: Link) -> RunnerId {
+    if let Some(spec) = link.runner().cloned() {
+      tokio::task::spawn_blocking(move || crate::runner::recent::touch(&spec));
+    }
+    self.add_runner(link)
+  }
+
+  /// Shows a runner picked to be shown, selecting it: in place of the one
+  /// shown unless the list shows every runner.
+  fn show_runner(&mut self, link: Link) {
+    if !self.state.all_projects {
+      for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
+        self.drop_runner(id);
+      }
+      self.open_runner(link);
+      return;
+    }
+    let id = self.open_runner(link);
+    if let Some(runner) = self.runner(id) {
+      let name = runner.name.clone();
+      self.state.tasks.select_path(&name);
+      self.state.tasks.expand();
+    }
   }
 
   /// Stops showing a runner.
@@ -175,6 +207,7 @@ impl App {
       return;
     };
     let runner = self.runners.remove(at);
+    runner.watch.abort();
     for local in runner.local.values() {
       self.state.tasks.remove(*local);
     }
@@ -204,7 +237,7 @@ impl App {
     &self,
     path: &str,
   ) -> Option<(RunnerId, Option<String>)> {
-    if !self.all_runners {
+    if !self.state.all_projects {
       let runner = self.runners.first()?;
       return Some((runner.id, (!path.is_empty()).then(|| path.to_string())));
     }
@@ -464,8 +497,14 @@ impl App {
         Listed::Folder(folder) => self.upsert_folder(id, folder),
       }
     }
-    if let Some(path) = selected {
-      self.state.tasks.select_path(&path);
+    let first = self.runner_mut(id).and_then(|r| r.select.take());
+    match first.and_then(|remote| self.local_path(id, &remote)) {
+      Some(path) => self.state.tasks.select_path(path.as_str()),
+      None => {
+        if let Some(path) = selected {
+          self.state.tasks.select_path(&path);
+        }
+      }
     }
   }
 
@@ -556,8 +595,41 @@ impl App {
     self.dirty = true;
   }
 
+  /// Shows every running project, or goes back to the one the selection
+  /// is in. The selection stays on what it was on.
+  pub(super) fn toggle_all_projects(&mut self) {
+    let Some(focused) = self.focused() else {
+      return;
+    };
+    let link = focused.link.clone();
+    let select = match self.state.tasks.selected() {
+      Some((_, Node::Task(task))) => self.remote_path(task),
+      Some((path, Node::Group(_))) => {
+        self.runner_at(path.as_str()).and_then(|(_, rest)| rest)
+      }
+      None => None,
+    };
+    for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
+      self.drop_runner(id);
+    }
+    self.state.all_projects = !self.state.all_projects;
+    let id = self.add_runner(link);
+    if let Some(runner) = self.runner_mut(id) {
+      runner.select = select;
+    }
+    match self.state.all_projects {
+      true => self.discovery = Some(discover(self.tx.clone())),
+      false => {
+        if let Some(discovery) = self.discovery.take() {
+          discovery.abort();
+        }
+      }
+    }
+  }
+
   /// Shows the runner at `root`: its group, when it is shown already;
-  /// otherwise it is connected to, started if it is not running.
+  /// otherwise it is connected to, started if it is not running, and
+  /// shown in place of the one shown unless the list shows every runner.
   pub(super) fn switch_runner(&mut self, kind: &str, root: &str) {
     let Some(kind) = crate::runner::RunnerKind::from_name(kind) else {
       return self.toast(format!("No runner kind '{kind}'."), true);
@@ -569,9 +641,11 @@ impl App {
     if let Some(runner) =
       (self.runners.iter()).find(|runner| runner.link.runner() == Some(&spec))
     {
-      let name = runner.name.clone();
-      self.state.tasks.select_path(&name);
-      self.state.tasks.expand();
+      if self.state.all_projects {
+        let name = runner.name.clone();
+        self.state.tasks.select_path(&name);
+        self.state.tasks.expand();
+      }
       return;
     }
     self.connect(spec, true);
@@ -601,12 +675,11 @@ impl App {
       move |app: &mut App| {
         app.connecting.remove(&spec);
         match opened {
+          Ok(link) if focus => app.show_runner(link),
+          // Found while every runner was shown.
           Ok(link) => {
-            let id = app.add_runner(link);
-            if focus && let Some(runner) = app.runner(id) {
-              let name = runner.name.clone();
-              app.state.tasks.select_path(&name);
-              app.state.tasks.expand();
+            if app.state.all_projects {
+              app.add_runner(link);
             }
           }
           Err(err) => {
@@ -624,6 +697,9 @@ impl App {
 
   /// The runners found running: each one not shown yet is shown.
   pub(super) fn found(&mut self, running: Vec<RunnerSpec>) {
+    if !self.state.all_projects {
+      return;
+    }
     let now = Instant::now();
     self.failed.retain(|_, at| now.duration_since(*at) < RETRY);
     for spec in running {
@@ -634,6 +710,19 @@ impl App {
       }
     }
   }
+}
+
+/// What a runner's group is named, unless another has the name.
+fn base_name(link: &Link) -> String {
+  link
+    .runner()
+    .map_or("runner".to_string(), |spec| path_name(&runner_name(spec)))
+}
+
+/// What the runners are listed by: the name in any case, then the root.
+fn list_key(link: &Link) -> (String, Option<&Path>) {
+  let root = link.runner().map(|spec| spec.root.as_path());
+  (base_name(link).to_lowercase(), root)
 }
 
 /// What a runner's config would change, by its ids.
@@ -784,10 +873,12 @@ pub(super) fn follow_user_config(tx: UnboundedSender<AppMsg>) {
   });
 }
 
-/// Looks for the runners on this machine every `TICK`, for as long as
-/// the console runs.
-pub(super) fn discover(tx: UnboundedSender<AppMsg>) {
-  tokio::spawn(async move {
+/// Looks for the runners on this machine every `TICK`, until aborted or
+/// the console is gone.
+pub(super) fn discover(
+  tx: UnboundedSender<AppMsg>,
+) -> tokio::task::AbortHandle {
+  let discovery = tokio::spawn(async move {
     loop {
       let running = tokio::task::spawn_blocking(|| {
         lockfile::list_runners()
@@ -806,6 +897,7 @@ pub(super) fn discover(tx: UnboundedSender<AppMsg>) {
       tokio::time::sleep(TICK).await;
     }
   });
+  discovery.abort_handle()
 }
 
 #[cfg(test)]
@@ -841,7 +933,6 @@ mod tests {
       geometry: Geometry::cells(80, 16),
       caps: Default::default(),
       links: vec![link.unwrap()],
-      all_runners: false,
       follow_user_config: false,
     });
     // The names down the list, as drawn.
@@ -901,6 +992,330 @@ mod tests {
     })
     .await;
     shows(&["renamed", "alpha"]).await;
+
+    pc.send(KernelCommand::Quit);
+    tokio::time::timeout(Duration::from_secs(5), kernel)
+      .await
+      .unwrap()
+      .unwrap();
+  }
+
+  /// A runner picked while the console shows one runner takes its place:
+  /// the list is the new runner's alone, and the old one is no longer
+  /// followed.
+  #[tokio::test]
+  async fn a_switch_shows_the_picked_runner_in_place() {
+    use crate::{
+      command::{Command, execute},
+      console::app::{ConsoleMsg, Setup, Started, start},
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{KernelCommand, Place},
+      },
+      term::Geometry,
+    };
+
+    let config = Arc::new(Config::make_default());
+    let add = |path: &str| Command::Add {
+      target: Target::glob(path),
+      spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+      place: Place::Keep,
+      start: false,
+      defaults: true,
+      origin: None,
+    };
+    let mut kernels = Vec::new();
+    let mut links = Vec::new();
+    let mut contexts = Vec::new();
+    for task in ["alpha", "bravo"] {
+      let kernel = Kernel::new();
+      let pc = kernel.context();
+      kernels.push(tokio::spawn(kernel.run()));
+      execute(&pc, &config, &add(task)).await.unwrap();
+      let ctx =
+        crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+      let link =
+        Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
+      links.push(link.unwrap());
+      contexts.push(pc);
+    }
+    let second = links.pop().unwrap();
+    let Started { app, screen, .. } = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      links,
+      follow_user_config: false,
+    });
+    let listed = || {
+      let frame = screen.load();
+      (0..frame.size.height)
+        .filter_map(|row| {
+          let text = frame.row_text(row, 0, 30);
+          ["alpha", "bravo", "xray"]
+            .into_iter()
+            .find(|name| text.contains(name))
+        })
+        .collect::<Vec<_>>()
+    };
+    let shows = async |want: &[&str]| {
+      for _ in 0..200 {
+        if listed() == want {
+          return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      panic!("the list is {:?}, not {want:?}", listed());
+    };
+
+    shows(&["alpha"]).await;
+    let show = ConsoleMsg::new(move |app| app.show_runner(second));
+    app.send(AppMsg::Post(show)).unwrap();
+    shows(&["bravo"]).await;
+    // A task added to the runner left is not shown.
+    execute(&contexts[0], &config, &add("xray")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    shows(&["bravo"]).await;
+
+    for (pc, kernel) in contexts.iter().zip(kernels) {
+      pc.send(KernelCommand::Quit);
+      tokio::time::timeout(Duration::from_secs(5), kernel)
+        .await
+        .unwrap()
+        .unwrap();
+    }
+  }
+
+  /// Showing every project puts each one's tasks under a row of its
+  /// own, and going back shows the selected one's alone; the selection
+  /// stays on its task both ways.
+  #[tokio::test]
+  async fn all_projects_toggles_and_keeps_the_selection() {
+    use crate::{
+      command::{Command, execute},
+      console::{
+        action::Action,
+        app::{ConsoleMsg, Setup, Started, start},
+        theme::Theme,
+      },
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{KernelCommand, Place},
+      },
+      protocol::TermCaps,
+      term::{Color, Geometry},
+    };
+    const NAMES: [&str; 5] = ["alpha", "xray", "bravo", "runner", "runner-2"];
+
+    let config = Arc::new(Config::make_default());
+    let add = |path: &str| Command::Add {
+      target: Target::glob(path),
+      spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+      place: Place::Keep,
+      start: false,
+      defaults: true,
+      origin: None,
+    };
+    let mut kernels = Vec::new();
+    let mut links = Vec::new();
+    let mut contexts = Vec::new();
+    for tasks in [&["alpha", "xray"][..], &["bravo"]] {
+      let kernel = Kernel::new();
+      let pc = kernel.context();
+      kernels.push(tokio::spawn(kernel.run()));
+      for task in tasks {
+        execute(&pc, &config, &add(task)).await.unwrap();
+      }
+      let ctx =
+        crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+      let link =
+        Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
+      links.push(link.unwrap());
+      contexts.push(pc);
+    }
+    let second = links.pop().unwrap();
+    let caps = TermCaps::default();
+    let selected_bg = Theme::resolve(config.tui.theme, caps.background)
+      .block
+      .selected_bg;
+    let Started { app, screen, .. } = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps,
+      links,
+      follow_user_config: false,
+    });
+    // Each name down the list as drawn, '*' on the selected row.
+    let drawn = || {
+      let frame = screen.load();
+      (1..frame.size.height)
+        .filter_map(|row| {
+          let text = frame.row_text(row, 0, 30);
+          let name = NAMES.into_iter().find(|name| {
+            text.split(['│', '─', ' ']).any(|word| word == *name)
+          })?;
+          let cell = frame.cell(row, 2)?;
+          let selected = frame.style(cell).bg == Color::from(selected_bg);
+          Some(format!("{name}{}", if selected { "*" } else { "" }))
+        })
+        .collect::<Vec<_>>()
+    };
+    let shows = async |want: &[&str]| {
+      for _ in 0..200 {
+        if drawn() == want {
+          return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      panic!("the list is {:?}, not {want:?}", drawn());
+    };
+    // No other runner on this machine is looked for.
+    let toggle = || {
+      AppMsg::Post(ConsoleMsg::new(|app| {
+        app.toggle_all_projects();
+        if let Some(discovery) = app.discovery.take() {
+          discovery.abort();
+        }
+      }))
+    };
+
+    shows(&["alpha*", "xray"]).await;
+    app.send(AppMsg::Action(Action::NextTask)).unwrap();
+    shows(&["alpha", "xray*"]).await;
+    app.send(toggle()).unwrap();
+    shows(&["runner", "alpha", "xray*"]).await;
+    let show = ConsoleMsg::new(move |app| app.show_runner(second));
+    app.send(AppMsg::Post(show)).unwrap();
+    shows(&["runner", "alpha", "xray", "runner-2*", "bravo"]).await;
+    app.send(AppMsg::Action(Action::NextTask)).unwrap();
+    shows(&["runner", "alpha", "xray", "runner-2", "bravo*"]).await;
+    app.send(toggle()).unwrap();
+    shows(&["bravo*"]).await;
+
+    for (pc, kernel) in contexts.iter().zip(kernels) {
+      pc.send(KernelCommand::Quit);
+      tokio::time::timeout(Duration::from_secs(5), kernel)
+        .await
+        .unwrap()
+        .unwrap();
+    }
+  }
+
+  /// The projects are listed by name, whatever order their runners
+  /// answer in, and one listed above the selection leaves it be.
+  #[tokio::test]
+  async fn projects_are_listed_by_name_whichever_answers_first() {
+    use crate::{
+      command::{Command, execute},
+      console::app::{ConsoleMsg, Setup, Started, start},
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{KernelCommand, Place},
+      },
+      protocol::TermCaps,
+      runner::RunnerKind,
+      term::Geometry,
+    };
+
+    let config = Arc::new(Config::make_default());
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    let add = Command::Add {
+      target: Target::glob("web"),
+      spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+      place: Place::Keep,
+      start: false,
+      defaults: true,
+      origin: None,
+    };
+    execute(&pc, &config, &add).await.unwrap();
+    let open = async |root: Option<&str>| {
+      let ctx =
+        crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+      let spec = root.map(|root| RunnerSpec {
+        kind: RunnerKind::Project,
+        root: root.into(),
+      });
+      let connector = crate::mprocs::mprocs::local_connector(ctx);
+      Link::open(spec, connector).await.unwrap()
+    };
+
+    // Named "runner", as it has no root.
+    let first = open(None).await;
+    let Started { app, .. } = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps: TermCaps::default(),
+      links: vec![first],
+      follow_user_config: false,
+    });
+    // The root of each project down the list, the path selected, and
+    // how many of the runners' lists are in, each with one task.
+    let listed = async || {
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      let ask = ConsoleMsg::new(move |app| {
+        let tasks = &app.state.tasks;
+        let roots = (0..tasks.row_count())
+          .filter_map(|row| tasks.row(row))
+          .filter(|(path, _)| path.depth() == 1)
+          .filter_map(|(path, _)| app.runner_at(path.as_str()))
+          .filter_map(|(id, _)| app.runner(id))
+          .map(|runner| match runner.link.runner() {
+            Some(spec) => spec.root.display().to_string(),
+            None => runner.name.clone(),
+          })
+          .collect::<Vec<_>>();
+        let selected = tasks.selected().map(|(path, _)| path.to_string());
+        let _ = tx.send((roots, selected, tasks.iter().count()));
+      });
+      app.send(AppMsg::Post(ask)).unwrap();
+      rx.await.unwrap()
+    };
+    // The same, once as many lists are in.
+    let loaded = async |lists: usize| {
+      for _ in 0..200 {
+        let (roots, selected, count) = listed().await;
+        if count == lists {
+          return (roots, selected);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      panic!("{lists} lists did not come in");
+    };
+
+    loaded(1).await;
+    let toggle = ConsoleMsg::new(|app| {
+      app.toggle_all_projects();
+      // No other runner on this machine is looked for.
+      if let Some(discovery) = app.discovery.take() {
+        discovery.abort();
+      }
+    });
+    app.send(AppMsg::Post(toggle)).unwrap();
+    for root in ["/none/zulu", "/none/b/app", "/none/Bravo", "/none/a/App"] {
+      let link = open(Some(root)).await;
+      let show = ConsoleMsg::new(move |app| {
+        app.add_runner(link);
+      });
+      app.send(AppMsg::Post(show)).unwrap();
+    }
+
+    let (roots, selected) = loaded(5).await;
+    assert_eq!(
+      roots,
+      [
+        "/none/a/App",
+        "/none/b/app",
+        "/none/Bravo",
+        "runner",
+        "/none/zulu"
+      ]
+    );
+    assert_eq!(selected.as_deref(), Some("runner/web"));
 
     pc.send(KernelCommand::Quit);
     tokio::time::timeout(Duration::from_secs(5), kernel)
@@ -988,7 +1403,6 @@ mod tests {
       geometry: Geometry::cells(80, 16),
       caps,
       links: vec![link.unwrap()],
-      all_runners: false,
       follow_user_config: false,
     });
     // Each name down the list as drawn, and whether its row is selected.

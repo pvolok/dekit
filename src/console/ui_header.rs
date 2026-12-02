@@ -15,6 +15,8 @@ const HOVER: u8 = 24;
 /// dekit versions of the clients attached.
 pub struct HeaderInfo<'a> {
   pub runner: Option<&'a RunnerSpec>,
+  /// How many projects the list shows, when it shows every one.
+  pub projects: Option<usize>,
   /// The runner's own dekit version.
   pub version: &'a str,
   pub client_versions: Vec<&'a str>,
@@ -141,6 +143,12 @@ pub fn render_header(
   cells.take_left(1);
   grid.draw_text(cells.take_left(name.width() as u16), &name, project);
   hits.runner = Some(hit);
+  if let Some(n) = info.projects {
+    let all = format!("· {n} project{} ", if n == 1 { "" } else { "s" });
+    if all.width() <= line.width as usize {
+      grid.draw_text(line.take_left(all.width() as u16), &all, dim);
+    }
+  }
 
   // What the config and the tasks disagree on, each a button.
   let mut badge = |text: String, fg: Rgb| -> Option<Rect> {
@@ -205,6 +213,7 @@ mod tests {
   ) -> HeaderInfo<'a> {
     HeaderInfo {
       runner,
+      projects: None,
       version: "0.10.1",
       client_versions: vec!["0.10.1"],
       hover,
@@ -227,6 +236,20 @@ mod tests {
     assert_eq!(row_text(&grid), " ≡ dekit  app                   v0.10.1 ");
     assert_eq!(hits.logo, Some(Rect::new(0, 0, 9, 1)));
     assert_eq!(hits.runner, Some(Rect::new(9, 0, 5, 1)));
+  }
+
+  /// While every project is shown, the bar says how many, after the
+  /// selected one's name.
+  #[test]
+  fn counts_the_projects_while_all_are_shown() {
+    let mut grid = grid(40);
+    let runner = spec(RunnerKind::Project, "/home/me/app");
+    let info = HeaderInfo {
+      projects: Some(3),
+      ..app_info(Some(&runner), None)
+    };
+    render_header(grid.area(), &mut grid, &info, &Theme::dark());
+    assert_eq!(row_text(&grid), " ≡ dekit  app · 3 projects      v0.10.1 ");
   }
 
   /// A config that does not load says so, in place of its changes, which
@@ -306,6 +329,7 @@ mod tests {
       &mut grid,
       &HeaderInfo {
         runner: Some(&runner),
+        projects: None,
         version: "0.10.1",
         client_versions: vec!["0.9.6", "0.10.1", "0.9.6"],
         hover: None,

@@ -129,10 +129,13 @@ impl Link {
   }
 
   /// Follows the runner's tasks, telling `events` of each change, until
-  /// `events` is gone or the runner is.
-  pub fn watch(&self, events: impl Fn(RunnerEvent) + Send + Sync + 'static) {
+  /// the runner is gone or the watch is aborted.
+  pub fn watch(
+    &self,
+    events: impl Fn(RunnerEvent) + Send + Sync + 'static,
+  ) -> tokio::task::AbortHandle {
     let link = self.clone();
-    tokio::spawn(async move {
+    let watch = tokio::spawn(async move {
       // A runner being replaced ends the watch: the next image is
       // watched in its place.
       let why = loop {
@@ -143,6 +146,7 @@ impl Link {
       };
       events(RunnerEvent::Lost(why.err().map(|err| format!("{err:#}"))));
     });
+    watch.abort_handle()
   }
 }
 

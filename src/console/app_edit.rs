@@ -922,7 +922,7 @@ impl App {
       std::cmp::Ordering::Equal => return None,
     };
     // The shallowest a drop goes: into its runner's group.
-    let floor = usize::from(self.all_runners);
+    let floor = usize::from(self.state.all_projects);
     let drop = match after_row {
       None => Drop {
         parent: TaskPath::root(),

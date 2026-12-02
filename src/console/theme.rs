@@ -26,7 +26,7 @@ pub struct BlockTheme {
   /// The `dekit` badge at the bar's left end.
   pub logo_bg: Rgb,
   pub logo_fg: Rgb,
-  /// The runner's name in the bar.
+  /// The runner's name in the bar, and the projects' in the list.
   pub header_project: Rgb,
   /// Everything under an open modal moves `shade_amount`/255 toward
   /// `shade`.
@@ -115,7 +115,7 @@ impl Theme {
         header_bg: Rgb(0x2b, 0x33, 0x3d),
         logo_bg: Rgb(0x27, 0x51, 0x93),
         logo_fg: Rgb(0xff, 0xff, 0xff),
-        header_project: Rgb(0x56, 0xd4, 0xdd),
+        header_project: Rgb(0xbc, 0x8c, 0xff),
         shade: Rgb(0x00, 0x00, 0x00),
         shade_amount: 128,
         selected_bg: Rgb(0x42, 0x4a, 0x57),
@@ -176,7 +176,7 @@ impl Theme {
         header_bg: Rgb(0xe1, 0xe7, 0xee),
         logo_bg: Rgb(0x4a, 0x80, 0xc8),
         logo_fg: Rgb(0xff, 0xff, 0xff),
-        header_project: Rgb(0x1b, 0x7c, 0x83),
+        header_project: Rgb(0x82, 0x50, 0xdf),
         shade: Rgb(0x1f, 0x23, 0x28),
         shade_amount: 77,
         selected_bg: Rgb(0xdd, 0xe4, 0xec),

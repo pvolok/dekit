@@ -96,10 +96,6 @@ pub struct Setup {
   pub caps: TermCaps,
   /// The runners shown from the start, the first with the focus.
   pub links: Vec<Link>,
-  /// Each runner's tasks under a group of its own, and the others that
-  /// run on this machine shown too; otherwise the one runner's tasks at
-  /// the top of the list, as `dekit mprocs` has them.
-  pub all_runners: bool,
   /// Draw again as the user config changes.
   pub follow_user_config: bool,
 }
@@ -137,6 +133,7 @@ pub fn start(setup: Setup) -> Started {
       config: ConfigStatus::default(),
       drag: None,
       copy: false,
+      all_projects: false,
     },
     config: setup.config,
     caps: setup.caps,
@@ -152,7 +149,7 @@ pub fn start(setup: Setup) -> Started {
     runners: Vec::new(),
     next_runner: 0,
     next_id: 1,
-    all_runners: setup.all_runners,
+    discovery: None,
     connecting: Default::default(),
     failed: Default::default(),
     pane: None,
@@ -162,10 +159,7 @@ pub fn start(setup: Setup) -> Started {
     dirty: true,
   };
   for link in setup.links {
-    app.add_runner(link);
-  }
-  if app.all_runners {
-    runners::discover(tx.clone());
+    app.open_runner(link);
   }
   tokio::spawn(app.run());
   Started {
@@ -207,7 +201,8 @@ pub struct App {
   /// The next id for a task or folder in the list: the runners' own
   /// ids are each runner's.
   next_id: usize,
-  all_runners: bool,
+  /// Looking for runners to show, while every one is shown.
+  discovery: Option<tokio::task::AbortHandle>,
   /// Runners being connected to, not shown yet.
   connecting: std::collections::HashSet<crate::runner::RunnerSpec>,
   /// Runners that could not be shown, and when.
@@ -324,6 +319,7 @@ impl App {
       grid,
       &HeaderInfo {
         runner: runner.as_ref(),
+        projects: self.state.all_projects.then_some(self.runners.len()),
         version: runner_version.as_deref().unwrap_or(own),
         client_versions: vec![own],
         hover: self.state.hover,
@@ -605,7 +601,7 @@ impl App {
         let item =
           |label: &str, action: Action| MenuItem::new(label, action, keymap);
         let mut items = vec![item("All commands", Action::ShowCommandsMenu)];
-        if self.all_runners {
+        if self.focused().is_some_and(|r| r.link.runner().is_some()) {
           items.extend([
             item(
               "Open project",
@@ -631,19 +627,28 @@ impl App {
         self.open(Box::new(MenuModal::new(anchor, items)));
       }
       Action::ShowRunnerSelect { tab } => {
-        if self.all_runners {
-          let runner = self.focused().and_then(|r| r.link.runner().cloned());
-          self.spawn_modal(async move {
-            // It reads the runners' records and a directory.
-            let modal = tokio::task::spawn_blocking(move || {
-              RunnerSelectModal::new(runner.as_ref(), tab)
-            })
-            .await;
-            Ok(modal.ok().map(|modal| Box::new(modal) as Box<dyn Modal>))
-          });
-        }
+        // `dekit mprocs` has no runner to switch from.
+        let Some(runner) =
+          self.focused().and_then(|r| r.link.runner().cloned())
+        else {
+          return;
+        };
+        self.spawn_modal(async move {
+          // It reads the runners' records and a directory.
+          let modal = tokio::task::spawn_blocking(move || {
+            RunnerSelectModal::new(Some(&runner), tab)
+          })
+          .await;
+          Ok(modal.ok().map(|modal| Box::new(modal) as Box<dyn Modal>))
+        });
       }
       Action::SwitchRunner { kind, root } => self.switch_runner(&kind, &root),
+      Action::ToggleAllProjects => {
+        // `dekit mprocs` has no other runners.
+        if self.focused().is_some_and(|r| r.link.runner().is_some()) {
+          self.toggle_all_projects();
+        }
+      }
       Action::CloseCurrentModal => self.modal = None,
       Action::ToggleKeymapWindow => {
         self.state.hide_keymap_window = !self.state.hide_keymap_window;

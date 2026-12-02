@@ -624,13 +624,8 @@ async fn attach(
   Ok(())
 }
 
-/// Runs the console here, on `runner` and, when `global`, the others that
-/// run.
-async fn console(
-  runner: RunnerSpec,
-  start: bool,
-  global: bool,
-) -> anyhow::Result<()> {
+/// Runs the console here, on `runner`.
+async fn console(runner: RunnerSpec, start: bool) -> anyhow::Result<()> {
   let (sender, receiver) = connect_client_socket(&runner, start).await?;
   let connector = socket_connector(runner.clone());
   let link =
@@ -643,7 +638,6 @@ async fn console(
       geometry,
       caps,
       links: vec![link],
-      all_runners: global,
       follow_user_config: true,
     })
   })
@@ -1175,10 +1169,7 @@ pub fn cli() -> ClapCommand {
       Arg::new("files")
         .action(clap::ArgAction::Append)
         .trailing_var_arg(true)
-        .help(
-          "A .js script to run, or `.` for the console of this project alone; \
-           with neither, the console of every runner",
-        ),
+        .help("A .js script to run; with no command, attach to the console"),
     )
     .after_help(
       "Run `dekit help` for the documentation topics, `dekit help <command>`\n\
@@ -1221,7 +1212,7 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           let (runner, target) = resolve_target(&matches, target)?;
           attach(runner, target, start).await?;
         }
-        None => console(resolve_runner(&matches)?, start, true).await?,
+        None => console(resolve_runner(&matches)?, start).await?,
       }
     }
     Some(("spawn", sub_m)) => {
@@ -1686,9 +1677,7 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         .map(|p| p.collect::<Vec<_>>())
         .unwrap_or_default();
 
-      // `dekit .`: the console of this project's runner alone.
-      let local = matches!(paths.as_slice(), [only] if only.as_str() == ".");
-      if let Some(first) = paths.first().filter(|_| !local) {
+      if let Some(first) = paths.first() {
         // .js
         if is_script(Path::new(first)) {
           let src = std::fs::read_to_string(first)
@@ -1712,8 +1701,8 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           );
         }
       } else {
-        // No args, or `.`: `attach`, with an `up` first when the runner
-        // is not running yet.
+        // No args: `attach`, with an `up` first when the runner is not
+        // running yet.
         let runner = resolve_runner(&matches)?;
         match lockfile::get_runner_state(&runner)? {
           lockfile::RunnerState::Ready(_) => {}
@@ -1725,7 +1714,7 @@ pub async fn dekit_main() -> anyhow::Result<()> {
               .await?;
           }
         }
-        console(runner, true, !local).await?;
+        console(runner, true).await?;
       }
     }
   }

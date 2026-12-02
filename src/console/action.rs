@@ -41,11 +41,15 @@ pub enum Action {
     #[serde(default)]
     tab: RunnerTab,
   },
-  /// Send the attachment that asked to the console of another runner.
+  /// Show another runner's tasks in place of the ones shown, or select
+  /// its group when every project is shown.
   SwitchRunner {
     kind: String,
     root: String,
   },
+  /// Show every running project's tasks, each under a row of its own,
+  /// or go back to the selected one's alone.
+  ToggleAllProjects,
   NextTask,
   PrevTask,
   /// Open the selected group, or step into it when it is open.
@@ -176,6 +180,7 @@ impl Action {
         RunnerTab::Open => "Open project".to_string(),
       },
       Action::SwitchRunner { root, .. } => format!("Switch to runner {root}"),
+      Action::ToggleAllProjects => "Show all projects, or one".to_string(),
       Action::NextTask => "Next".to_string(),
       Action::PrevTask => "Prev".to_string(),
       Action::Expand => "Expand group".to_string(),
