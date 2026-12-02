@@ -89,10 +89,15 @@ declare const std: {
 
   /** Process operations. */
   readonly process: {
-    /** Execute a command and return its output. */
+    /**
+     * Execute a command and return its output. `cwd` is where it runs;
+     * `env` changes the environment it inherits, a null value removing a
+     * variable.
+     */
     exec(
       cmd: string,
       args?: string[],
+      opts?: { cwd?: string; env?: Record<string, string | null> },
     ): Promise<{ stdout: string; stderr: string; code: number }>;
     /** Get the current working directory. */
     cwd(): string;

@@ -1,12 +1,17 @@
 //! `dekit script.js`: the module runs to the end, `main` is optional, and
 //! the `std` functions behave as the JavaScript docs say.
 
+use std::ffi::OsStr;
 use std::process::{Command, Output};
 
 mod common;
 use common::{DEKIT, TmpDir, stderr_of};
 
 fn run(dir: &TmpDir, src: &str) -> Output {
+  run_with(dir, src, &[])
+}
+
+fn run_with(dir: &TmpDir, src: &str, env: &[(&str, &OsStr)]) -> Output {
   let script = dir.path.join("script.js");
   std::fs::write(&script, src).unwrap();
   Command::new(DEKIT)
@@ -15,6 +20,7 @@ fn run(dir: &TmpDir, src: &str) -> Output {
     .env("XDG_RUNTIME_DIR", dir.path.join("run"))
     .env("XDG_CONFIG_HOME", dir.path.join("config"))
     .env("XDG_DATA_HOME", dir.path.join("data"))
+    .envs(env.iter().copied())
     .output()
     .unwrap()
 }
@@ -144,4 +150,98 @@ fn exists_is_false_only_for_missing_paths() {
   if denied {
     assert!(lines[1].contains("Permission denied"), "{stderr}");
   }
+}
+
+/// The program in `exec` is dekit itself running `child.js`, which reports
+/// what it was given, so the test runs the same on every system.
+#[test]
+fn exec_runs_the_program_in_cwd_with_env() {
+  let dir = TmpDir::new("jsexec");
+  std::fs::create_dir(dir.path.join("sub")).unwrap();
+  std::fs::write(dir.path.join("sub/marker"), "").unwrap();
+  std::fs::write(
+    dir.path.join("sub/child.js"),
+    "std.log(await std.fs.exists('marker'));\n\
+     for (const name of ['DK_SET', 'DK_GONE', 'DK_KEPT']) {\n\
+     std.log(name, std.env.get(name) ?? 'unset');\n\
+     }\n",
+  )
+  .unwrap();
+  let out = run_with(
+    &dir,
+    "const r = await std.process.exec(std.process.argv[0], ['child.js'], {\n\
+     cwd: 'sub',\n\
+     env: { DK_SET: 'set', DK_GONE: null },\n\
+     });\n\
+     std.log(r.code);\n\
+     std.log(r.stderr.replaceAll('\\r', ''));\n",
+    &[
+      ("DK_GONE", OsStr::new("here")),
+      ("DK_KEPT", OsStr::new("kept")),
+    ],
+  );
+  assert!(out.status.success(), "{}", stderr_of(&out));
+  assert_eq!(
+    stderr_of(&out),
+    "0\ntrue\nDK_SET set\nDK_GONE unset\nDK_KEPT kept\n\n"
+  );
+}
+
+#[test]
+fn exec_looks_the_program_up_in_the_path_from_env() {
+  let dir = TmpDir::new("jsexecpath");
+  let bin = dir.path.join("bin");
+  std::fs::create_dir(&bin).unwrap();
+  let name = format!("dk-copy{}", std::env::consts::EXE_SUFFIX);
+  std::fs::copy(DEKIT, bin.join(&name)).unwrap();
+  let out = run_with(
+    &dir,
+    "const env = { PATH: std.env.get('DK_BIN') };\n\
+     const r = await std.process.exec('dk-copy', ['--version'], { env });\n\
+     std.log(r.code, r.stdout.startsWith('dekit '));\n\
+     try {\n\
+     await std.process.exec('dk-copy', ['--version']);\n\
+     std.log('found without it');\n\
+     } catch (e) {\n\
+     std.log('not found without it');\n\
+     }\n",
+    &[("DK_BIN", bin.as_os_str())],
+  );
+  assert!(out.status.success(), "{}", stderr_of(&out));
+  assert_eq!(stderr_of(&out), "0 true\nnot found without it\n");
+}
+
+#[test]
+fn exec_throws_on_options_it_does_not_take() {
+  let dir = TmpDir::new("jsexecopts");
+  let out = run(
+    &dir,
+    "const bad = [\n\
+     'x', { cdw: 'sub' }, { cwd: 1 }, { cwd: 'missing' },\n\
+     { env: 'A=1' }, { env: { A: 1 } },\n\
+     ];\n\
+     for (const opts of bad) {\n\
+     try {\n\
+     await std.process.exec(std.process.argv[0], ['--version'], opts);\n\
+     std.log('ran');\n\
+     } catch (e) {\n\
+     std.log(String(e));\n\
+     }\n\
+     }\n\
+     const ok = await std.process.exec(std.process.argv[0], ['--version'], {\n\
+     cwd: undefined, env: undefined,\n\
+     });\n\
+     std.log(ok.code);\n",
+  );
+  assert!(out.status.success(), "{}", stderr_of(&out));
+  assert_eq!(
+    stderr_of(&out),
+    "TypeError: process.exec: options must be an object\n\
+     TypeError: process.exec: unknown option \"cdw\", expected cwd or env\n\
+     TypeError: process.exec: cwd must be a string\n\
+     Error: process.exec: cwd is not a directory: missing\n\
+     TypeError: process.exec: env must be an object\n\
+     TypeError: process.exec: env.A must be a string, or null to remove it\n\
+     0\n"
+  );
 }
