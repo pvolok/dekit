@@ -116,8 +116,8 @@ fn print_why(result: serde_json::Value, json: bool) -> anyhow::Result<()> {
   }
   println!("{}: {}", why.path, human_state(&why.state));
   println!("  wanted: {}", why.state.wanted);
-  // Wanted and not supported: a dep holds it back. Not live, it won't
-  // get ready by itself.
+  // Wanted and not supported: a dep holds it back, as an ended run is
+  // supported. Not live, the dep won't get ready by itself.
   if why.state.wanted && !why.supported {
     if why.state.live {
       println!("  waiting: a dependency is not ready yet");

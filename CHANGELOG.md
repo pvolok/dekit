@@ -32,6 +32,10 @@
   `idle (blocked by deps)`. A task's state has `wanted: true` when it is
   started or a started task needs it, and `live: true` while dekit will
   run it without anyone acting (#256)
+- A task keeps its deps up only while its run goes on: once a job is
+  done, or a task exits and won't be restarted, its deps stop unless
+  something else needs them, and a task that needs the done job no
+  longer waits on them. List a dep on every task that uses it
 - `projects:` in the user config lists your projects: roots, and
   `~/projects/*` for every dir in a folder. The console's `switch` tab (`<P>`)
   shows them, running or not

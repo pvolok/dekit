@@ -465,6 +465,105 @@ async fn a_task_waiting_on_its_deps_is_wanted_and_live_while_they_come() {
   fx.quit(handle).await;
 }
 
+/// A done job needs no more of its deps: they were for its run. Once it
+/// is done, a dep nothing else needs is stopped, and a task that needs
+/// the job starts without it.
+#[tokio::test]
+async fn a_done_job_lets_its_deps_go() {
+  let mut fx = Fixture::new();
+  let db = fx.add("db", path_def("db"));
+  let migrate = fx.add(
+    "migrate",
+    TaskDef {
+      kind: TaskKind::Job,
+      deps: vec![TaskSelector::Id(db)],
+      ..path_def("migrate")
+    },
+  );
+  let app = fx.add(
+    "app",
+    TaskDef {
+      deps: vec![TaskSelector::Id(migrate)],
+      ..path_def("app")
+    },
+  );
+  let handle = fx.run();
+
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(app), None));
+  assert_eq!(fx.recv().await, ("db", RecordedCmd::Start));
+  assert_eq!(fx.recv().await, ("migrate", RecordedCmd::Start));
+  fx.pc.send_msg(migrate, Report::Stopped(ExitInfo::code(0)));
+  let mut cmds = vec![fx.recv().await, fx.recv().await];
+  cmds.sort();
+  assert_eq!(
+    cmds,
+    [("app", RecordedCmd::Start), ("db", RecordedCmd::Stop)]
+  );
+  fx.flush().await;
+  let tasks = fx.pc.list_tasks(TaskSelector::Id(db)).await;
+  assert!(!tasks[0].wanted, "nothing holds db");
+
+  // A start of app no longer reaches past the done job: db, started on
+  // its own and crashed, stays as it ended.
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(db), None));
+  assert_eq!(fx.recv().await, ("db", RecordedCmd::Start));
+  fx.pc.send_msg(db, Report::Stopped(ExitInfo::code(1)));
+  fx.flush().await;
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(app), None));
+  fx.flush().await;
+  fx.assert_no_cmd();
+  let tasks = fx.pc.list_tasks(TaskSelector::Id(db)).await;
+  assert_eq!(tasks[0].state, TaskState::Exited(ExitInfo::code(1)));
+
+  fx.quit(handle).await;
+}
+
+/// A run that ended for good lets its deps go; one the kernel will
+/// start again, in backoff, keeps them.
+#[tokio::test]
+async fn only_a_run_that_will_go_on_keeps_its_deps() {
+  let mut fx = Fixture::new();
+  let db = fx.add("db", path_def("db"));
+  let cache = fx.add("cache", path_def("cache"));
+  let api = fx.add(
+    "api",
+    TaskDef {
+      deps: vec![TaskSelector::Id(db)],
+      ..path_def("api")
+    },
+  );
+  let worker = fx.add(
+    "worker",
+    TaskDef {
+      deps: vec![TaskSelector::Id(cache)],
+      restart: RestartMode::OnFailure,
+      ..path_def("worker")
+    },
+  );
+  let handle = fx.run();
+  for id in [api, worker] {
+    fx.pc
+      .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(id), None));
+  }
+  fx.flush().await;
+  while fx.rx.try_recv().is_ok() {}
+
+  // `autorestart: never`: api's run is over, and db goes.
+  fx.pc.send_msg(api, Report::Stopped(ExitInfo::code(1)));
+  assert_eq!(fx.recv().await, ("db", RecordedCmd::Stop));
+  // In backoff, worker will run again: cache stays.
+  fx.pc.send_msg(worker, Report::Stopped(ExitInfo::code(1)));
+  fx.flush().await;
+  fx.assert_no_cmd();
+  let tasks = fx.pc.list_tasks(TaskSelector::Id(cache)).await;
+  assert!(tasks[0].wanted);
+
+  fx.quit(handle).await;
+}
+
 #[tokio::test]
 async fn registering_pinned_task_starts_it() {
   let mut fx = Fixture::new();

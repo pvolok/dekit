@@ -47,7 +47,7 @@ tasks:
 - key: tasks.*.deps
   type: string[]
   default: "[]"
-  desc: Tasks that must be ready, or done for a job, before this one starts, each by its path. Starting this task starts them too.
+  desc: Tasks that must be ready, or done for a job, before this one starts, each by its path. Starting this task starts them too, and they stay up until its run is over (|config/tasks#jobs|).
 - key: tasks.*.tags
   type: string[]
   default: "[]"
@@ -255,7 +255,14 @@ A job is a task that runs to completion, such as a migration or a build
 step. It is `running` until it exits, then `done`. Tasks that depend on a
 job start once it exits with 0. A finished job
 stays done: it does not run again when a task that needs it restarts, only
-when you start it directly or after the runner stops and starts again. A job
+when you start it directly or after the runner stops and starts again.
+
+A task keeps its deps up while its run goes on, and lets them go once it
+is over: a job that is done, or a task that exited and won't be restarted.
+A dep nothing else needs then stops. So a database a migration needs stops
+once the migration is done, unless a service lists it too; a task that
+needs the job no longer waits on the job's deps. A task in backoff keeps
+its deps: it will run again. A job
 takes no `ready` and no `autorestart: always`.
 
 ## Restarting {#restarting}

@@ -405,13 +405,16 @@ pub struct TaskHandle {
   /// `wanted`: reachable from a pin through non-vetoed nodes.
   pub wanted: bool,
   /// `supported`: wanted, and every dependency is itself supported and
-  /// currently satisfied.
+  /// currently satisfied; a run that has ended needs no more of its deps.
   pub supported: bool,
+  /// `holds`: wanted, and its run not over, so it keeps its deps wanted.
+  /// A done job, or a run that ended for good, lets them go.
+  pub holds: bool,
   /// `live`: the kernel will run it, or keep it running, without anyone
   /// acting: wanted, its run not over, and every dependency dependable.
   /// A task in backoff is live: it will be started again.
   pub live: bool,
-  /// Count of requirers that are wanted; a pin counts as one.
+  /// Count of requirers that hold it; a pin counts as one.
   pub wanted_parents: u32,
   /// Count of active tasks that require this one (the shutdown gate).
   pub active_dependents: u32,

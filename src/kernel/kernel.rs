@@ -279,6 +279,7 @@ impl Graph {
       deadline: None,
       wanted: false,
       supported: false,
+      holds: false,
       live: false,
       wanted_parents: 0,
       active_dependents: 0,
@@ -1127,12 +1128,17 @@ impl Graph {
     self.demand(task_id, false);
   }
 
-  /// A start demands the whole requirement closure: vetoed tasks are
-  /// released and dead deps revived, so the pull is never blocked by an
-  /// earlier stop or crash. Done jobs stay done, except `task_id` itself
-  /// when `rerun_done` (a start that targets it).
+  /// A start demands what it needs, down through the deps: vetoed tasks
+  /// are released and dead deps revived, so the pull is never blocked by
+  /// an earlier stop or crash. Done jobs stay done, except `task_id`
+  /// itself when `rerun_done` (a start that targets it); one that stays
+  /// done needs none of its deps, so the demand stops there.
   fn demand(&mut self, task_id: TaskId, rerun_done: bool) {
-    for id in self.closure(task_id) {
+    let mut demanded = vec![task_id];
+    let mut seen = HashSet::from([task_id]);
+    let mut i = 0;
+    while let Some(&id) = demanded.get(i) {
+      i += 1;
       let Some(task) = self.tasks.get_mut(&id) else {
         continue;
       };
@@ -1157,6 +1163,14 @@ impl Graph {
       };
       if revive {
         self.set_state(id, TaskState::Idle);
+      }
+      if matches!(state, TaskState::Done(_)) && !revive {
+        continue;
+      }
+      for dep in self.edges.get(&id).into_iter().flatten() {
+        if seen.insert(*dep) {
+          demanded.push(*dep);
+        }
       }
     }
   }
@@ -1241,12 +1255,12 @@ impl Graph {
       self.redges.entry(to).or_default().insert(from);
       // Whether `from` is live turns on its deps.
       self.state_changed = true;
-      let parent_wanted =
-        from == INIT_TASK_ID || self.tasks.get(&from).is_some_and(|t| t.wanted);
+      let parent_holds =
+        from == INIT_TASK_ID || self.tasks.get(&from).is_some_and(|t| t.holds);
       let parent_active = from != INIT_TASK_ID
         && self.tasks.get(&from).is_some_and(|t| t.state.is_active());
       if let Some(task) = self.tasks.get_mut(&to) {
-        if parent_wanted {
+        if parent_holds {
           task.wanted_parents += 1;
         }
         if parent_active {
@@ -1279,12 +1293,12 @@ impl Graph {
           self.redges.remove(&to);
         }
       }
-      let parent_wanted =
-        from == INIT_TASK_ID || self.tasks.get(&from).is_some_and(|t| t.wanted);
+      let parent_holds =
+        from == INIT_TASK_ID || self.tasks.get(&from).is_some_and(|t| t.holds);
       let parent_active = from != INIT_TASK_ID
         && self.tasks.get(&from).is_some_and(|t| t.state.is_active());
       if let Some(task) = self.tasks.get_mut(&to) {
-        if parent_wanted {
+        if parent_holds {
           task.wanted_parents -= 1;
         }
         if parent_active {
@@ -1377,8 +1391,8 @@ impl Graph {
     }
   }
 
-  /// Recompute one task's cached `wanted`/`supported`/`live` from its
-  /// neighbors' caches, propagating any change outward.
+  /// Recompute one task's cached `wanted`/`holds`/`supported`/`live` from
+  /// its neighbors' caches, propagating any change outward.
   fn recompute_caches(&mut self, id: TaskId) {
     if !self.tasks.contains_key(&id) {
       return;
@@ -1390,12 +1404,18 @@ impl Graph {
       // Whether a task is live turns on it.
       self.state_changed = true;
       self.untold.insert(id);
-      // Children count this task among their wanted parents.
+    }
+
+    let task = &self.tasks[&id];
+    let new_holds = task.wanted && !task.has_ended();
+    if task.holds != new_holds {
+      self.tasks.get_mut(&id).unwrap().holds = new_holds;
+      // Its deps count it among the tasks that hold them.
       if let Some(deps) = self.edges.get(&id) {
         let deps: Vec<TaskId> = deps.iter().copied().collect();
         for dep in deps {
           if let Some(t) = self.tasks.get_mut(&dep) {
-            if new_wanted {
+            if new_holds {
               t.wanted_parents += 1;
             } else {
               t.wanted_parents -= 1;
@@ -1460,7 +1480,8 @@ impl Graph {
   }
 
   /// Whether `id` should be up: reachable from a pin through non-vetoed
-  /// nodes. Reads the counted wanted parents (a pin counts as one).
+  /// tasks whose runs are not over. Reads the counted parents that hold
+  /// it (a pin counts as one).
   fn compute_wanted(&self, id: TaskId) -> bool {
     if self.quitting {
       return false;
@@ -1470,11 +1491,16 @@ impl Graph {
   }
 
   /// Whether `id` may run right now: wanted, with every dependency supported
-  /// and currently satisfied. Reads only the cached `supported`/state of
+  /// and currently satisfied. A run that has ended, a done job's say, needs
+  /// no more of its deps. Reads only the cached `supported`/state of
   /// immediate dependencies.
   fn compute_supported(&self, id: TaskId) -> bool {
-    if !self.tasks.get(&id).expect("queued id live").wanted {
+    let task = self.tasks.get(&id).expect("queued id live");
+    if !task.wanted {
       return false;
+    }
+    if task.has_ended() {
+      return true;
     }
     let Some(deps) = self.edges.get(&id) else {
       return true;
@@ -1540,6 +1566,12 @@ impl Graph {
         "cached supported disagrees with oracle for {:?}",
         id
       );
+      debug_assert_eq!(
+        task.holds,
+        task.wanted && !task.has_ended(),
+        "cached holds disagrees for {:?}",
+        id
+      );
       let mut wanted_parents = 0;
       let mut active_dependents = 0;
       if let Some(parents) = self.redges.get(id) {
@@ -1549,7 +1581,7 @@ impl Graph {
             continue;
           }
           if let Some(t) = self.tasks.get(p) {
-            if t.wanted {
+            if t.holds {
               wanted_parents += 1;
             }
             if t.state.is_active() {
@@ -1580,6 +1612,10 @@ impl Graph {
     let mut seen: HashSet<TaskId> = HashSet::from([INIT_TASK_ID]);
     let mut stack = vec![INIT_TASK_ID];
     while let Some(from) = stack.pop() {
+      // A run that has ended lets its deps go.
+      if self.tasks.get(&from).is_some_and(|t| t.has_ended()) {
+        continue;
+      }
       let Some(tos) = self.edges.get(&from) else {
         continue;
       };
@@ -1623,7 +1659,11 @@ impl Graph {
       return *ok;
     }
     let mut ok = wanted.contains(&id);
-    if ok && let Some(deps) = self.edges.get(&id) {
+    let ended = self.tasks.get(&id).is_some_and(|t| t.has_ended());
+    if ok
+      && !ended
+      && let Some(deps) = self.edges.get(&id)
+    {
       for dep in deps {
         if !self.oracle_supported(*dep, wanted, memo)
           || !self.tasks.get(dep).is_some_and(|t| t.is_satisfied())
@@ -1984,7 +2024,7 @@ impl Graph {
     }
     self.unindex_tags(task_id, &handle.tags);
 
-    let was_wanted = handle.wanted;
+    let held = handle.holds;
     let was_active = handle.state.is_active();
     if let Some(deps) = self.edges.remove(&task_id) {
       for dep in deps {
@@ -1992,7 +2032,7 @@ impl Graph {
           set.remove(&task_id);
         }
         if let Some(t) = self.tasks.get_mut(&dep) {
-          if was_wanted {
+          if held {
             t.wanted_parents -= 1;
           }
           if was_active {
