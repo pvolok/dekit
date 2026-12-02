@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::console::app::RunnerId;
 use crate::kernel::{
-  task::{TaskId, TaskKind, TaskState},
+  task::{ExitInfo, TaskId, TaskKind, TaskState},
   task_path::TaskPath,
 };
 use crate::spec::{Source, TaskSpec};
@@ -38,11 +38,12 @@ impl TaskView {
       .unwrap_or_else(|| self.path.name().to_string())
   }
 
-  pub fn exit_code(&self) -> Option<i32> {
+  /// How its last run ended, once it has, until it starts again.
+  pub fn exit(&self) -> Option<ExitInfo> {
     match self.status {
       TaskState::Done(info)
       | TaskState::Exited(info)
-      | TaskState::Backoff(info) => info.code,
+      | TaskState::Backoff(info) => Some(info),
       TaskState::Idle
       | TaskState::Starting
       | TaskState::Running
@@ -51,8 +52,24 @@ impl TaskView {
     }
   }
 
-  pub fn is_up(&self) -> bool {
-    self.status.is_up(self.kind)
+  /// Got where its run is meant to: a service ready, a job done.
+  pub fn ready(&self) -> bool {
+    self.status.is_satisfied(self.kind)
+  }
+
+  /// On its way, without anyone acting: starting, a job running,
+  /// stopping, or waiting out the restart delay; or idle and waiting on
+  /// deps that will get ready.
+  pub fn pending(&self) -> bool {
+    match self.status {
+      TaskState::Starting
+      | TaskState::Running
+      | TaskState::Stopping
+      | TaskState::Backoff(_) => true,
+      TaskState::Ready => !self.ready(),
+      TaskState::Idle => self.wanted && self.live,
+      TaskState::Done(_) | TaskState::Exited(_) => false,
+    }
   }
 
   /// Started, and held back by a dep that won't get ready by itself.
@@ -60,14 +77,13 @@ impl TaskView {
     self.status == TaskState::Idle && self.wanted && !self.live
   }
 
-  /// Ended badly: a non-zero exit, or not ready in time; or blocked.
+  /// Ended badly: a non-zero exit, a signal, not run at all, or not
+  /// ready in time; or blocked.
   pub fn failed(&self) -> bool {
     match self.status {
       TaskState::Done(info)
       | TaskState::Exited(info)
-      | TaskState::Backoff(info) => {
-        info.ready_timeout || info.code.is_some_and(|code| code != 0)
-      }
+      | TaskState::Backoff(info) => !info.success(),
       TaskState::Idle => self.blocked(),
       TaskState::Starting
       | TaskState::Running

@@ -86,7 +86,7 @@ fn render_group(
   let mut lines = inner.rows();
   if let Some(mut line) = lines.next() {
     let noun = if group.len() == 1 { "task" } else { "tasks" };
-    let summary = format!("{} {}, {} up", group.len(), noun, group.up);
+    let summary = format!("{} {}, {} ready", group.len(), noun, group.ready);
     let area = line.take_left(summary.width() as u16);
     grid.draw_text(area, &summary, style.text);
     if group.failed > 0 {

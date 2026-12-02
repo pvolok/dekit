@@ -220,67 +220,99 @@ fn task_status(
   task: &TaskView,
   theme: &TaskListTheme,
 ) -> (Cow<'static, str>, Rgb) {
-  if task.is_up() {
-    return (Cow::from(" UP "), theme.up);
-  }
-  match task.status {
-    TaskState::Starting | TaskState::Running | TaskState::Ready => {
+  match (task.kind, task.status) {
+    (TaskKind::Service, TaskState::Ready) => {
+      return (Cow::from(" UP "), theme.up);
+    }
+    (TaskKind::Job, TaskState::Running) => {
+      return (Cow::from(" RUNNING "), theme.pending);
+    }
+    (_, TaskState::Starting | TaskState::Running | TaskState::Ready) => {
       return (Cow::from(" STARTING "), theme.pending);
     }
-    TaskState::Stopping => return (Cow::from(" STOPPING "), theme.pending),
-    TaskState::Idle if task.blocked() => {
+    (_, TaskState::Stopping) => {
+      return (Cow::from(" STOPPING "), theme.pending);
+    }
+    // Waiting out the restart delay after a run that did not fail.
+    (_, TaskState::Backoff(_)) if !task.failed() => {
+      return (Cow::from(" RESTARTING "), theme.pending);
+    }
+    (_, TaskState::Idle) if task.blocked() => {
       return (Cow::from(" BLOCKED "), theme.failed);
     }
     // Started, and its deps will get ready by themselves.
-    TaskState::Idle if task.wanted => {
+    (_, TaskState::Idle) if task.wanted => {
       return (Cow::from(" WAITING "), theme.pending);
     }
-    TaskState::Idle
-    | TaskState::Backoff(_)
-    | TaskState::Done(_)
-    | TaskState::Exited(_) => (),
+    (
+      _,
+      TaskState::Idle
+      | TaskState::Backoff(_)
+      | TaskState::Done(_)
+      | TaskState::Exited(_),
+    ) => (),
   }
-  let color = match (task.failed(), task.exit_code()) {
-    (true, _) => theme.failed,
-    (false, Some(_)) => theme.done,
-    (false, None) => theme.down,
+  let Some(info) = task.exit() else {
+    return (Cow::from(" DOWN "), theme.down);
   };
-  let text = if let TaskState::Exited(ExitInfo {
-    ready_timeout: true,
-    ..
-  })
-  | TaskState::Backoff(ExitInfo {
-    ready_timeout: true,
-    ..
-  }) = task.status
-  {
-    Cow::from(" NOT READY ")
+  let color = if info.success() {
+    theme.done
   } else {
-    match (task.kind, task.exit_code()) {
-      (TaskKind::Service, Some(code)) => {
-        Cow::from(format!(" DOWN ({}) ", code))
-      }
-      (TaskKind::Job, Some(0)) => Cow::from(" DONE "),
-      (TaskKind::Job, Some(code)) => Cow::from(format!(" FAILED ({}) ", code)),
-      (TaskKind::Service | TaskKind::Job, None) => Cow::from(" DOWN "),
-    }
+    theme.failed
+  };
+  // A service is down however it ended; a job that didn't succeed failed.
+  let ended = match task.kind {
+    TaskKind::Service => "DOWN",
+    TaskKind::Job => "FAILED",
+  };
+  let text = match (task.kind, info) {
+    (
+      _,
+      ExitInfo {
+        ready_timeout: true,
+        ..
+      },
+    ) => Cow::from(" NOT READY "),
+    (TaskKind::Job, ExitInfo { code: Some(0), .. }) => Cow::from(" DONE "),
+    (TaskKind::Service, ExitInfo { code: Some(0), .. }) => Cow::from(" DOWN "),
+    (
+      _,
+      ExitInfo {
+        code: Some(code), ..
+      },
+    ) => Cow::from(format!(" {ended} ({code}) ")),
+    (
+      _,
+      ExitInfo {
+        signal: Some(signal),
+        ..
+      },
+    ) => Cow::from(format!(" {ended} (signal {signal}) ")),
+    // It could not run at all: its screen says why.
+    (_, ExitInfo { .. }) => Cow::from(" FAILED "),
   };
   (text, color)
 }
 
-/// How many tasks under a group are up.
+/// How many tasks under a group are ready, in the color of its most
+/// pressing task: failed, then on its way, then all ready.
 fn group_status(
   group: &Group,
   theme: &TaskListTheme,
 ) -> (Cow<'static, str>, Rgb) {
   let color = if group.failed > 0 {
     theme.failed
-  } else if group.len() > 0 && group.up == group.len() {
+  } else if group.pending > 0 {
+    theme.pending
+  } else if group.len() > 0 && group.ready == group.len() {
     theme.up
   } else {
     theme.down
   };
-  (Cow::from(format!(" {}/{} ", group.up, group.len())), color)
+  (
+    Cow::from(format!(" {}/{} ", group.ready, group.len())),
+    color,
+  )
 }
 
 #[cfg(test)]
@@ -317,7 +349,8 @@ mod tests {
     status(kind, state, (false, false)).0
   }
 
-  /// A service is UP once its ready check passes, not when it spawns.
+  /// A service is UP once its ready check passes, not when it spawns;
+  /// a job is RUNNING until it is DONE.
   #[test]
   fn labels_a_task_by_how_far_its_run_got() {
     use TaskKind::{Job, Service};
@@ -325,11 +358,57 @@ mod tests {
     assert_eq!(label(Service, TaskState::Running), "STARTING");
     assert_eq!(label(Service, TaskState::Ready), "UP");
     assert_eq!(label(Job, TaskState::Starting), "STARTING");
-    assert_eq!(label(Job, TaskState::Running), "UP");
+    assert_eq!(label(Job, TaskState::Running), "RUNNING");
+    assert_eq!(label(Job, TaskState::Done(ExitInfo::code(0))), "DONE");
     assert_eq!(label(Service, TaskState::Stopping), "STOPPING");
     assert_eq!(label(Service, TaskState::Idle), "DOWN");
-    let exited = TaskState::Exited(ExitInfo::code(1));
-    assert_eq!(label(Service, exited), "DOWN (1)");
+    let exited = |code| TaskState::Exited(ExitInfo::code(code));
+    assert_eq!(label(Service, exited(1)), "DOWN (1)");
+    assert_eq!(label(Service, exited(0)), "DOWN");
+    assert_eq!(label(Job, exited(1)), "FAILED (1)");
+  }
+
+  /// Killed by a signal, or not run at all, is a failure, as the runner
+  /// takes it when it decides on a restart.
+  #[test]
+  fn shows_a_run_that_did_not_exit_as_failed() {
+    use TaskKind::{Job, Service};
+    let failed = Theme::dark().tasks.failed;
+    let off = (false, false);
+    let killed = TaskState::Exited(ExitInfo::signal(11));
+    let down = ("DOWN (signal 11)".to_string(), failed);
+    assert_eq!(status(Service, killed, off), down);
+    let failed_job = ("FAILED (signal 11)".to_string(), failed);
+    assert_eq!(status(Job, killed, off), failed_job);
+    let not_run = TaskState::Exited(ExitInfo::error());
+    assert_eq!(
+      status(Service, not_run, off),
+      ("FAILED".to_string(), failed)
+    );
+    let backoff = TaskState::Backoff(ExitInfo::signal(9));
+    assert_eq!(status(Service, backoff, (true, true)).0, "DOWN (signal 9)");
+  }
+
+  /// A task coming back by itself after a clean exit is on its way; one
+  /// that failed shows how.
+  #[test]
+  fn labels_a_backoff_by_how_the_run_ended() {
+    use TaskKind::{Job, Service};
+    let theme = Theme::dark().tasks;
+    let backoff = |code| TaskState::Backoff(ExitInfo::code(code));
+    let restarting = ("RESTARTING".to_string(), theme.pending);
+    assert_eq!(status(Service, backoff(0), (true, true)), restarting);
+    let failed = status(Service, backoff(1), (true, true));
+    assert_eq!(failed, ("DOWN (1)".to_string(), theme.failed));
+    assert_eq!(status(Job, backoff(2), (true, true)).0, "FAILED (2)");
+  }
+
+  /// A running job is on its way, as a starting task is.
+  #[test]
+  fn colors_a_running_job_as_pending() {
+    let theme = Theme::dark().tasks;
+    let running = status(TaskKind::Job, TaskState::Running, (false, false));
+    assert_eq!(running.1, theme.pending);
   }
 
   /// Idle and wanted: started, and waiting for its deps to get ready,

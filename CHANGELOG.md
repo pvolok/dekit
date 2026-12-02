@@ -23,8 +23,16 @@
   runner; an older runner needs `dekit runner upgrade` before the
   console can show it
 - The console shows a service as `STARTING` until its ready check
-  passes, and a task winding down as `STOPPING`, instead of `UP`; a
-  group's count takes only the tasks that are up (#253)
+  passes, and a task winding down as `STOPPING`, instead of `UP` (#253)
+- A group's count in the console takes the tasks that are ready:
+  services up and jobs done, so a group of finished jobs reads `2/2`.
+  A running job shows as `RUNNING`, a task waiting to restart after a
+  clean exit as `RESTARTING`, and a group turns yellow while a task in
+  it is on its way. A service that exited with 0 shows as `DOWN`, not
+  `DOWN (0)` (#257)
+- The console shows a task killed by a signal as `DOWN (signal 9)` or
+  `FAILED (signal 9)`, and one that could not run at all as `FAILED`,
+  instead of `DOWN`; either counts as failed in its group
 - The console shows a started task that waits for its deps to get ready
   as `WAITING`, instead of `DOWN`, and as `BLOCKED` when a dep won't get
   ready by itself, which counts as failed in its group; `dekit ls` shows

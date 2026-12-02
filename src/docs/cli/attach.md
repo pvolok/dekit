@@ -26,9 +26,12 @@ in.
 The tasks are in the order of `dekit.yaml`, as |cli/ls| prints them.
 A task like `web/dev` sits under a `web/` group, placed where the
 first of its tasks comes and shown as `web/…` while collapsed. A
-group's row shows how many of its tasks are up; `<h>` and `<l>` collapse
-and expand it, as does a click, and starting, stopping, or restarting it
-acts on every task in it.
+group's row shows how many of its tasks are ready, a service once its
+ready check passes and a job once it is done, as `2/3`. It is red when
+a task in it failed or is blocked, else yellow while one is on its way,
+green when all are ready. `<h>` and `<l>` collapse and expand it, as
+does a click, and starting, stopping, or restarting it acts on every
+task in it.
 
 The runner is started if it is not running, with no tasks (|cli/up|
 starts them); `--no-start` fails instead. In the console, `q` asks how

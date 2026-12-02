@@ -217,6 +217,26 @@ impl TaskState {
       TaskKind::Job => *self == TaskState::Running,
     }
   }
+
+  /// Where a run is meant to get: a service ready, a job done. Satisfies
+  /// dependents.
+  pub fn is_satisfied(&self, kind: TaskKind) -> bool {
+    match (kind, self) {
+      (TaskKind::Service, TaskState::Ready)
+      | (TaskKind::Job, TaskState::Done(_)) => true,
+      (
+        TaskKind::Service | TaskKind::Job,
+        TaskState::Idle
+        | TaskState::Starting
+        | TaskState::Running
+        | TaskState::Ready
+        | TaskState::Stopping
+        | TaskState::Backoff(_)
+        | TaskState::Done(_)
+        | TaskState::Exited(_),
+      ) => false,
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -542,19 +562,7 @@ impl TaskHandle {
 
   /// Whether this task currently satisfies its dependents.
   pub fn is_satisfied(&self) -> bool {
-    match self.kind {
-      TaskKind::Service => self.state == TaskState::Ready,
-      TaskKind::Job => match self.state {
-        TaskState::Done(_) => true,
-        TaskState::Idle
-        | TaskState::Starting
-        | TaskState::Running
-        | TaskState::Ready
-        | TaskState::Stopping
-        | TaskState::Backoff(_)
-        | TaskState::Exited(_) => false,
-      },
-    }
+    self.state.is_satisfied(self.kind)
   }
 
   /// Where an exit lands, as the task is configured: a job's success is

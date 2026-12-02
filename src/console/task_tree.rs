@@ -19,7 +19,10 @@ pub struct Group {
   /// The paths right under this one, in list order.
   children: IndexSet<String>,
   tasks: usize,
-  pub up: usize,
+  /// Services ready and jobs done.
+  pub ready: usize,
+  /// Starting, running, stopping, or waiting on deps.
+  pub pending: usize,
   pub failed: usize,
   pub collapsed: bool,
   /// The folder's id, when it is one: it stays while it is empty.
@@ -32,7 +35,8 @@ impl Group {
       path: Arc::new(TaskPath::new(path).unwrap_or(TaskPath::root())),
       children: IndexSet::new(),
       tasks: 0,
-      up: 0,
+      ready: 0,
+      pending: 0,
       failed: 0,
       collapsed,
       folder: None,
@@ -50,14 +54,42 @@ impl Group {
 
   fn add(&mut self, task: &TaskView) {
     self.tasks += 1;
-    self.up += usize::from(task.is_up());
-    self.failed += usize::from(task.failed());
+    self.add_counts(Counts::of(task));
   }
 
   fn remove(&mut self, task: &TaskView) {
     self.tasks -= 1;
-    self.up -= usize::from(task.is_up());
-    self.failed -= usize::from(task.failed());
+    self.remove_counts(Counts::of(task));
+  }
+
+  fn add_counts(&mut self, counts: Counts) {
+    self.ready += usize::from(counts.ready);
+    self.pending += usize::from(counts.pending);
+    self.failed += usize::from(counts.failed);
+  }
+
+  fn remove_counts(&mut self, counts: Counts) {
+    self.ready -= usize::from(counts.ready);
+    self.pending -= usize::from(counts.pending);
+    self.failed -= usize::from(counts.failed);
+  }
+}
+
+/// What a task adds to the counts of the groups above it.
+#[derive(Clone, Copy, PartialEq)]
+struct Counts {
+  ready: bool,
+  pending: bool,
+  failed: bool,
+}
+
+impl Counts {
+  fn of(task: &TaskView) -> Self {
+    Counts {
+      ready: task.ready(),
+      pending: task.pending(),
+      failed: task.failed(),
+    }
   }
 }
 
@@ -345,18 +377,17 @@ impl TaskTree {
     let Some(Node::Task(task)) = self.nodes.get_mut(path.as_str()) else {
       return;
     };
-    let (was_up, had_failed) = (task.is_up(), task.failed());
+    let was = Counts::of(task);
     f(task);
     debug_assert!(task.id == id && task.path == path, "update moved a task");
-    let (up, failed) = (task.is_up(), task.failed());
-    if (was_up, had_failed) == (up, failed) {
+    let now = Counts::of(task);
+    if was == now {
       return;
     }
     for above in above(path.as_str()) {
       if let Some(Node::Group(group)) = self.nodes.get_mut(above) {
-        group.up = group.up + usize::from(up) - usize::from(was_up);
-        group.failed =
-          group.failed + usize::from(failed) - usize::from(had_failed);
+        group.remove_counts(was);
+        group.add_counts(now);
       }
     }
   }
@@ -931,15 +962,17 @@ mod tests {
 
   /// A task blocked by a dep counts as failed, as it shows.
   #[test]
-  fn counts_tasks_up_and_failed_under_a_group() {
+  fn counts_tasks_ready_pending_and_failed_under_a_group() {
     let mut tree = tree(&["web/api", "web/ui"]);
     let counts = |tree: &TaskTree| match tree.nodes.get("web") {
-      Some(Node::Group(group)) => Some((group.len(), group.up, group.failed)),
+      Some(Node::Group(group)) => {
+        Some((group.len(), group.ready, group.pending, group.failed))
+      }
       Some(Node::Task(_)) | None => None,
     };
     set(&mut tree, TaskId(1), TaskState::Ready);
     set(&mut tree, TaskId(2), TaskState::Exited(ExitInfo::code(1)));
-    assert_eq!(counts(&tree), Some((2, 1, 1)));
+    assert_eq!(counts(&tree), Some((2, 1, 0, 1)));
 
     let wanted = |tree: &mut TaskTree, live| {
       tree.update(TaskId(1), |task| {
@@ -948,42 +981,46 @@ mod tests {
       });
     };
     wanted(&mut tree, false);
-    assert_eq!(counts(&tree), Some((2, 0, 2)), "blocked");
+    assert_eq!(counts(&tree), Some((2, 0, 0, 2)), "blocked");
     wanted(&mut tree, true);
-    assert_eq!(counts(&tree), Some((2, 0, 1)), "waiting");
+    assert_eq!(counts(&tree), Some((2, 0, 1, 1)), "waiting");
     set(&mut tree, TaskId(1), TaskState::Ready);
 
     tree.remove(TaskId(2));
-    assert_eq!(counts(&tree), Some((1, 1, 0)));
+    assert_eq!(counts(&tree), Some((1, 1, 0, 0)));
     tree.remove(TaskId(1));
     assert_eq!(counts(&tree), None);
   }
 
-  /// A service is up once its ready check passes, a job while it runs;
-  /// either is active from its start until it has stopped.
+  /// A service is ready once its ready check passes, a job once it is
+  /// done; either is active from its start until it has stopped.
   #[test]
-  fn counts_a_service_up_once_ready() {
+  fn counts_a_service_ready_once_ready_and_a_job_once_done() {
     let mut tree = tree(&["web/api", "web/worker", "webhook"]);
     tree.update(TaskId(2), |task| {
       task.kind = crate::kernel::task::TaskKind::Job;
     });
     let web = TaskPath::new("web").unwrap();
-    let up = |tree: &TaskTree| match tree.nodes.get("web") {
-      Some(Node::Group(group)) => Some(group.up),
+    let counts = |tree: &TaskTree| match tree.nodes.get("web") {
+      Some(Node::Group(group)) => Some((group.ready, group.pending)),
       Some(Node::Task(_)) | None => None,
     };
     set(&mut tree, TaskId(3), TaskState::Running);
     assert!(!tree.any_active(&web), "webhook is not under web");
 
     set(&mut tree, TaskId(1), TaskState::Running);
-    assert_eq!(up(&tree), Some(0), "waiting on its ready check");
+    assert_eq!(counts(&tree), Some((0, 1)), "waiting on its ready check");
     assert!(tree.any_active(&web));
     set(&mut tree, TaskId(2), TaskState::Running);
-    assert_eq!(up(&tree), Some(1), "the job");
+    assert_eq!(counts(&tree), Some((0, 2)), "the job runs");
     set(&mut tree, TaskId(1), TaskState::Ready);
-    assert_eq!(up(&tree), Some(2));
+    assert_eq!(counts(&tree), Some((1, 1)));
+    set(&mut tree, TaskId(2), TaskState::Done(ExitInfo::code(0)));
+    assert_eq!(counts(&tree), Some((2, 0)), "the job is done");
     set(&mut tree, TaskId(1), TaskState::Stopping);
-    assert_eq!(up(&tree), Some(1));
+    assert_eq!(counts(&tree), Some((1, 1)));
+    set(&mut tree, TaskId(1), TaskState::Backoff(ExitInfo::code(0)));
+    assert_eq!(counts(&tree), Some((1, 1)), "coming back by itself");
   }
 
   #[test]

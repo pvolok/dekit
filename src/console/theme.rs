@@ -56,17 +56,18 @@ pub struct BlockTheme {
   pub alert_bg: Rgb,
 }
 
-/// Group counts: `failed` if any failed, `up` if all are up, else `down`.
+/// Group counts: `failed` if any failed, else `pending` if any is on its
+/// way, `up` if all are ready, else `down`.
 pub struct TaskListTheme {
   /// The `/` or `/…` after a group name.
   pub mark: Rgb,
   pub up: Rgb,
-  /// On its way up or down: STARTING, STOPPING.
+  /// On its way: STARTING, RUNNING, STOPPING, RESTARTING, WAITING.
   pub pending: Rgb,
   pub down: Rgb,
-  /// Ended with code 0: DONE, DOWN (0).
+  /// Ended with code 0: DONE, and DOWN after one.
   pub done: Rgb,
-  /// FAILED, DOWN (code), NOT READY.
+  /// FAILED, DOWN (code or signal), NOT READY, BLOCKED.
   pub failed: Rgb,
 }
 
