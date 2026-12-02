@@ -927,6 +927,8 @@ pub fn upgrade_result() -> Value {
 pub(crate) fn task_state(
   state: TaskState,
   reason: Option<StateReason>,
+  wanted: bool,
+  live: bool,
 ) -> RpcState {
   let (token, info) = match state {
     TaskState::Idle => ("idle", None),
@@ -949,6 +951,8 @@ pub(crate) fn task_state(
       }
       .to_string()
     }),
+    wanted,
+    live,
   }
 }
 
@@ -964,7 +968,7 @@ pub(crate) fn rpc_task_info(task: &TaskInfo) -> RpcTaskInfo {
       }
       .to_string(),
     ),
-    state: task_state(task.state, task.reason),
+    state: task_state(task.state, task.reason, task.wanted, task.live),
     spec: None,
     origin: None,
   }
@@ -983,8 +987,12 @@ pub(crate) fn rpc_why(explain: TaskExplain) -> RpcWhy {
   RpcWhy {
     id: explain.id,
     path: explain.name,
-    state: task_state(explain.state, explain.reason),
-    wanted: explain.wanted,
+    state: task_state(
+      explain.state,
+      explain.reason,
+      explain.wanted,
+      explain.live,
+    ),
     supported: explain.supported,
     vetoed: explain.vetoed,
     pinned: explain.pinned,
@@ -995,8 +1003,7 @@ pub(crate) fn rpc_why(explain: TaskExplain) -> RpcWhy {
       .into_iter()
       .map(|d| RpcWhyDep {
         path: d.name,
-        state: task_state(d.state, d.reason),
-        wanted: d.wanted,
+        state: task_state(d.state, d.reason, d.wanted, d.live),
         satisfied: d.satisfied,
       })
       .collect(),
@@ -1207,8 +1214,9 @@ mod tests {
   #[test]
   fn backoff_carries_the_exit_on_the_wire() {
     use crate::kernel::task::ExitInfo;
-    let state =
-      |state, reason| serde_json::to_value(task_state(state, reason)).unwrap();
+    let state = |state, reason| {
+      serde_json::to_value(task_state(state, reason, false, false)).unwrap()
+    };
     assert_eq!(
       state(
         TaskState::Backoff(ExitInfo {

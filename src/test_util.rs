@@ -39,6 +39,8 @@ pub fn task(
       kind: TaskKind::Service,
       state: TaskState::Idle,
       reason: None,
+      wanted: false,
+      live: false,
       vt: None,
     },
     spec: Some(spec),

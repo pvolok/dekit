@@ -19,9 +19,9 @@ exports every page as data.
 
 Pass `--json` for machine-readable output.
 
-- `dekit ls --json` prints `{"tasks": [...]}`; each task has `id`, `path`, `label` (if set), `kind` (`service` or `job`), and `state`. States: idle, starting, running, ready, stopping, backoff, done, exited. A job is running until it ends. In done, exited, and backoff, `exit_code` or `signal` tells how the last run ended, and `reason: "ready_timeout"` that it was not ready in time; an idle task with `reason: "kill_timeout"` outlived a kill.
+- `dekit ls --json` prints `{"tasks": [...]}`; each task has `id`, `path`, `label` (if set), `kind` (`service` or `job`), and `state`. States: idle, starting, running, ready, stopping, backoff, done, exited. A job is running until it ends. In done, exited, and backoff, `exit_code` or `signal` tells how the last run ended, and `reason: "ready_timeout"` that it was not ready in time; an idle task with `reason: "kill_timeout"` outlived a kill. `wanted: true` marks a started task and each task one needs, and `live: true` one dekit will run, or keep running, without anyone acting; an idle task that is wanted waits for its deps, and when it is not live, one of them won't get ready by itself.
 - `dekit wait <target> --json`, and `--wait` on a verb, print `{"wait": "met" | "failed" | "timeout", "tasks": [...]}`: each task's `ls` entry with `wait` (`pending`, `met`, `failed`), and for a failed one `blocked_by` and its `why`.
-- `dekit why <path> --json` prints the task's `path` and `state`, plus `wanted`, `supported`, `vetoed`, `pinned`, `required_by`, `attempts`, and `deps` with each dependency's state; `saved_pin: true` means `dekit up` starts it again.
+- `dekit why <path> --json` prints the task's `path` and `state`, plus `wanted` and `live` (when true), `supported`, `vetoed`, `pinned`, `required_by`, `attempts`, and `deps` with each dependency's state; `saved_pin: true` means `dekit up` starts it again.
 - `dekit screen <path> --json` prints `{"screen": "..."}`, the task's current terminal contents with ANSI colors.
 - `up`, `start`, `stop`, `kill`, `veto`, `restart`, and `rm` print `{"matched": n}`; zero matches is not an error.
 - `dekit down --json` prints `{"stopped": true}`, or `false` when the runner was not running.

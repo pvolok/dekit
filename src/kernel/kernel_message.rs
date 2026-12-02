@@ -609,6 +609,12 @@ pub struct TaskInfo {
   pub kind: TaskKind,
   pub state: TaskState,
   pub reason: Option<StateReason>,
+  /// A started task, or one a started task needs: the kernel runs it
+  /// once its deps are ready. Idle and wanted, it waits on them.
+  pub wanted: bool,
+  /// The kernel will run it, or keep it running, without anyone acting.
+  /// Idle, wanted, and not live: a dep won't get ready by itself.
+  pub live: bool,
   pub vt: Option<ScreenHandle>,
 }
 
@@ -637,6 +643,7 @@ pub struct TaskExplain {
   pub state: TaskState,
   pub reason: Option<StateReason>,
   pub wanted: bool,
+  pub live: bool,
   /// Wanted and every dependency transitively supported and satisfied;
   /// false on a wanted task means it is blocked by a dep below.
   pub supported: bool,
@@ -655,6 +662,7 @@ pub struct DepExplain {
   pub state: TaskState,
   pub reason: Option<StateReason>,
   pub wanted: bool,
+  pub live: bool,
   pub satisfied: bool,
 }
 

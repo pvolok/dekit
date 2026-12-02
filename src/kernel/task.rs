@@ -305,6 +305,8 @@ pub enum TaskNotify {
     after: Option<TaskId>,
     collapsed: bool,
   },
+  /// Its state, or whether it is wanted or live, changed: told once the
+  /// graph settles, with the state it settled in.
   StateChanged(TaskState),
   /// The task or folder is gone.
   Removed,
@@ -405,6 +407,10 @@ pub struct TaskHandle {
   /// `supported`: wanted, and every dependency is itself supported and
   /// currently satisfied.
   pub supported: bool,
+  /// `live`: the kernel will run it, or keep it running, without anyone
+  /// acting: wanted, its run not over, and every dependency dependable.
+  /// A task in backoff is live: it will be started again.
+  pub live: bool,
   /// Count of requirers that are wanted; a pin counts as one.
   pub wanted_parents: u32,
   /// Count of active tasks that require this one (the shutdown gate).
@@ -522,6 +528,13 @@ impl TaskHandle {
       | TaskState::Done(_)
       | TaskState::Exited(_) => None,
     }
+  }
+
+  /// Whether a dependent can count on it: live, or satisfied with all
+  /// it needs (`supported`). A ready service whose dep exited can't: it
+  /// is about to be stopped.
+  pub fn dependable(&self) -> bool {
+    self.live || (self.supported && self.is_satisfied())
   }
 
   /// Whether this task currently satisfies its dependents.

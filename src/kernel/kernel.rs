@@ -5,6 +5,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use indexmap::IndexSet;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::time::{DelayQueue, delay_queue};
 
@@ -165,6 +166,10 @@ struct Graph {
   /// redefined, changes state, gains or loses an edge, or comes to be
   /// wanted or not; watches and waits only need checking again then.
   state_changed: bool,
+  /// Tasks whose state, `wanted`, or `live` changed, in order; told once
+  /// the graph settles, so what a subscriber hears never pairs a new
+  /// state with caches not yet recomputed for it.
+  untold: IndexSet<TaskId>,
   frozen: Option<Frozen>,
   /// Freezes begun so far; numbers them.
   freezes: u64,
@@ -203,6 +208,7 @@ impl Graph {
       waits: Vec::new(),
       listeners: HashMap::new(),
       state_changed: false,
+      untold: IndexSet::new(),
       frozen: None,
       freezes: 0,
       #[cfg(test)]
@@ -273,6 +279,7 @@ impl Graph {
       deadline: None,
       wanted: false,
       supported: false,
+      live: false,
       wanted_parents: 0,
       active_dependents: 0,
       start_failed: false,
@@ -862,29 +869,24 @@ impl Graph {
     if self.waits.is_empty() {
       return;
     }
-    let mut live = HashMap::new();
     let mut waits = std::mem::take(&mut self.waits);
     waits.retain_mut(|wait| {
       if !changed && wait.begun {
         return !wait.events.is_closed();
       }
-      self.advance_wait(wait, &mut live)
+      self.advance_wait(wait)
     });
     self.waits = waits;
   }
 
   /// Reports what changed in the wait's set; false once it has ended.
-  fn advance_wait(
-    &self,
-    wait: &mut WaitWatch,
-    live: &mut HashMap<TaskId, bool>,
-  ) -> bool {
+  fn advance_wait(&self, wait: &mut WaitWatch) -> bool {
     // Where each task stands, before anything is built for the client:
     // most checks find nothing to report.
     let standings: Vec<Standing> = wait
       .ids
       .iter()
-      .map(|id| self.wait_standing(wait.cond, *id, live))
+      .map(|id| self.wait_standing(wait.cond, *id))
       .collect();
     if !wait.begun {
       wait.begun = true;
@@ -892,9 +894,7 @@ impl Graph {
         .ids
         .iter()
         .zip(&standings)
-        .map(|(id, standing)| {
-          self.wait_task(wait.cond, *id, None, *standing, live)
-        })
+        .map(|(id, standing)| self.wait_task(wait.cond, *id, None, *standing))
         .collect();
       if wait.events.send(WaitEvent::Set(tasks.clone())).is_err() {
         return false;
@@ -906,7 +906,7 @@ impl Graph {
         if last.is_some_and(|last| self.wait_task_same(last, *id, *standing)) {
           continue;
         }
-        let task = self.wait_task(wait.cond, *id, last, *standing, live);
+        let task = self.wait_task(wait.cond, *id, last, *standing);
         if wait
           .events
           .send(WaitEvent::Changed(Box::new(task.clone())))
@@ -927,7 +927,7 @@ impl Graph {
           .zip(&standings)
           .map(|(id, standing)| {
             last.remove(id).unwrap_or_else(|| {
-              self.wait_task(wait.cond, *id, None, *standing, live)
+              self.wait_task(wait.cond, *id, None, *standing)
             })
           })
           .collect();
@@ -949,12 +949,7 @@ impl Graph {
   }
 
   /// Where one task of a wait stands now.
-  fn wait_standing(
-    &self,
-    cond: WaitCond,
-    id: TaskId,
-    live: &mut HashMap<TaskId, bool>,
-  ) -> Standing {
+  fn wait_standing(&self, cond: WaitCond, id: TaskId) -> Standing {
     let Some(task) = self.tasks.get(&id) else {
       // A removed task never gets ready; it is no longer running either.
       let mark = match cond {
@@ -967,7 +962,7 @@ impl Graph {
       };
     };
     let running = task.state.is_active();
-    let is_live = self.is_live(id, live);
+    let is_live = task.live;
     let mark = match cond {
       WaitCond::Ready if task.is_satisfied() => WaitMark::Met,
       WaitCond::Ready if !is_live => WaitMark::Failed,
@@ -1004,6 +999,8 @@ impl Graph {
       Some(task) => {
         last.info.state == task.state
           && last.info.reason == task.reason()
+          && last.info.wanted == task.wanted
+          && last.info.live == task.live
           && last.info.path == task.path
           && last.info.label == task.label
       }
@@ -1018,7 +1015,6 @@ impl Graph {
     id: TaskId,
     last: Option<&WaitTask>,
     standing: Standing,
-    live: &mut HashMap<TaskId, bool>,
   ) -> WaitTask {
     let Standing { mark, removed } = standing;
     if removed {
@@ -1032,6 +1028,8 @@ impl Graph {
           kind: TaskKind::Service,
           state: TaskState::Idle,
           reason: None,
+          wanted: false,
+          live: false,
           vt: None,
         },
       };
@@ -1045,7 +1043,7 @@ impl Graph {
     }
     let blocked_by = match cond {
       WaitCond::Ready | WaitCond::Exit if mark == WaitMark::Failed => {
-        let root = self.dead_root(id, live);
+        let root = self.dead_root(id);
         (root != id).then(|| self.name(root))
       }
       WaitCond::Ready | WaitCond::Exit | WaitCond::Down => None,
@@ -1074,32 +1072,10 @@ impl Graph {
     }
   }
 
-  /// Whether the kernel will run the task, or keep it running, without
-  /// anyone acting: it is wanted, its run hasn't ended, and each dep is
-  /// satisfied or live itself. A task in backoff is live: it will be
-  /// started again. `memo` holds the answers of one check.
-  fn is_live(&self, id: TaskId, memo: &mut HashMap<TaskId, bool>) -> bool {
-    if let Some(live) = memo.get(&id) {
-      return *live;
-    }
-    let live = self.tasks.get(&id).is_some_and(|task| {
-      task.wanted
-        && !task.has_ended()
-        && self.edges.get(&id).is_none_or(|deps| {
-          deps.iter().all(|dep| {
-            self.tasks.get(dep).is_some_and(|t| t.is_satisfied())
-              || self.is_live(*dep, memo)
-          })
-        })
-    });
-    memo.insert(id, live);
-    live
-  }
-
   /// The task at the root of why `id` is not live: itself, when nothing
-  /// wants it or its run has ended, else the first dep in list order
-  /// that is neither satisfied nor live, followed down.
-  fn dead_root(&self, id: TaskId, memo: &mut HashMap<TaskId, bool>) -> TaskId {
+  /// wants it or its run has ended, else the first dep in list order its
+  /// dependents can't count on, followed down.
+  fn dead_root(&self, id: TaskId) -> TaskId {
     let Some(task) = self.tasks.get(&id) else {
       return id;
     };
@@ -1110,9 +1086,8 @@ impl Graph {
       self.edges.get(&id).into_iter().flatten().copied().collect();
     deps.sort_by_cached_key(|dep| self.list_key(*dep));
     for dep in deps {
-      let satisfied = self.tasks.get(&dep).is_some_and(|t| t.is_satisfied());
-      if !satisfied && !self.is_live(dep, memo) {
-        return self.dead_root(dep, memo);
+      if !self.tasks.get(&dep).is_some_and(|t| t.dependable()) {
+        return self.dead_root(dep);
       }
     }
     id
@@ -1163,12 +1138,13 @@ impl Graph {
       };
       // Had the failed start's stop already landed, this demand would
       // revive the task; so it lands in Idle instead.
-      if task.start_failed {
-        task.start_failed = false;
+      let revived = std::mem::take(&mut task.start_failed);
+      let state = task.state;
+      if revived {
         // It is no longer a run that has ended.
         self.state_changed = true;
+        self.enqueue(id);
       }
-      let state = task.state;
       self.set_vetoed(id, false);
       let revive = match state {
         TaskState::Backoff(_) | TaskState::Exited(_) => true,
@@ -1401,8 +1377,8 @@ impl Graph {
     }
   }
 
-  /// Recompute one task's cached `wanted`/`supported` from its neighbors'
-  /// caches, propagating any change outward.
+  /// Recompute one task's cached `wanted`/`supported`/`live` from its
+  /// neighbors' caches, propagating any change outward.
   fn recompute_caches(&mut self, id: TaskId) {
     if !self.tasks.contains_key(&id) {
       return;
@@ -1413,6 +1389,7 @@ impl Graph {
       self.tasks.get_mut(&id).unwrap().wanted = new_wanted;
       // Whether a task is live turns on it.
       self.state_changed = true;
+      self.untold.insert(id);
       // Children count this task among their wanted parents.
       if let Some(deps) = self.edges.get(&id) {
         let deps: Vec<TaskId> = deps.iter().copied().collect();
@@ -1433,6 +1410,16 @@ impl Graph {
     if self.tasks[&id].supported != new_supported {
       self.tasks.get_mut(&id).unwrap().supported = new_supported;
       // Parents' `supported` is computed from this one.
+      self.enqueue_parents(id);
+    }
+
+    let new_live = self.compute_live(id);
+    if self.tasks[&id].live != new_live {
+      self.tasks.get_mut(&id).unwrap().live = new_live;
+      // Waits turn on it.
+      self.state_changed = true;
+      self.untold.insert(id);
+      // Parents' `live` is computed from this one.
       self.enqueue_parents(id);
     }
   }
@@ -1500,6 +1487,22 @@ impl Graph {
     })
   }
 
+  /// Whether `id` will run, or keep running, without anyone acting:
+  /// wanted, its run not over, and every dependency dependable.
+  /// Reads only the cached `live`/state of immediate dependencies.
+  fn compute_live(&self, id: TaskId) -> bool {
+    let task = self.tasks.get(&id).expect("queued id live");
+    if !task.wanted || task.has_ended() {
+      return false;
+    }
+    let Some(deps) = self.edges.get(&id) else {
+      return true;
+    };
+    deps
+      .iter()
+      .all(|d| self.tasks.get(d).is_some_and(|t| t.dependable()))
+  }
+
   fn has_active_dependent(&self, task_id: TaskId) -> bool {
     self
       .tasks
@@ -1517,7 +1520,14 @@ impl Graph {
   fn debug_check_invariants(&self) {
     let wanted = self.oracle_wanted_set();
     let supported = self.oracle_supported_set(&wanted);
+    let mut live = HashMap::new();
     for (id, task) in &self.tasks {
+      debug_assert_eq!(
+        task.live,
+        self.oracle_live(*id, &wanted, &supported, &mut live),
+        "cached live disagrees with oracle for {:?}",
+        id
+      );
       debug_assert_eq!(
         task.wanted,
         wanted.contains(id),
@@ -1625,6 +1635,30 @@ impl Graph {
     }
     memo.insert(id, ok);
     ok
+  }
+
+  #[cfg(debug_assertions)]
+  fn oracle_live(
+    &self,
+    id: TaskId,
+    wanted: &HashSet<TaskId>,
+    supported: &HashSet<TaskId>,
+    memo: &mut HashMap<TaskId, bool>,
+  ) -> bool {
+    if let Some(live) = memo.get(&id) {
+      return *live;
+    }
+    let live = wanted.contains(&id)
+      && self.tasks.get(&id).is_some_and(|task| !task.has_ended())
+      && self.edges.get(&id).is_none_or(|deps| {
+        deps.iter().all(|dep| {
+          let satisfied = self.tasks.get(dep).is_some_and(|t| t.is_satisfied());
+          (satisfied && supported.contains(dep))
+            || self.oracle_live(*dep, wanted, supported, memo)
+        })
+      });
+    memo.insert(id, live);
+    live
   }
 
   // ---- Driving tasks ----
@@ -1896,9 +1930,8 @@ impl Graph {
       self.timer_changes.push(task_id);
     }
     self.state_changed = true;
+    self.untold.insert(task_id);
     let now_satisfied = task.is_satisfied();
-    let space = task.space.clone();
-    let path = task.path.clone();
 
     #[cfg(test)]
     self
@@ -1926,13 +1959,6 @@ impl Graph {
         }
       }
     }
-
-    self.notify_subscribers(
-      task_id,
-      space,
-      path,
-      TaskNotify::StateChanged(state),
-    );
   }
 
   fn remove_task(&mut self, task_id: TaskId) {
@@ -2009,6 +2035,19 @@ impl Graph {
     task.label = label;
     self.state_changed = true;
     self.notify_changed(task_id);
+  }
+
+  /// Tells of each task whose state, `wanted`, or `live` changed, as
+  /// the graph settled.
+  fn notify_untold(&mut self) {
+    for id in std::mem::take(&mut self.untold) {
+      let Some(task) = self.tasks.get(&id) else {
+        continue;
+      };
+      let (space, path) = (task.space.clone(), task.path.clone());
+      let notify = TaskNotify::StateChanged(task.state);
+      self.notify_subscribers(id, space, path, notify);
+    }
   }
 
   /// Tells the subscribers what the task is called now, and what it is.
@@ -2322,6 +2361,8 @@ impl Graph {
       kind: task.kind,
       state: task.state,
       reason: task.reason(),
+      wanted: task.wanted,
+      live: task.live,
       vt: task.vt.clone(),
     })
   }
@@ -2464,6 +2505,7 @@ impl Graph {
           state: task.map_or(TaskState::Idle, |t| t.state),
           reason: task.and_then(|t| t.reason()),
           wanted: task.is_some_and(|t| t.wanted),
+          live: task.is_some_and(|t| t.live),
           satisfied: task.is_some_and(|t| t.is_satisfied()),
         }
       })
@@ -2474,6 +2516,7 @@ impl Graph {
       state: task.state,
       reason: task.reason(),
       wanted: task.wanted,
+      live: task.live,
       supported: task.supported,
       vetoed: task.vetoed,
       pinned,
@@ -3050,6 +3093,7 @@ impl Kernel {
       return;
     }
     self.graph.settle();
+    self.graph.notify_untold();
     let changed = std::mem::take(&mut self.graph.state_changed);
     if changed {
       self.graph.check_set_watches(seq);

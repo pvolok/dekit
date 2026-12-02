@@ -285,9 +285,10 @@ fn verdict_in(
 
 /// The task's final state, as its exit wait saw it end.
 fn exit_state(tasks: &[WaitTask]) -> Option<RpcState> {
-  tasks
-    .first()
-    .map(|task| task_state(task.info.state, task.info.reason))
+  tasks.first().map(|task| {
+    let info = &task.info;
+    task_state(info.state, info.reason, info.wanted, info.live)
+  })
 }
 
 enum SessionEnd {

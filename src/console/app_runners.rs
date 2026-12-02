@@ -371,6 +371,8 @@ impl App {
       path: Arc::new(path),
       kind: task_kind(info.kind.as_deref()),
       status: task_state(&info.state),
+      wanted: info.state.wanted,
+      live: info.state.live,
       spec: info.spec,
       origin: info.origin,
     };
@@ -446,16 +448,18 @@ impl App {
     };
     let local = *local;
     let mut redefined = false;
-    if let Some(task) = self.state.tasks.task_mut(local) {
+    self.state.tasks.update(local, |task| {
       redefined = task.spec != info.spec
         || task.origin != info.origin
         || task.label != info.label;
       task.label = info.label;
       task.kind = task_kind(info.kind.as_deref());
+      task.status = task_state(&info.state);
+      task.wanted = info.state.wanted;
+      task.live = info.state.live;
       task.spec = info.spec;
       task.origin = info.origin;
-    }
-    self.state.tasks.set_status(local, task_state(&info.state));
+    });
     if redefined {
       self.touch_status(id);
     }
@@ -1467,6 +1471,8 @@ mod tests {
           exit_code: None,
           signal: None,
           reason: None,
+          wanted: false,
+          live: false,
         },
         spec: None,
         origin: None,
@@ -1504,6 +1510,8 @@ mod tests {
       exit_code: code,
       signal: None,
       reason: None,
+      wanted: false,
+      live: false,
     };
     assert_eq!(task_state(&state("ready", None)), TaskState::Ready);
     assert_eq!(

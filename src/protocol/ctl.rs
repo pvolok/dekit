@@ -664,6 +664,8 @@ mod tests {
             exit_code: Some(3),
             signal: None,
             reason: None,
+            wanted: false,
+            live: false,
           }),
           screen: Some("build ok".to_string()),
         }),

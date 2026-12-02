@@ -22,7 +22,7 @@ the same.
 - cmd: watch
   desc: "Params `{target?}` as for `ls`; result `{}`, then the connection is a watch session (|rpc/requests#watches|). Feature `watch`."
 - cmd: why
-  desc: "Params `{target}` for one task; result the why object: `wanted`, `supported`, `vetoed`, `pinned`, `saved_pin` (when set), `required_by`, `deps`, `attempts`."
+  desc: "Params `{target}` for one task; result the why object: its state, `wanted` and `live` (when set), `supported`, `vetoed`, `pinned`, `saved_pin` (when set), `required_by`, `deps`, `attempts`."
 - cmd: screen
   desc: "Params `{target}` for one task; result `{screen}` as ANSI text."
 - cmd: attach
@@ -108,9 +108,14 @@ also carry how the last run ended: `exit_code` or `signal`, and `reason:
 "ready_timeout"` when the task was stopped for not being ready in time,
 which a `stopping` task carries too while that stop is under way. An
 `idle` task carries `reason: "kill_timeout"` when its last stop was given
-up on: the process outlived a hard kill and may still run.
-Task-info is `{id, path, label?, kind, state, exit_code?, signal?,
-reason?, spec?, origin?}` where `path` is the space-qualified target of
+up on: the process outlived a hard kill and may still run. `wanted:
+true` marks a started task and each task one needs: the kernel runs it
+once its deps are ready, so an `idle` one is waiting on them. `live:
+true` marks one the kernel will run, or keep running, without anyone
+acting (|rpc/requests#waits|); a wanted `idle` task that is not live
+waits on a dep that won't get ready by itself. Both are left out when
+false. Task-info is `{id, path, label?, kind, state, exit_code?,
+signal?, reason?, wanted?, live?, spec?, origin?}` where `path` is the space-qualified target of
 the task (`@space/path`, or just the path in the default space), `kind`
 is `service` or `job`, `spec` its definition as dekit.yaml writes an
 entry (absent for a task not made from one), and `origin` the config

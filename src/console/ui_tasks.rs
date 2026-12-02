@@ -228,6 +228,13 @@ fn task_status(
       return (Cow::from(" STARTING "), theme.pending);
     }
     TaskState::Stopping => return (Cow::from(" STOPPING "), theme.pending),
+    TaskState::Idle if task.blocked() => {
+      return (Cow::from(" BLOCKED "), theme.failed);
+    }
+    // Started, and its deps will get ready by themselves.
+    TaskState::Idle if task.wanted => {
+      return (Cow::from(" WAITING "), theme.pending);
+    }
     TaskState::Idle
     | TaskState::Backoff(_)
     | TaskState::Done(_)
@@ -284,7 +291,11 @@ mod tests {
   use crate::console::app::RunnerId;
   use crate::kernel::{task::TaskId, task_path::TaskPath};
 
-  fn label(kind: TaskKind, status: TaskState) -> String {
+  fn status(
+    kind: TaskKind,
+    status: TaskState,
+    (wanted, live): (bool, bool),
+  ) -> (String, Rgb) {
     let task = TaskView {
       id: TaskId(1),
       runner: RunnerId(1),
@@ -293,13 +304,17 @@ mod tests {
       path: Arc::new(TaskPath::new("api").unwrap()),
       kind,
       status,
+      wanted,
+      live,
       spec: None,
       origin: None,
     };
-    task_status(&task, &Theme::dark().tasks)
-      .0
-      .trim()
-      .to_string()
+    let (text, color) = task_status(&task, &Theme::dark().tasks);
+    (text.trim().to_string(), color)
+  }
+
+  fn label(kind: TaskKind, state: TaskState) -> String {
+    status(kind, state, (false, false)).0
   }
 
   /// A service is UP once its ready check passes, not when it spawns.
@@ -315,5 +330,20 @@ mod tests {
     assert_eq!(label(Service, TaskState::Idle), "DOWN");
     let exited = TaskState::Exited(ExitInfo::code(1));
     assert_eq!(label(Service, exited), "DOWN (1)");
+  }
+
+  /// Idle and wanted: started, and waiting for its deps to get ready,
+  /// or blocked by one that won't get ready by itself.
+  #[test]
+  fn an_idle_wanted_task_is_waiting_or_blocked() {
+    use TaskKind::{Job, Service};
+    let theme = Theme::dark().tasks;
+    let waiting = ("WAITING".to_string(), theme.pending);
+    let blocked = ("BLOCKED".to_string(), theme.failed);
+    assert_eq!(status(Service, TaskState::Idle, (true, true)), waiting);
+    assert_eq!(status(Job, TaskState::Idle, (true, true)), waiting);
+    assert_eq!(status(Service, TaskState::Idle, (true, false)), blocked);
+    let exited = TaskState::Exited(ExitInfo::code(1));
+    assert_eq!(status(Service, exited, (true, false)).0, "DOWN (1)");
   }
 }

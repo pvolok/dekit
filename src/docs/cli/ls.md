@@ -27,7 +27,12 @@ an optional `label`, `kind` (`service` or `job`), and `state`. A task that
 is `done`, `exited`, or in `backoff` also has `exit_code` or `signal` from
 its last run, and `reason: "ready_timeout"` if it was stopped for not
 being ready in time, as a `stopping` one has while that stop is under way;
-an idle one has `reason: "kill_timeout"` when its stop timed out.
+an idle one has `reason: "kill_timeout"` when its stop timed out. A
+started task, and each task one needs, has `wanted: true`, and `live:
+true` while dekit will run it, or keep it running, without anyone acting.
+An idle task that is wanted waits for its deps to get ready: the list
+shows it as `idle (waiting on deps)` when it is live, and as
+`idle (blocked by deps)` when a dep won't get ready by itself.
 
 :::usage
 

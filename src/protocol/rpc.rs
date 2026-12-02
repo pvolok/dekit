@@ -217,6 +217,14 @@ pub struct RpcState {
   pub signal: Option<i32>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reason: Option<String>,
+  /// Started, or needed by a started task: an idle one waits on its
+  /// deps, and the kernel runs it once they are ready.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub wanted: bool,
+  /// The kernel will run it, or keep it running, without anyone acting;
+  /// a wanted idle task that is not waits on a dep that won't get ready.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub live: bool,
 }
 
 /// `path` is the space-qualified target of the task (`@space/path`),
@@ -334,7 +342,6 @@ pub struct RpcWhy {
   pub path: String,
   #[serde(flatten)]
   pub state: RpcState,
-  pub wanted: bool,
   pub supported: bool,
   pub vetoed: bool,
   pub pinned: bool,
@@ -351,7 +358,6 @@ pub struct RpcWhyDep {
   pub path: String,
   #[serde(flatten)]
   pub state: RpcState,
-  pub wanted: bool,
   pub satisfied: bool,
 }
 
@@ -840,12 +846,16 @@ mod tests {
       exit_code: None,
       signal: None,
       reason: None,
+      wanted: false,
+      live: false,
     };
     let exited = RpcState {
       state: "exited".to_string(),
       exit_code: Some(1),
       signal: None,
       reason: Some("ready_timeout".to_string()),
+      wanted: false,
+      live: false,
     };
     let list = TaskListResult {
       tasks: vec![
@@ -876,8 +886,10 @@ mod tests {
     let why = RpcWhy {
       id: TaskId(7),
       path: "web/dev".to_string(),
-      state: exited,
-      wanted: true,
+      state: RpcState {
+        wanted: true,
+        ..exited
+      },
       supported: true,
       vetoed: false,
       pinned: false,
@@ -885,8 +897,10 @@ mod tests {
       required_by: vec!["@dekit/console".to_string()],
       deps: vec![RpcWhyDep {
         path: "db".to_string(),
-        state: ready,
-        wanted: true,
+        state: RpcState {
+          wanted: true,
+          ..ready
+        },
         satisfied: true,
       }],
       attempts: 2,
@@ -925,6 +939,8 @@ mod tests {
         exit_code: None,
         signal: None,
         reason: None,
+        wanted: false,
+        live: false,
       },
       spec: None,
       origin: None,
@@ -985,6 +1001,8 @@ mod tests {
       exit_code: None,
       signal: None,
       reason: Some("kill_timeout".to_string()),
+      wanted: false,
+      live: false,
     };
     assert_eq!(
       serde_json::to_string(&stopped).unwrap(),

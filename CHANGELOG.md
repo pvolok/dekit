@@ -25,6 +25,13 @@
 - The console shows a service as `STARTING` until its ready check
   passes, and a task winding down as `STOPPING`, instead of `UP`; a
   group's count takes only the tasks that are up (#253)
+- The console shows a started task that waits for its deps to get ready
+  as `WAITING`, instead of `DOWN`, and as `BLOCKED` when a dep won't get
+  ready by itself, which counts as failed in its group; `dekit ls` shows
+  it as `idle (waiting on deps)` or
+  `idle (blocked by deps)`. A task's state has `wanted: true` when it is
+  started or a started task needs it, and `live: true` while dekit will
+  run it without anyone acting (#256)
 - `projects:` in the user config lists your projects: roots, and
   `~/projects/*` for every dir in a folder. The console's `switch` tab (`<P>`)
   shows them, running or not

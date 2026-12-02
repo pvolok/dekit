@@ -45,11 +45,26 @@ pub(crate) fn human_state(s: &RpcState) -> String {
     Some("kill_timeout") => return format!("{} (stop timed out)", s.state),
     _ => (),
   }
+  match (s.state.as_str(), s.wanted, s.live) {
+    ("idle", true, true) => return "idle (waiting on deps)".to_string(),
+    ("idle", true, false) => return "idle (blocked by deps)".to_string(),
+    _ => (),
+  }
   match (s.exit_code, s.signal) {
     (Some(code), _) => format!("{} (code {})", s.state, code),
     (_, Some(signal)) => format!("{} (signal {})", s.state, signal),
     (None, None) => s.state.clone(),
   }
+}
+
+/// `human_state` without the note on what an idle task waits on, for a
+/// line that names the dep itself.
+pub(crate) fn human_state_bare(s: &RpcState) -> String {
+  human_state(&RpcState {
+    wanted: false,
+    live: false,
+    ..s.clone()
+  })
 }
 
 /// Report a selector verb result.
@@ -100,9 +115,15 @@ fn print_why(result: serde_json::Value, json: bool) -> anyhow::Result<()> {
     return Ok(());
   }
   println!("{}: {}", why.path, human_state(&why.state));
-  println!("  wanted: {}", why.wanted);
-  if why.wanted && !why.supported {
-    println!("  blocked: a dependency is not ready");
+  println!("  wanted: {}", why.state.wanted);
+  // Wanted and not supported: a dep holds it back. Not live, it won't
+  // get ready by itself.
+  if why.state.wanted && !why.supported {
+    if why.state.live {
+      println!("  waiting: a dependency is not ready yet");
+    } else {
+      println!("  blocked: a dependency won't get ready by itself");
+    }
   }
   if why.vetoed {
     println!("  vetoed: yes (start it to clear)");
@@ -122,7 +143,7 @@ fn print_why(result: serde_json::Value, json: bool) -> anyhow::Result<()> {
     let pad = why.deps.iter().map(|d| d.path.width()).max().unwrap_or(0) + 2;
     for dep in &why.deps {
       let mut notes = Vec::new();
-      if !dep.wanted {
+      if !dep.state.wanted {
         notes.push("not wanted");
       }
       if !dep.satisfied {

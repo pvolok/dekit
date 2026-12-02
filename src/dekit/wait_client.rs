@@ -277,10 +277,13 @@ fn state_text(task: &RpcWaitTask) -> String {
   if task.removed {
     return "removed".to_string();
   }
-  let state = crate::dekit::main::human_state(&task.info.state);
   match &task.blocked_by {
-    Some(root) => format!("{state}, blocked by {root}"),
-    None => state,
+    // The root says why: the state's own note would say it twice.
+    Some(root) => {
+      let state = crate::dekit::main::human_state_bare(&task.info.state);
+      format!("{state}, blocked by {root}")
+    }
+    None => crate::dekit::main::human_state(&task.info.state),
   }
 }
 
@@ -425,10 +428,10 @@ fn why_text(task: &RpcWaitTask, quitting: bool) -> String {
   if why.vetoed {
     return format!("vetoed; `dekit start {path}` lifts it");
   }
-  if !why.wanted && quitting {
+  if !why.state.wanted && quitting {
     return format!("{state}: the runner is stopping");
   }
-  if !why.wanted {
+  if !why.state.wanted {
     return format!("not started; `dekit start {path} --wait` starts it");
   }
   // Wanted and not ended: a wait for it to be down, on a task something
@@ -456,11 +459,13 @@ async fn explain_timeout(
     let mut line = format!("{path}: {}", state_text(task));
     if let Some(why) = why(&mut asker, path).await {
       if let Some(dep) = why.deps.iter().find(|dep| !dep.satisfied) {
-        line.push_str(&format!(
-          ", waiting for {} ({})",
+        // The dep named here says what the state's note would.
+        let state = crate::dekit::main::human_state_bare(&task.info.state);
+        line = format!(
+          "{path}: {state}, waiting for {} ({})",
           dep.path,
           crate::dekit::main::human_state(&dep.state)
-        ));
+        );
       }
       if why.attempts > 0 {
         line.push_str(&format!(", {} failed starts", why.attempts));
@@ -559,6 +564,8 @@ mod tests {
         exit_code: code,
         signal: None,
         reason: None,
+        wanted: false,
+        live: false,
       };
       RpcWaitTask {
         info: RpcTaskInfo {
@@ -577,7 +584,6 @@ mod tests {
           id: TaskId(1),
           path: "api".to_string(),
           state: rpc_state,
-          wanted: false,
           supported: false,
           vetoed: false,
           pinned: false,
@@ -612,6 +618,8 @@ mod tests {
           exit_code: None,
           signal: None,
           reason: None,
+          wanted: false,
+          live: false,
         },
         spec: None,
         origin: None,
@@ -628,6 +636,39 @@ mod tests {
     assert!(view.settled.contains_key(&TaskId(1)));
     assert_eq!(view.tasks[0].wait, WaitMark::Met);
     assert_eq!(state_text(&view.tasks[0]), "removed");
+  }
+
+  /// A task blocked by a dep names the dep once, and keeps its own exit.
+  #[test]
+  fn a_blocked_task_names_its_root_once() {
+    use crate::protocol::{RpcState, RpcTaskInfo};
+    let task = |state: &str, exit_code| RpcWaitTask {
+      info: RpcTaskInfo {
+        id: TaskId(1),
+        path: "api".to_string(),
+        label: None,
+        kind: None,
+        state: RpcState {
+          state: state.to_string(),
+          exit_code,
+          signal: None,
+          reason: None,
+          wanted: true,
+          live: false,
+        },
+        spec: None,
+        origin: None,
+      },
+      wait: WaitMark::Failed,
+      blocked_by: Some("db".to_string()),
+      removed: false,
+      why: None,
+    };
+    assert_eq!(state_text(&task("idle", None)), "idle, blocked by db");
+    assert_eq!(
+      state_text(&task("backoff", Some(1))),
+      "backoff (code 1), blocked by db"
+    );
   }
 
   #[test]

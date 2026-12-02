@@ -69,6 +69,33 @@ fn notices(pc: &TaskContext) -> UnboundedReceiver<(TaskId, TaskNotify)> {
   notices_at(pc, TaskPath::root(), SubMode::Subtree)
 }
 
+/// Each state change heard in the default space, as the task stood when
+/// it was told: its state, and whether it was wanted and live.
+fn told_states(
+  pc: &TaskContext,
+) -> UnboundedReceiver<(TaskId, TaskState, bool, bool)> {
+  let mut heard =
+    pc.listen(TaskKey::default_space(TaskPath::root()), SubMode::Subtree);
+  let (tx, rx) = unbounded_channel();
+  tokio::spawn(async move {
+    while let Some(heard) = heard.recv().await {
+      if let crate::kernel::kernel_message::Heard::Notify {
+        notify: TaskNotify::StateChanged(_),
+        now: Some(now),
+        ..
+      } = heard
+      {
+        let info = now.info;
+        let told = (info.id, info.state, info.wanted, info.live);
+        if tx.send(told).is_err() {
+          break;
+        }
+      }
+    }
+  });
+  rx
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum RecordedCmd {
   Start,
@@ -356,6 +383,84 @@ async fn start_pulls_dependencies_up_in_order() {
     .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(app), None));
   assert_eq!(fx.recv().await, ("dep", RecordedCmd::Start));
   assert_eq!(fx.recv().await, ("app", RecordedCmd::Start));
+
+  fx.quit(handle).await;
+}
+
+/// A started task held back by its deps is wanted while it waits, and
+/// live while they will get ready by themselves; subscribers hear both,
+/// though its state stays idle. Down a chain, every task follows a dep
+/// that exits or comes back, and what is heard is how the graph settled:
+/// a dep started again is never heard idle and not live on its way.
+#[tokio::test]
+async fn a_task_waiting_on_its_deps_is_wanted_and_live_while_they_come() {
+  let mut fx = Fixture::new();
+  let base = fx.add("base", checked_def("base"));
+  let mid = fx.add(
+    "mid",
+    TaskDef {
+      deps: vec![TaskSelector::Id(base)],
+      ..path_def("mid")
+    },
+  );
+  let top = fx.add(
+    "top",
+    TaskDef {
+      deps: vec![TaskSelector::Id(mid)],
+      ..path_def("top")
+    },
+  );
+  let mut heard = told_states(&fx.pc);
+  let handle = fx.run();
+  let mut told = || std::iter::from_fn(|| heard.try_recv().ok()).collect();
+  let idle = |id, live| (id, TaskState::Idle, true, live);
+
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(top), None));
+  assert_eq!(fx.recv().await, ("base", RecordedCmd::Start));
+  fx.flush().await;
+  let heard: Vec<_> = told();
+  assert_eq!(
+    heard,
+    [
+      (top, TaskState::Idle, true, true),
+      (mid, TaskState::Idle, true, true),
+      (base, TaskState::Running, true, true),
+    ]
+  );
+
+  fx.pc.send_msg(base, Report::Stopped(ExitInfo::code(1)));
+  fx.flush().await;
+  let heard: Vec<_> = told();
+  let exited = TaskState::Exited(ExitInfo::code(1));
+  assert_eq!(
+    heard,
+    [
+      (base, exited, true, false),
+      idle(mid, false),
+      idle(top, false)
+    ]
+  );
+
+  fx.pc.send(KernelCommand::Act(
+    Verb::Start,
+    TaskSelector::Id(base),
+    None,
+  ));
+  assert_eq!(fx.recv().await, ("base", RecordedCmd::Start));
+  fx.flush().await;
+  let heard: Vec<_> = told();
+  assert_eq!(
+    heard,
+    [
+      (base, TaskState::Running, true, true),
+      idle(mid, true),
+      idle(top, true),
+    ]
+  );
+
+  fx.pc.send_msg(base, Report::Ready);
+  assert_eq!(fx.recv().await, ("mid", RecordedCmd::Start));
 
   fx.quit(handle).await;
 }

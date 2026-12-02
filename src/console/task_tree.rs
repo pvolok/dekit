@@ -8,7 +8,7 @@ use crate::console::{
   widgets::list::{ListRow, ListState},
 };
 use crate::kernel::{
-  task::{TaskId, TaskState},
+  task::TaskId,
   task_path::{TaskPath, is_at_or_under},
 };
 use crate::term::grid::Rect;
@@ -336,17 +336,22 @@ impl TaskTree {
     Some(task)
   }
 
-  pub fn set_status(&mut self, id: TaskId, status: TaskState) {
-    let Some(task) = self.task_mut(id) else {
+  /// Changes a task as `f` does, keeping the counts of the groups above
+  /// it. Not for where it is: `move_task` moves it.
+  pub fn update(&mut self, id: TaskId, f: impl FnOnce(&mut TaskView)) {
+    let Some(path) = self.paths.get(&id).cloned() else {
+      return;
+    };
+    let Some(Node::Task(task)) = self.nodes.get_mut(path.as_str()) else {
       return;
     };
     let (was_up, had_failed) = (task.is_up(), task.failed());
-    task.status = status;
+    f(task);
+    debug_assert!(task.id == id && task.path == path, "update moved a task");
     let (up, failed) = (task.is_up(), task.failed());
     if (was_up, had_failed) == (up, failed) {
       return;
     }
-    let path = task.path.clone();
     for above in above(path.as_str()) {
       if let Some(Node::Group(group)) = self.nodes.get_mut(above) {
         group.up = group.up + usize::from(up) - usize::from(was_up);
@@ -373,14 +378,6 @@ impl TaskTree {
       {
         self.seeds.insert(path.clone(), group.collapsed);
       }
-    }
-  }
-
-  /// Not for the status: `set_status` keeps the group counts.
-  pub fn task_mut(&mut self, id: TaskId) -> Option<&mut TaskView> {
-    match self.nodes.get_mut(self.paths.get(&id)?.as_str())? {
-      Node::Task(task) => Some(task),
-      Node::Group(_) => None,
     }
   }
 
@@ -732,7 +729,7 @@ mod tests {
   use crate::console::app::RunnerId;
   use crate::kernel::kernel_message::Place;
   use crate::kernel::path_trie::PathTrie;
-  use crate::kernel::task::ExitInfo;
+  use crate::kernel::task::{ExitInfo, TaskState};
 
   fn task(id: usize, path: &str) -> TaskView {
     TaskView {
@@ -743,6 +740,8 @@ mod tests {
       path: Arc::new(TaskPath::new(path).unwrap()),
       kind: crate::kernel::task::TaskKind::Service,
       status: TaskState::Idle,
+      wanted: false,
+      live: false,
       spec: None,
       origin: None,
     }
@@ -926,6 +925,11 @@ mod tests {
     assert_eq!(shown(&mut tree), ["x", "a*", "y"]);
   }
 
+  fn set(tree: &mut TaskTree, id: TaskId, status: TaskState) {
+    tree.update(id, |task| task.status = status);
+  }
+
+  /// A task blocked by a dep counts as failed, as it shows.
   #[test]
   fn counts_tasks_up_and_failed_under_a_group() {
     let mut tree = tree(&["web/api", "web/ui"]);
@@ -933,9 +937,21 @@ mod tests {
       Some(Node::Group(group)) => Some((group.len(), group.up, group.failed)),
       Some(Node::Task(_)) | None => None,
     };
-    tree.set_status(TaskId(1), TaskState::Ready);
-    tree.set_status(TaskId(2), TaskState::Exited(ExitInfo::code(1)));
+    set(&mut tree, TaskId(1), TaskState::Ready);
+    set(&mut tree, TaskId(2), TaskState::Exited(ExitInfo::code(1)));
     assert_eq!(counts(&tree), Some((2, 1, 1)));
+
+    let wanted = |tree: &mut TaskTree, live| {
+      tree.update(TaskId(1), |task| {
+        task.status = TaskState::Idle;
+        (task.wanted, task.live) = (true, live);
+      });
+    };
+    wanted(&mut tree, false);
+    assert_eq!(counts(&tree), Some((2, 0, 2)), "blocked");
+    wanted(&mut tree, true);
+    assert_eq!(counts(&tree), Some((2, 0, 1)), "waiting");
+    set(&mut tree, TaskId(1), TaskState::Ready);
 
     tree.remove(TaskId(2));
     assert_eq!(counts(&tree), Some((1, 1, 0)));
@@ -948,25 +964,25 @@ mod tests {
   #[test]
   fn counts_a_service_up_once_ready() {
     let mut tree = tree(&["web/api", "web/worker", "webhook"]);
-    if let Some(task) = tree.task_mut(TaskId(2)) {
+    tree.update(TaskId(2), |task| {
       task.kind = crate::kernel::task::TaskKind::Job;
-    }
+    });
     let web = TaskPath::new("web").unwrap();
     let up = |tree: &TaskTree| match tree.nodes.get("web") {
       Some(Node::Group(group)) => Some(group.up),
       Some(Node::Task(_)) | None => None,
     };
-    tree.set_status(TaskId(3), TaskState::Running);
+    set(&mut tree, TaskId(3), TaskState::Running);
     assert!(!tree.any_active(&web), "webhook is not under web");
 
-    tree.set_status(TaskId(1), TaskState::Running);
+    set(&mut tree, TaskId(1), TaskState::Running);
     assert_eq!(up(&tree), Some(0), "waiting on its ready check");
     assert!(tree.any_active(&web));
-    tree.set_status(TaskId(2), TaskState::Running);
+    set(&mut tree, TaskId(2), TaskState::Running);
     assert_eq!(up(&tree), Some(1), "the job");
-    tree.set_status(TaskId(1), TaskState::Ready);
+    set(&mut tree, TaskId(1), TaskState::Ready);
     assert_eq!(up(&tree), Some(2));
-    tree.set_status(TaskId(1), TaskState::Stopping);
+    set(&mut tree, TaskId(1), TaskState::Stopping);
     assert_eq!(up(&tree), Some(1));
   }
 
