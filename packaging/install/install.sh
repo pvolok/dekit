@@ -94,7 +94,7 @@ main() {
   mv -f "$new" "$install_dir/dekit"
 
   # The receipt lets this binary run `dekit update`.
-  data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/dekit
+  data_dir=${DEKIT_DATA_DIR:-${XDG_DATA_HOME:-"$HOME/.local/share"}/dekit}
   mkdir -p "$data_dir"
   printf '%s\n' "$(cd "$install_dir" && pwd -P)/dekit" >"$data_dir/install"
 

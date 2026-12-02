@@ -58,3 +58,21 @@ opens the reload dialog.
 Script tasks (`script:` in `dekit.yaml`) get `DEKIT_RUNNER_ROOT` and
 `DEKIT_RUNNER_KIND` in their environment, so the script talks to the runner
 that started it.
+
+## Where dekit keeps its files {#files}
+
+The runtime directory holds a record and a socket for each running
+runner: `$XDG_RUNTIME_DIR/dekit`, or `dekit-<uid>` in the temporary
+directory, on Unix, and `%LOCALAPPDATA%\dekit\run` on Windows. The data
+directory holds what outlives a runner, such as the tasks `dekit down`
+saved and the recent projects: `$XDG_DATA_HOME/dekit`, or
+`~/.local/share/dekit`, on Unix, and `%LOCALAPPDATA%\dekit` on Windows.
+
+`DEKIT_DATA_DIR` names the data directory itself, on every system; it
+must be an absolute path. On Windows the runtime directory is `run`
+inside it, so the variable also decides which runners a command finds.
+A service with no profile of its own, such as one running as SYSTEM,
+keeps its runners in a place it chooses, and an administrator who sets
+the same value reaches them. A task inherits the variable from its
+runner, except one with `session` (|config/tasks#run-as|), which gets the
+signed-in user's environment.

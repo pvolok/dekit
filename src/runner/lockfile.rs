@@ -274,11 +274,10 @@ pub fn get_runtime_dir() -> anyhow::Result<PathBuf> {
     let uid = rustix::process::getuid().as_raw();
     Ok(std::env::temp_dir().join(format!("dekit-{uid}")))
   }
+  // `run` in the data dir, so `DEKIT_DATA_DIR` moves the runners too.
   #[cfg(windows)]
   {
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-      .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA not set"))?;
-    Ok(PathBuf::from(local_app_data).join("dekit").join("run"))
+    Ok(crate::runner::user_data_dir()?.join("run"))
   }
 }
 

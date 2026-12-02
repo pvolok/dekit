@@ -195,8 +195,24 @@ pub fn user_config_dir() -> anyhow::Result<PathBuf> {
   user_dir("config", "APPDATA", "XDG_CONFIG_HOME", ".config")
 }
 
+/// Names dekit's data dir itself, on every system, in place of
+/// `dekit` under `LOCALAPPDATA` or `XDG_DATA_HOME`.
+pub const ENV_DATA_DIR: &str = "DEKIT_DATA_DIR";
+
 pub(crate) fn user_data_dir() -> anyhow::Result<PathBuf> {
-  user_dir("data", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share")
+  match std::env::var_os(ENV_DATA_DIR).filter(|dir| !dir.is_empty()) {
+    Some(dir) => data_dir_override(PathBuf::from(dir)),
+    None => user_dir("data", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share"),
+  }
+}
+
+/// Every dekit started under the variable must agree on the dir, from
+/// whatever directory it runs in, so a relative path is refused.
+fn data_dir_override(dir: PathBuf) -> anyhow::Result<PathBuf> {
+  if !dir.is_absolute() {
+    bail!("{ENV_DATA_DIR} must be an absolute path: {}", dir.display());
+  }
+  Ok(dir)
 }
 
 fn user_dir(

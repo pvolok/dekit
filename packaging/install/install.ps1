@@ -87,7 +87,7 @@
         }
 
         # The receipt lets this binary run `dekit update`.
-        $DataDir = Join-Path $env:LOCALAPPDATA "dekit"
+        $DataDir = if ($env:DEKIT_DATA_DIR) { $env:DEKIT_DATA_DIR } else { Join-Path $env:LOCALAPPDATA "dekit" }
         New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $DataDir "install"), (Resolve-Path $Target).Path)
 

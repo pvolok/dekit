@@ -1,5 +1,9 @@
 ## Unreleased
 
+- `DEKIT_DATA_DIR` names dekit's data directory on every system, in
+  place of the one under `XDG_DATA_HOME` or `LOCALAPPDATA`. On Windows
+  the runners' records move with it, so a service running as SYSTEM can
+  keep them where an administrator finds them
 - `pty: false` runs a task on pipes instead of a terminal: its log
   holds exactly the bytes it wrote. On Windows a terminal task's log is
   ConPTY's redrawn screen, cursor movements and all
