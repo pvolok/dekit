@@ -22,7 +22,106 @@ use super::process_spec::ProcessSpec;
 
 pub struct UnixProcess {
   pub pid: Pid,
+  /// The PTY master, or for `pty: false` our end of a socket pair whose
+  /// other end is the child's stdin, stdout and stderr.
   master: AsyncFd<OwnedFd>,
+  pty: bool,
+}
+
+/// The user a task runs as (`user:`), looked up before the fork: the
+/// child may not allocate or take locks.
+struct RunAs {
+  uid: libc::uid_t,
+  gid: libc::gid_t,
+  groups: Vec<libc::gid_t>,
+  /// Only root can change users; a runner that already is the user
+  /// changes nothing.
+  switch: bool,
+  env: Vec<(String, Option<String>)>,
+}
+
+impl RunAs {
+  fn lookup(name: &str) -> std::io::Result<RunAs> {
+    use std::ffi::CStr;
+    use std::io::{Error, ErrorKind};
+    let c_name = CString::new(name)?;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = null_mut();
+    let rc = unsafe {
+      libc::getpwnam_r(
+        c_name.as_ptr(),
+        &mut pwd,
+        buf.as_mut_ptr(),
+        buf.len(),
+        &mut found,
+      )
+    };
+    if rc != 0 {
+      return Err(Error::from_raw_os_error(rc));
+    }
+    if found.is_null() {
+      return Err(Error::new(
+        ErrorKind::NotFound,
+        format!("there is no user '{name}'"),
+      ));
+    }
+    let text = |p: *const libc::c_char| {
+      (!p.is_null())
+        .then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+    };
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 && pwd.pw_uid != euid {
+      return Err(Error::new(
+        ErrorKind::PermissionDenied,
+        format!("running as '{name}' needs a runner started as root"),
+      ));
+    }
+    let mut groups = Vec::new();
+    if euid == 0 {
+      let mut n: libc::c_int = 32;
+      loop {
+        let mut list = vec![0 as libc::gid_t; n as usize];
+        let before = n;
+        let rc = unsafe {
+          libc::getgrouplist(
+            c_name.as_ptr(),
+            pwd.pw_gid as _,
+            list.as_mut_ptr() as _,
+            &mut n,
+          )
+        };
+        if rc >= 0 {
+          list.truncate(n as usize);
+          groups = list;
+          break;
+        }
+        // Linux says how many it needs; macOS leaves `n` as it was.
+        n = n.max(before * 2);
+        if n > 65536 {
+          return Err(Error::other(format!("too many groups for '{name}'")));
+        }
+      }
+    }
+    let mut env = vec![
+      ("USER".to_string(), Some(name.to_string())),
+      ("LOGNAME".to_string(), Some(name.to_string())),
+    ];
+    if let Some(home) = text(pwd.pw_dir) {
+      env.push(("HOME".to_string(), Some(home)));
+    }
+    if let Some(shell) = text(pwd.pw_shell) {
+      env.push(("SHELL".to_string(), Some(shell)));
+    }
+    Ok(RunAs {
+      uid: pwd.pw_uid,
+      gid: pwd.pw_gid,
+      groups,
+      switch: euid == 0,
+      env,
+    })
+  }
 }
 
 impl UnixProcess {
@@ -32,6 +131,14 @@ impl UnixProcess {
     size: Winsize,
     on_wait_returned: Box<dyn Fn(ExitInfo) + Send + Sync>,
   ) -> std::io::Result<Self> {
+    if spec.session.is_some() {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "'session' runs a program on a Windows desktop; on this system use \
+         'user'",
+      ));
+    }
+    let run_as = spec.user.as_deref().map(RunAs::lookup).transpose()?;
     let prog = CString::new(spec.prog.as_str()).unwrap_or_default();
 
     let mut argv: Vec<CString> = Vec::new();
@@ -51,8 +158,10 @@ impl UnixProcess {
       .as_ref()
       .map(|cwd| CString::new(cwd.as_str()).unwrap_or_default());
 
-    let env_c: Vec<(CString, Option<CString>)> = spec
-      .child_env()
+    // The user's identity first, so that the task's own `env` wins.
+    let mut env = run_as.as_ref().map(|r| r.env.clone()).unwrap_or_default();
+    env.extend(spec.child_env());
+    let env_c: Vec<(CString, Option<CString>)> = env
       .iter()
       .filter_map(|(k, v)| {
         let k_c = CString::new(k.as_str()).ok()?;
@@ -68,13 +177,38 @@ impl UnixProcess {
     // forked on another thread meanwhile must not inherit this terminal.
     // The child gets the slave only as 0, 1 and 2. `ptsname` fills our
     // own buffer (`ptsname_r` or an ioctl), so threads do not share it.
-    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let master = rustix::fs::open(c"/dev/ptmx", flags, Mode::empty())?;
-    rustix::pty::grantpt(&master)?;
-    rustix::pty::unlockpt(&master)?;
-    let slave_name = rustix::pty::ptsname(&master, Vec::new())?;
-    let slave = rustix::fs::open(slave_name.as_c_str(), flags, Mode::empty())?;
-    rustix::termios::tcsetwinsize(&slave, size.into())?;
+    // Without a terminal a socket pair takes its place (one fd, as a
+    // master is, so a live upgrade hands it over the same way).
+    let (master, slave) = if spec.pty {
+      let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+      let master = rustix::fs::open(c"/dev/ptmx", flags, Mode::empty())?;
+      rustix::pty::grantpt(&master)?;
+      rustix::pty::unlockpt(&master)?;
+      let slave_name = rustix::pty::ptsname(&master, Vec::new())?;
+      let slave =
+        rustix::fs::open(slave_name.as_c_str(), flags, Mode::empty())?;
+      rustix::termios::tcsetwinsize(&slave, size.into())?;
+      (master, slave)
+    } else {
+      #[cfg(not(target_vendor = "apple"))]
+      let flags = rustix::net::SocketFlags::CLOEXEC;
+      // macOS has no SOCK_CLOEXEC: it is set right after, a window in
+      // which a fork on another thread could inherit the pair.
+      #[cfg(target_vendor = "apple")]
+      let flags = rustix::net::SocketFlags::empty();
+      let (a, b) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        flags,
+        None,
+      )?;
+      #[cfg(target_vendor = "apple")]
+      for fd in [&a, &b] {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+      }
+      (a, b)
+    };
+    let pty = spec.pty;
     let master_flags = rustix::fs::fcntl_getfl(&master)?;
     rustix::fs::fcntl_setfl(&master, master_flags | OFlags::NONBLOCK)?;
     let slave_fd = slave.as_raw_fd();
@@ -85,9 +219,17 @@ impl UnixProcess {
 
         if pid == 0 {
           if libc::setsid() < 0
-            || libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0
+            || (pty && libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0)
           {
             libc::_exit(1);
+          }
+          // The terminal is the user's, as login gives it: a program
+          // opening /dev/tty needs to own it.
+          if let Some(run_as) = &run_as
+            && run_as.switch
+            && pty
+          {
+            libc::fchown(slave_fd, run_as.uid, !0);
           }
           for fd in 0..3 {
             // dup2 onto the same fd would keep close-on-exec.
@@ -99,6 +241,18 @@ impl UnixProcess {
             if result < 0 {
               libc::_exit(1);
             }
+          }
+          if let Some(run_as) = &run_as
+            && run_as.switch
+            && (libc::setgroups(
+              run_as.groups.len() as _,
+              run_as.groups.as_ptr(),
+            ) < 0
+              || libc::setgid(run_as.gid) < 0
+              || libc::setuid(run_as.uid) < 0)
+          {
+            libc::perror(c"dekit: switching user".as_ptr());
+            libc::_exit(1);
           }
 
           for signo in &[
@@ -143,6 +297,7 @@ impl UnixProcess {
     Ok(UnixProcess {
       pid,
       master: AsyncFd::new(master)?,
+      pty,
     })
   }
 }
@@ -268,7 +423,7 @@ impl UnixProcess {
   /// Takes over a child and its PTY master inherited across an exec. The
   /// fd is already non-blocking. Unlike `spawn`, the caller registers
   /// for the exit: the child may already be reaped.
-  pub fn adopt(pid: u32, master_fd: RawFd) -> std::io::Result<Self> {
+  pub fn adopt(pid: u32, master_fd: RawFd, pty: bool) -> std::io::Result<Self> {
     let pid = Pid::from_raw(pid as i32).ok_or_else(|| {
       std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid 0")
     })?;
@@ -276,6 +431,7 @@ impl UnixProcess {
     Ok(UnixProcess {
       pid,
       master: AsyncFd::new(master)?,
+      pty,
     })
   }
 
@@ -285,7 +441,14 @@ impl UnixProcess {
 }
 
 impl Process for UnixProcess {
-  fn on_exited(&mut self) {}
+  /// A terminal hangs up when its session leader exits, and the kernel
+  /// sends the rest of the session SIGHUP. Without one, so does this.
+  fn on_exited(&mut self) {
+    if !self.pty {
+      let pid: i32 = self.pid.as_raw_nonzero().into();
+      unsafe { libc::kill(-pid, libc::SIGHUP) };
+    }
+  }
 
   fn pid(&self) -> u32 {
     let raw: i32 = self.pid.as_raw_nonzero().into();
@@ -346,7 +509,9 @@ impl Process for UnixProcess {
   }
 
   fn resize(&mut self, size: Winsize) -> std::io::Result<()> {
-    rustix::termios::tcsetwinsize(&self.master, size.into())?;
+    if self.pty {
+      rustix::termios::tcsetwinsize(&self.master, size.into())?;
+    }
     Ok(())
   }
 }
@@ -408,6 +573,151 @@ mod tests {
       libc::kill(-(proc.pid() as i32), libc::SIGKILL);
     }
     assert!(eof, "group SIGTERM should kill the child and EOF the pty");
+  }
+
+  fn size() -> Winsize {
+    Winsize {
+      x: 80,
+      y: 24,
+      x_px: 0,
+      y_px: 0,
+    }
+  }
+
+  async fn read_to_eof(proc: &mut UnixProcess) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+      let mut output = Vec::new();
+      let mut buf = [0u8; 4096];
+      loop {
+        match proc.read(&mut buf).await {
+          Ok(0) | Err(_) => break output,
+          Ok(n) => output.extend_from_slice(&buf[..n]),
+        }
+      }
+    })
+    .await
+    .expect("no EOF")
+  }
+
+  // `pty: false`: no terminal, and the bytes as written (no `\r` added),
+  // stderr in the same stream.
+  #[tokio::test]
+  async fn without_a_pty_output_is_the_programs_own_bytes() {
+    let mut spec = ProcessSpec::from_argv(vec![
+      "sh".into(),
+      "-c".into(),
+      "if [ -t 1 ]; then echo tty; else echo no-tty; fi; echo err >&2; \
+       printf 'a\\nb'"
+        .into(),
+    ]);
+    spec.pty = false;
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    // A pipe task gets no terminal identity from dekit either.
+    assert_eq!(
+      String::from_utf8_lossy(&read_to_eof(&mut proc).await),
+      "no-tty\nerr\na\nb"
+    );
+    // Resizing a socket is not an error: there is no terminal to resize.
+    proc.resize(size()).unwrap();
+  }
+
+  // When the program exits, the rest of its group gets SIGHUP, as a
+  // terminal's session would: the background `sleep` lets go of the pipe.
+  #[tokio::test]
+  async fn without_a_pty_the_group_is_hung_up_on_exit() {
+    let mut spec = ProcessSpec::from_argv(vec![
+      "sh".into(),
+      "-c".into(),
+      "sleep 100 & echo started".into(),
+    ]);
+    spec.pty = false;
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), proc.read(&mut buf))
+      .await
+      .expect("no output")
+      .unwrap();
+    assert!(n > 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    proc.on_exited();
+    let eof = tokio::time::timeout(Duration::from_secs(3), async {
+      loop {
+        match proc.read(&mut buf).await {
+          Ok(0) | Err(_) => break,
+          Ok(_) => continue,
+        }
+      }
+    })
+    .await
+    .is_ok();
+    unsafe { libc::kill(-(proc.pid() as i32), libc::SIGKILL) };
+    assert!(eof, "the background sleep kept the pipe open");
+  }
+
+  fn current_user() -> String {
+    let pw = unsafe { libc::getpwuid(libc::geteuid()) };
+    assert!(!pw.is_null());
+    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+      .to_string_lossy()
+      .into_owned()
+  }
+
+  // `user:` naming the runner's own user needs no root, and the program
+  // sees that user's identity.
+  #[tokio::test]
+  async fn user_sets_the_users_identity() {
+    let me = current_user();
+    let mut spec = ProcessSpec::from_argv(vec![
+      "sh".into(),
+      "-c".into(),
+      "printf '%s %s %s' \"$USER\" \"$LOGNAME\" \"$(id -un)\"".into(),
+    ]);
+    spec.pty = false;
+    spec.user = Some(me.clone());
+    spec.env("USER", "from-the-task");
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    // The task's own `env` wins over the user's identity.
+    assert_eq!(
+      String::from_utf8_lossy(&read_to_eof(&mut proc).await),
+      format!("from-the-task {me} {me}")
+    );
+  }
+
+  #[test]
+  fn user_that_does_not_exist_is_an_error() {
+    let mut spec = ProcessSpec::from_argv(vec!["true".into()]);
+    spec.user = Some("dekit-no-such-user".into());
+    let err = UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {}))
+      .err()
+      .expect("an unknown user must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(err.to_string().contains("dekit-no-such-user"), "{err}");
+  }
+
+  #[test]
+  fn another_user_needs_a_root_runner() {
+    if unsafe { libc::geteuid() } == 0 {
+      return;
+    }
+    let mut spec = ProcessSpec::from_argv(vec!["true".into()]);
+    spec.user = Some("root".into());
+    let err = UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {}))
+      .err()
+      .expect("switching users without root must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+  }
+
+  #[test]
+  fn session_is_refused_off_windows() {
+    let mut spec = ProcessSpec::from_argv(vec!["true".into()]);
+    spec.session = Some(crate::process::process_spec::SessionToken::Admin);
+    let err = UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {}))
+      .err()
+      .expect("session: must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
   }
 
   // Tasks spawned at the same moment on several threads, as `dekit up`

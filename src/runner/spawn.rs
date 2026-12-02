@@ -91,46 +91,93 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-  use std::path::PathBuf;
+  use std::{iter::once, mem::size_of, path::PathBuf};
 
-  use windows::Win32::{
-    Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation},
-    System::{
-      Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+  use windows::{
+    Win32::{
+      Foundation::CloseHandle,
+      System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOW,
       },
-      Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS},
     },
+    core::{PCWSTR, PWSTR},
   };
 
+  /// Starts the runner with nothing of ours: no console, no standard
+  /// handles, and no inherited handles at all. std's `Command` spawns
+  /// with `bInheritHandles`, which hands over every inheritable handle
+  /// the caller has, not only its stdio: a pipe some process gave our
+  /// caller to read its output would stay open in the runner for as long
+  /// as it runs, and that process would wait for EOF forever.
   pub fn spawn_impl(
     path: PathBuf,
     dir: &str,
     kind: &str,
   ) -> anyhow::Result<()> {
-    use std::{os::windows::process::CommandExt, process::Stdio};
-
-    // std spawns with bInheritHandles, so the runner would hold our
-    // caller's stdio pipes open forever.
-    for std in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-      if let Ok(handle) = unsafe { GetStdHandle(std) }
-        && !handle.is_invalid()
-      {
-        let _ = unsafe {
-          SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
-        };
+    fn quote(arg: &str) -> String {
+      if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
       }
+      // CommandLineToArgvW: backslashes double only before a quote.
+      let mut out = String::from("\"");
+      let mut backslashes = 0;
+      for c in arg.chars() {
+        match c {
+          '\\' => backslashes += 1,
+          '"' => {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+          }
+          c => {
+            out.push_str(&"\\".repeat(backslashes));
+            out.push(c);
+            backslashes = 0;
+          }
+        }
+      }
+      out.push_str(&"\\".repeat(backslashes * 2));
+      out.push('"');
+      out
     }
-
-    std::process::Command::new(path)
-      .args(["runner", "run", "--dir", dir, "--kind", kind])
-      .current_dir(dir)
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
-      .spawn()?;
-
+    let exe = path.to_str().ok_or_else(|| {
+      anyhow::format_err!("Failed to convert exe path: {path:?}")
+    })?;
+    let line = [exe, "runner", "run", "--dir", dir, "--kind", kind]
+      .iter()
+      .map(|arg| quote(arg))
+      .collect::<Vec<_>>()
+      .join(" ");
+    let mut line: Vec<u16> = line.encode_utf16().chain(once(0)).collect();
+    let dir_wide: Vec<u16> = dir.encode_utf16().chain(once(0)).collect();
+    // STARTF_USESTDHANDLES with null handles: the runner has no stdio,
+    // rather than copies of our handle values that it does not own.
+    let startup = STARTUPINFOW {
+      cb: size_of::<STARTUPINFOW>() as u32,
+      dwFlags: STARTF_USESTDHANDLES,
+      ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    unsafe {
+      CreateProcessW(
+        None,
+        Some(PWSTR(line.as_mut_ptr())),
+        None,
+        None,
+        false,
+        DETACHED_PROCESS
+          | CREATE_NEW_PROCESS_GROUP
+          | CREATE_UNICODE_ENVIRONMENT,
+        None,
+        PCWSTR(dir_wide.as_ptr()),
+        &startup,
+        &mut info,
+      )?;
+      let _ = CloseHandle(info.hThread);
+      let _ = CloseHandle(info.hProcess);
+    }
     Ok(())
   }
 }

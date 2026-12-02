@@ -1,5 +1,18 @@
 ## Unreleased
 
+- `pty: false` runs a task on pipes instead of a terminal: its log
+  holds exactly the bytes it wrote. On Windows a terminal task's log is
+  ConPTY's redrawn screen, cursor movements and all
+- `user: <name>` runs a task as that user on Unix, with its groups and
+  `HOME`, `USER`, `LOGNAME`, `SHELL`; the runner must run as root
+- `session: user | admin` runs a task on the desktop of the user signed
+  in at a Windows console, with their standard or administrator token;
+  the runner must run as SYSTEM
+- Windows: every task runs in a job object, so stopping it also stops
+  the processes it started
+- Windows: a runner started by a command whose output is being read
+  (`std.process.exec`, a captured `dekit up`) no longer holds that pipe,
+  which kept the reader waiting forever
 - The console now runs in `dekit` rather than as a task in the
   runner; an older runner needs `dekit runner upgrade` before the
   console can show it

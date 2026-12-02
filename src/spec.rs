@@ -109,6 +109,15 @@ impl TaskSpec {
       let items = add_path.iter().map(|path| s(&written_path(path))).collect();
       spec.set("add_path", Some(Value::Sequence(items)));
     }
+    if let Some(pty) = cfg.pty {
+      spec.set("pty", Some(Value::Bool(pty)));
+    }
+    if let Some(user) = &cfg.user {
+      spec.set("user", Some(s(user)));
+    }
+    if let Some(session) = cfg.session {
+      spec.set("session", Some(s(session.name())));
+    }
     if let Some(autostart) = cfg.autostart {
       spec.set("autostart", Some(Value::Bool(autostart)));
     }

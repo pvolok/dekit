@@ -729,9 +729,10 @@ async fn process_main(
 
   #[cfg(unix)]
   if let Some(saved) = saved {
-    match adopt_native(&saved) {
+    match adopt_native(&saved, config.spec.pty) {
       Ok((adopted, receiver)) => {
         *process = Some(adopted);
+        task_screen.set_pipe_output(!config.spec.pty);
         instance.exits = receiver;
         instance.exit_info = saved.exit.map(Into::into);
         instance.stdout_eof = saved.stdout_eof;
@@ -1075,6 +1076,7 @@ fn start_instance(
 ) -> Result<(NativeProcess, UnboundedReceiver<ExitInfo>), String> {
   let size = task_screen.winsize();
   task_screen.reset_screen(run.scrollback_len, run.mouse_scroll_speed);
+  task_screen.set_pipe_output(!spec.pty);
   match spawn_native(ctx, spec, size) {
     Ok(spawned) => {
       ctx.logs().push(ctx.task_id, [RecordKind::Started], None);
@@ -2181,10 +2183,12 @@ fn spawn_native(
 #[cfg(unix)]
 fn adopt_native(
   saved: &snap::Instance,
+  pty: bool,
 ) -> std::io::Result<(NativeProcess, Option<UnboundedReceiver<ExitInfo>>)> {
   let process = crate::process::unix_process::UnixProcess::adopt(
     saved.pid,
     saved.master_fd,
+    pty,
   )?;
   // The previous image already collected this exit, freeing the pid for
   // reuse: waiting on it could catch an unrelated child.

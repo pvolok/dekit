@@ -12,7 +12,7 @@ use crate::config::stop_signal::StopConfig;
 use crate::config::task_log::TaskLogConfig;
 use crate::kernel::task::{RestartMode, TaskKind};
 use crate::parse_shell::split_argv;
-use crate::process::process_spec::ProcessSpec;
+use crate::process::process_spec::{ProcessSpec, SessionToken};
 use crate::task::ready::ReadyConfig;
 
 const DEFAULT_SCROLLBACK_LEN: usize = 1000;
@@ -23,6 +23,9 @@ pub(crate) const TASK_SETTING_KEYS: &[&str] = &[
   "cwd",
   "env",
   "add_path",
+  "pty",
+  "user",
+  "session",
   "autostart",
   "autorestart",
   "stop",
@@ -43,6 +46,9 @@ pub(crate) const TASK_KEYS: &[&str] = &[
   "cwd",
   "env",
   "add_path",
+  "pty",
+  "user",
+  "session",
   "autostart",
   "autorestart",
   "stop",
@@ -78,6 +84,13 @@ pub struct TaskConfig {
   pub cwd: Option<OsString>,
   pub env: Option<IndexMap<String, Option<String>>>,
   pub add_path: Option<Vec<PathBuf>>,
+  /// `pty: false`: pipes instead of a terminal.
+  pub pty: Option<bool>,
+  /// Unix: the user the program runs as.
+  pub user: Option<String>,
+  /// Windows: the signed-in user's desktop, with their standard or
+  /// elevated token.
+  pub session: Option<SessionToken>,
   pub autostart: Option<bool>,
   pub autorestart: Option<RestartMode>,
   pub stop: Option<StopConfig>,
@@ -115,6 +128,9 @@ impl TaskConfig {
       cwd: over.cwd.or(self.cwd),
       env: over.env.or(self.env),
       add_path: over.add_path.or(self.add_path),
+      pty: over.pty.or(self.pty),
+      user: over.user.or(self.user),
+      session: over.session.or(self.session),
       autostart: over.autostart.or(self.autostart),
       autorestart: over.autorestart.or(self.autorestart),
       stop: match (over.stop, self.stop) {
@@ -213,6 +229,14 @@ fn parse_task_settings_unchecked(
   }
   p.env = obj.optional("env", cx)?;
   p.add_path = obj.optional("add_path", cx)?;
+  p.pty = obj.optional("pty", cx)?;
+  p.user = obj.optional("user", cx)?;
+  if let Some(user) = obj.get("user")
+    && p.user.as_deref().is_some_and(str::is_empty)
+  {
+    bail!(user.error("user is empty"));
+  }
+  p.session = obj.optional("session", cx)?;
   p.autostart = obj.optional("autostart", cx)?;
   p.autorestart = obj.optional("autorestart", cx)?;
   p.stop = obj.optional("stop", cx)?;
@@ -275,6 +299,15 @@ pub(crate) fn task_from_cfg(
     bail!(autorestart.error("a job can't use 'autorestart: always'"));
   }
   Ok(p)
+}
+
+impl FromCfg for SessionToken {
+  fn from_cfg(node: &CfgNode<'_>, _cx: &CfgCx) -> Result<Self> {
+    match node.raw().as_str().and_then(SessionToken::from_name) {
+      Some(token) => Ok(token),
+      None => bail!(node.error("expected user or admin")),
+    }
+  }
 }
 
 impl FromCfg for RestartMode {
@@ -422,6 +455,9 @@ pub fn process_spec(
     cmd.cwd(cwd.to_string_lossy());
   }
 
+  cmd.pty = cfg.pty.unwrap_or(true);
+  cmd.user = cfg.user.clone();
+  cmd.session = cfg.session;
   cmd
 }
 
@@ -446,6 +482,50 @@ auto_restart: always
     };
     assert!(err.contains("unknown field 'auto_restart'"), "err={err}");
     assert!(err.contains("did you mean 'autorestart'?"), "err={err}");
+  }
+
+  fn parse_task(yaml: &str) -> Result<TaskConfig> {
+    let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    let cx = CfgCx::new(PathBuf::from("."));
+    let doc = CfgDoc::from_value(value);
+    task_from_cfg("api".into(), &doc.root(), &cx)
+  }
+
+  #[test]
+  fn pty_user_and_session_reach_the_process_spec() {
+    let cfg = parse_task("cmd: [api]\npty: false\nuser: www\nsession: admin\n")
+      .unwrap();
+    let spec = process_spec(&cfg, None);
+    assert!(!spec.pty);
+    assert_eq!(spec.user.as_deref(), Some("www"));
+    assert_eq!(spec.session, Some(SessionToken::Admin));
+    // Unset: a terminal, as the runner's user, on no desktop.
+    let spec = process_spec(&parse_task("cmd: [api]\n").unwrap(), None);
+    assert!(spec.pty);
+    assert_eq!(spec.user, None);
+    assert_eq!(spec.session, None);
+  }
+
+  #[test]
+  fn session_takes_user_or_admin_and_user_a_name() {
+    let err = parse_task("cmd: [api]\nsession: root\n").err().unwrap();
+    assert!(err.to_string().contains("expected user or admin"), "{err}");
+    let err = parse_task("cmd: [api]\nuser: ''\n").err().unwrap();
+    assert!(err.to_string().contains("user is empty"), "{err}");
+  }
+
+  #[test]
+  fn defaults_carry_pty_user_and_session() {
+    let yaml = "pty: false\nuser: www\nsession: user\n";
+    let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    let cx = CfgCx::new(PathBuf::from("."));
+    let doc = CfgDoc::from_value(value);
+    let defaults =
+      parse_task_settings(&doc.root().as_obj().unwrap(), &cx).unwrap();
+    let task = defaults.overlay(parse_task("cmd: [api]\n").unwrap());
+    assert_eq!(task.pty, Some(false));
+    assert_eq!(task.user.as_deref(), Some("www"));
+    assert_eq!(task.session, Some(SessionToken::User));
   }
 
   #[test]

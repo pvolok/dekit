@@ -64,6 +64,16 @@ tasks:
 - key: tasks.*.add_path
   type: string[]
   desc: Directories to put in front of PATH.
+- key: tasks.*.pty
+  type: boolean
+  default: "true"
+  desc: Run the program on a terminal. `false` gives it pipes instead, and its log holds exactly the bytes it wrote (|config/tasks#pty|).
+- key: tasks.*.user
+  type: string
+  desc: Unix. Run the program as this user; the runner must run as root to switch (|config/tasks#run-as|).
+- key: tasks.*.session
+  type: "user | admin"
+  desc: Windows. Run the program on the desktop of the user signed in at the console, with their standard or their administrator token (|config/tasks#run-as|).
 - key: tasks.*.autostart
   type: boolean
   default: "false"
@@ -309,3 +319,49 @@ A file has everything the task printed, escapes and all, for as long as
 you keep it. |cli/logs| shows the lines without a file: the last ones
 dekit keeps while the runner runs, one per line however the task redrew
 it.
+
+## Without a terminal {#pty}
+
+A task runs on a terminal of its own: a pty, or ConPTY on Windows. With
+`pty: false` it gets pipes instead. Its stdout and stderr share one, so
+the screen shows both as they come, and a log file holds exactly the
+bytes the program wrote. On Windows that matters: ConPTY hands dekit a
+redrawn screen, not the program's output, so the log of a terminal task
+holds cursor movements and lines cut at the screen's width.
+
+Without a terminal the program sees no `TERM` from dekit, and the
+programs that color their output only on a terminal print plain text.
+It can't be resized and has no Ctrl-C to send; stop it with `stop`. When
+it exits, whatever it started that is still running is ended, as when a
+terminal closes: on Unix the rest of its process group gets SIGHUP, on
+Windows its job is ended.
+
+On Windows every task, with a terminal or without, runs in a job object
+with the processes it starts, so stopping it stops them too.
+
+## Running as someone else {#run-as}
+
+`user` (Unix) runs the program as that user, with its groups and its
+`HOME`, `USER`, `LOGNAME`, and `SHELL`; the task's own `env` still wins.
+Only a runner running as root can switch users; naming the runner's own
+user is allowed anywhere and changes nothing. The task's terminal is
+handed to the user, as a login does.
+
+`session` (Windows) runs the program on the desktop of the user signed
+in at the console, so its windows appear there, with that user's
+environment instead of the runner's. `session: user` uses their standard
+token, what a program they start themselves gets; `session: admin` their
+administrator token, as "Run as administrator" does, without the prompt.
+The runner must run as SYSTEM, as a service does. With nobody signed in,
+or a user who is not an administrator for `admin`, the task fails to
+start and says why.
+
+```yaml
+tasks:
+  web:
+    cmd: [node, server.js]
+    user: www
+  tray:
+    cmd: ['C:\Tools\tray.exe']
+    session: user
+```

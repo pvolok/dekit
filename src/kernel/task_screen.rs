@@ -73,6 +73,12 @@ pub struct TaskScreen {
   /// Raw output sinks (log files); they never affect the size.
   loggers: Vec<(u64, Sender<LogMsg>)>,
   next_logger_id: u64,
+  /// The program writes to pipes, not a terminal: nothing turns its `\n`
+  /// into `\r\n` on the way, so the screen does (loggers get the bytes as
+  /// written).
+  pipe_output: bool,
+  /// The last byte processed was `\r` (pipe output only).
+  after_cr: bool,
 
   copy: Option<CopySession>,
   /// Content cell of the last left mouse-down, so a drag can anchor the
@@ -202,6 +208,8 @@ impl TaskScreen {
       lost_observers: false,
       loggers: Vec::new(),
       next_logger_id: 0,
+      pipe_output: false,
+      after_cr: false,
       copy: None,
       mouse_down: None,
       drag: None,
@@ -235,6 +243,13 @@ impl TaskScreen {
 
   /// Clears the screen for a fresh program, which keeps
   /// `scrollback_len` lines and scrolls `wheel_lines` a wheel notch.
+  /// Whether the program's output comes through pipes (`pty: false`)
+  /// rather than a terminal.
+  pub fn set_pipe_output(&mut self, pipe: bool) {
+    self.pipe_output = pipe;
+    self.after_cr = false;
+  }
+
   pub fn reset_screen(&mut self, scrollback_len: usize, wheel_lines: usize) {
     self.screen.reset_with(scrollback_len);
     self.wheel_lines = wheel_lines.max(1);
@@ -329,7 +344,12 @@ impl TaskScreen {
     bytes: &[u8],
     effects: &mut Vec<TaskScreenEffect>,
   ) {
-    self.guarded("processing output", |screen| screen.process(bytes));
+    if self.pipe_output {
+      let shown = lf_to_crlf(bytes, &mut self.after_cr);
+      self.guarded("processing output", |screen| screen.process(&shown));
+    } else {
+      self.guarded("processing output", |screen| screen.process(bytes));
+    }
     self.screen.take_events(&mut self.events_buf);
     for event in std::mem::take(&mut self.events_buf) {
       match event {
@@ -1480,5 +1500,54 @@ mod tests {
     assert!(
       matches!(&effects[..], [TaskScreenEffect::Write(seq)] if seq == b"\x1b[I")
     );
+  }
+}
+
+/// What a terminal's `onlcr` does: a `\n` not preceded by `\r` becomes
+/// `\r\n`. `after_cr` carries the last byte across reads.
+fn lf_to_crlf<'a>(
+  bytes: &'a [u8],
+  after_cr: &mut bool,
+) -> std::borrow::Cow<'a, [u8]> {
+  let mut prev_cr = *after_cr;
+  if let Some(&last) = bytes.last() {
+    *after_cr = last == b'\r';
+  }
+  let bare = bytes.iter().enumerate().any(|(i, &b)| {
+    b == b'\n'
+      && !(if i == 0 {
+        prev_cr
+      } else {
+        bytes[i - 1] == b'\r'
+      })
+  });
+  if !bare {
+    return std::borrow::Cow::Borrowed(bytes);
+  }
+  let mut out = Vec::with_capacity(bytes.len() + 16);
+  for &b in bytes {
+    if b == b'\n' && !prev_cr {
+      out.push(b'\r');
+    }
+    out.push(b);
+    prev_cr = b == b'\r';
+  }
+  std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod lf_tests {
+  use super::lf_to_crlf;
+
+  #[test]
+  fn bare_newlines_get_a_carriage_return_across_reads() {
+    let mut cr = false;
+    assert_eq!(&*lf_to_crlf(b"a\nb\r\n", &mut cr), b"a\r\nb\r\n");
+    assert!(!cr);
+    assert_eq!(&*lf_to_crlf(b"c\r", &mut cr), b"c\r");
+    assert!(cr);
+    // The `\r` came in the previous read: this `\n` already has one.
+    assert_eq!(&*lf_to_crlf(b"\nd\n", &mut cr), b"\nd\r\n");
+    assert!(!cr);
   }
 }

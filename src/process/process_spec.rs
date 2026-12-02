@@ -4,9 +4,42 @@ use std::collections::BTreeMap;
 pub struct ProcessSpec {
   pub prog: String,
   pub args: Vec<String>,
-  // pub pty: bool,
+  /// A terminal (pty, ConPTY on Windows), or else pipes: the program's
+  /// stdout and stderr share one, and its log holds exactly the bytes it
+  /// wrote.
+  pub pty: bool,
   pub cwd: Option<String>,
   pub env: BTreeMap<String, Option<String>>,
+  /// Unix: the user to run as (the runner must be root to switch).
+  pub user: Option<String>,
+  /// Windows: run on the desktop of the user signed in at the console.
+  pub session: Option<SessionToken>,
+}
+
+/// Which of the signed-in user's tokens a `session` task runs with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionToken {
+  /// Their standard token: what a program they start themselves gets.
+  User,
+  /// Their elevated token: "Run as administrator", without the prompt.
+  Admin,
+}
+
+impl SessionToken {
+  pub fn name(self) -> &'static str {
+    match self {
+      SessionToken::User => "user",
+      SessionToken::Admin => "admin",
+    }
+  }
+
+  pub fn from_name(name: &str) -> Option<Self> {
+    match name {
+      "user" => Some(SessionToken::User),
+      "admin" => Some(SessionToken::Admin),
+      _ => None,
+    }
+  }
 }
 
 impl ProcessSpec {
@@ -19,9 +52,11 @@ impl ProcessSpec {
     ProcessSpec {
       prog,
       args: argv,
-      // pty: true,
+      pty: true,
       cwd: None,
       env: Default::default(),
+      user: None,
+      session: None,
     }
   }
 
@@ -41,10 +76,12 @@ impl ProcessSpec {
   }
 
   /// The environment a child gets, in order: dekit's terminal identity
-  /// over the inherited environment, then the spec's own settings over
-  /// that, so a configured `TERM` wins.
+  /// over the inherited environment (for a terminal only: without one the
+  /// program must not think it writes to one), then the spec's own
+  /// settings over that, so a configured `TERM` wins.
   pub fn child_env(&self) -> Vec<(String, Option<String>)> {
-    let mut env: Vec<(String, Option<String>)> = terminal_env();
+    let mut env: Vec<(String, Option<String>)> =
+      if self.pty { terminal_env() } else { Vec::new() };
     env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     env
   }
