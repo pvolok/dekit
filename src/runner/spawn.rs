@@ -95,10 +95,11 @@ mod windows {
 
   use windows::{
     Win32::{
-      Foundation::CloseHandle,
+      Foundation::{CloseHandle, ERROR_ACCESS_DENIED},
       System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DETACHED_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP,
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+        PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
         STARTUPINFOW,
       },
     },
@@ -160,21 +161,34 @@ mod windows {
       ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
-    unsafe {
+    let base =
+      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+    let mut create = |flags: PROCESS_CREATION_FLAGS| unsafe {
       CreateProcessW(
         None,
         Some(PWSTR(line.as_mut_ptr())),
         None,
         None,
         false,
-        DETACHED_PROCESS
-          | CREATE_NEW_PROCESS_GROUP
-          | CREATE_UNICODE_ENVIRONMENT,
+        flags,
         None,
         PCWSTR(dir_wide.as_ptr()),
         &startup,
         &mut info,
-      )?;
+      )
+    };
+    // Out of our caller's job, when it is in one that allows it (a task
+    // of another runner is): the runner outlives whatever started it, and
+    // a process in a job cannot start one in another session, which a
+    // `session` task is. A job that forbids breaking away refuses the
+    // flag with access denied; the runner then stays in it.
+    match create(base | CREATE_BREAKAWAY_FROM_JOB) {
+      Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+        create(base)?
+      }
+      res => res?,
+    }
+    unsafe {
       let _ = CloseHandle(info.hThread);
       let _ = CloseHandle(info.hProcess);
     }

@@ -236,9 +236,10 @@ fn user_environment(token: &OwnedHandle) -> io::Result<Vec<(String, String)>> {
   }
 }
 
-/// A Job Object that kills its processes when its last handle closes. A
-/// program may start a process outside it with CREATE_BREAKAWAY_FROM_JOB,
-/// as `setsid` leaves a process group.
+/// A Job Object that kills its processes when its last handle closes.
+/// A process in it may still start one outside it, but only by asking
+/// (`CREATE_BREAKAWAY_FROM_JOB`): a dekit runner started by a task does,
+/// as it must outlive the task.
 fn kill_on_close_job() -> io::Result<OwnedHandle> {
   unsafe {
     let job = CreateJobObjectW(None, PCWSTR::null())?;
