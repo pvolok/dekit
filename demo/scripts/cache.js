@@ -1,6 +1,9 @@
 const pad = (n, w) => String(n).padStart(w, "0");
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
 const still = std.env.get("DEMO_STILL") === "1";
+const slow = std.env.get("DEMO_SLOW") === "1";
+// Fails at its first start, which makes this file, and comes up after.
+const failOnce = std.env.get("DEMO_FAIL_ONCE");
 
 let clock = (9 * 3600 + 41 * 60) * 1000;
 
@@ -37,6 +40,13 @@ const startup = [
   [0, "-", "3 clients connected (0 replicas)"],
 ];
 
+// A start that fails: the RDB file is cut short.
+const broken = [
+  ...startup.slice(0, 6),
+  [2, "#", "Short read or OOM loading DB. Unrecoverable error, aborting now."],
+  [0, "#", "Internal error in RDB reading offset 0, function at rdb.c:3219 -> Unexpected EOF reading RDB file"],
+];
+
 const live = [
   [8210, "-", "Client closed connection id=6"],
   [1790, "-", "DB 0: 1219 keys (322 volatile)"],
@@ -54,15 +64,22 @@ const live = [
 async function play(lines, pace) {
   for (const [advance, mark, text, who = "812:M"] of lines) {
     clock += advance;
-    if (advance >= 100) await sleep(pace(advance));
+    const ms = pace(advance);
+    if (ms) await sleep(ms);
     std.log(`${who} 12 May 2026 ${stamp()} ${mark} ${text}`);
   }
 }
 
 export async function main() {
-  await play(startup, () => 30);
+  const boot = (a) => (a >= 100 ? 30 : slow ? 250 : 0);
+  if (failOnce && !(await std.fs.exists(failOnce))) {
+    await std.fs.write(failOnce, "");
+    await play(broken, boot);
+    std.process.exit(1);
+  }
+  await play(startup, boot);
   for (;;) {
     if (still) await sleep(60000);
-    else await play(live, (a) => Math.min(4000, Math.max(1500, a / 2)));
+    else await play(live, (a) => (a >= 100 ? Math.min(4000, Math.max(1500, a / 2)) : 0));
   }
 }

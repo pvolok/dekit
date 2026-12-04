@@ -1,6 +1,7 @@
 const sgr = (code) => (s) => `\x1b[${code}m${s}\x1b[0m`;
 const bold = sgr(1), gray = sgr(90), yellow = sgr(33), underline = sgr(4);
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
+const slow = std.env.get("DEMO_SLOW") === "1";
 
 const files = [
   ["web/src/pages/Checkout.tsx", [
@@ -16,7 +17,7 @@ const files = [
 ];
 
 export async function main() {
-  await sleep(900);
+  await sleep(slow ? 2500 : 900);
   std.log("");
   for (const [file, problems] of files) {
     std.log(underline(file));

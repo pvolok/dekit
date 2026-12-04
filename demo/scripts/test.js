@@ -2,6 +2,7 @@ const sgr = (code) => (s) => `\x1b[${code}m${s}\x1b[0m`;
 const bold = sgr(1), gray = sgr(90), red = sgr(31), green = sgr(32), yellow = sgr(33), cyan = sgr(36);
 const badge = (code) => (s) => `\x1b[1;7;${code}m ${s} \x1b[0m`;
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
+const slow = std.env.get("DEMO_SLOW") === "1";
 
 const files = [
   ["api/cart/totals.test.ts", 12, 18],
@@ -22,7 +23,7 @@ export async function main() {
   std.log(`${badge(34)("RUN")} ${cyan("v2.1.8")}`);
   std.log("");
   for (const [file, count, ms, cases] of files) {
-    await sleep(ms + 60);
+    await sleep(ms + (slow ? 300 : 60));
     const took = ms >= 100 ? yellow(`${ms}ms`) : gray(`${ms}ms`);
     if (!cases) {
       std.log(` ${green("✓")} ${file} ${gray(`(${count} tests)`)} ${took}`);

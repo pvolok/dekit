@@ -1,6 +1,7 @@
 const pad = (n, w) => String(n).padStart(w, "0");
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
 const still = std.env.get("DEMO_STILL") === "1";
+const slow = std.env.get("DEMO_SLOW") === "1";
 
 let clock = (9 * 3600 + 41 * 60) * 1000;
 
@@ -54,15 +55,16 @@ const live = [
 async function play(lines, pace) {
   for (const [advance, text, level = "LOG"] of lines) {
     clock += advance;
-    if (advance >= 100) await sleep(pace(advance));
+    const ms = pace(advance);
+    if (ms) await sleep(ms);
     std.log(`${stamp()} ${level}:  ${text}`);
   }
 }
 
 export async function main() {
-  await play(startup, () => 30);
+  await play(startup, (a) => (a >= 100 ? 30 : slow ? 250 : 0));
   for (;;) {
     if (still) await sleep(60000);
-    else await play(live, (a) => Math.min(4000, Math.max(1500, a / 2)));
+    else await play(live, (a) => (a >= 100 ? Math.min(4000, Math.max(1500, a / 2)) : 0));
   }
 }

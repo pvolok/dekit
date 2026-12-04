@@ -12,21 +12,29 @@ dekit attach        # the terminal UI, made for 110x30
 dekit runner stop   # stop without saving, so the next run starts fresh
 ```
 
-After `up`: `db`, `cache`, `api`, `worker`, and `web` are up, `migrate` and
-`lint` are done, `test` failed with exit code 1, and `e2e` is idle
-(`dekit start e2e` runs it).
+The tasks are in two folders, `app/` and `utils/`. After `up`: `app/db`,
+`app/cache`, `app/api`, `app/worker`, and `app/web` are up, `app/migrate`
+and `utils/lint` are done, `utils/test` failed with exit code 1, and
+`utils/e2e` is idle (`dekit start utils/e2e` runs it).
 
 The output is the same on every run: fixed times and dates, no randomness.
 About 4 seconds after its first screen, each service adds a line every few
 seconds so a recording looks alive. For still screenshots, start the
 runner with `DEMO_STILL=1 dekit up` and the services stop after their
-first screen. Your own `~/.config/dekit/config.yaml` also changes the TUI;
+first screen. `DEMO_SLOW=1` slows the start down, so the console's
+`STARTING`, `WAITING`, and `RUNNING` last long enough to see.
+`DEMO_FAIL_ONCE=<file>` makes `app/cache` fail at its first start,
+leaving `app/api`, `app/worker`, and `app/web` `BLOCKED`; it makes the
+file to remember, so `app/cache` comes up when restarted. Remove the file
+to fail again.
+
+Your own `~/.config/dekit/config.yaml` also changes the TUI;
 `XDG_CONFIG_HOME=/nonexistent dekit up` leaves it out.
 
 ## Screenshots
 
 `screenshots.sh` renders the two pictures of the README into `img/` at the
-repo root: `dekit-tui.png`, the TUI with `api` selected, and
+repo root: `dekit-tui.png`, the TUI with `app/api` selected, and
 `dekit-up.png`, `dekit up` followed by `dekit ls`. Both are PNGs at twice
 the terminal's size, the same bytes on every run. It needs Python 3 and
 [freeze](https://github.com/charmbracelet/freeze), and runs the `dekit`

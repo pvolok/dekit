@@ -1,6 +1,7 @@
 const sgr = (code) => (s) => `\x1b[${code}m${s}\x1b[0m`;
 const bold = sgr(1), gray = sgr(90), green = sgr(32);
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
+const slow = std.env.get("DEMO_SLOW") === "1";
 
 const applied = [
   "20260112_create_customers",
@@ -32,7 +33,7 @@ export async function main() {
   std.log("");
   for (const name of applied) std.log(gray(`  ·  ${name}`));
   for (const [name, ms] of pending) {
-    await sleep(ms + 30);
+    await sleep(ms + (slow ? 400 : 30));
     std.log(`  ${green("✓")}  ${name.padEnd(36)} ${gray(`${ms}ms`.padStart(5))}`);
   }
   std.log("");

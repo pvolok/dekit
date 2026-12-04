@@ -3,6 +3,7 @@ const bold = sgr(1), gray = sgr(90), green = sgr(32), cyan = sgr(36);
 const pad = (n, w) => String(n).padStart(w, "0");
 const sleep = (ms) => std.process.exec("sleep", [String(ms / 1000)]);
 const still = std.env.get("DEMO_STILL") === "1";
+const slow = std.env.get("DEMO_SLOW") === "1";
 const port = std.env.get("PORT") ?? "5173";
 
 let clock = (9 * 3600 + 41 * 60 + 1) * 1000;
@@ -57,22 +58,23 @@ const live = [
 async function play(lines, pace) {
   for (const [advance, ...line] of lines) {
     clock += advance;
-    if (advance >= 100) await sleep(pace(advance));
+    const ms = pace(advance);
+    if (ms) await sleep(ms);
     std.log(format(...line));
   }
 }
 
 export async function main() {
-  await sleep(300);
+  await sleep(slow ? 1200 : 300);
   std.log("");
   std.log(`  ${green(bold("VITE"))} ${green("v5.4.8")}  ${gray("ready in")} ${bold("412")} ${gray("ms")}`);
   std.log("");
   std.log(`  ${green("➜")}  ${bold("Local")}:   ${cyan("http://localhost:")}${cyan(bold(port))}${cyan("/")}`);
   std.log(`  ${green("➜")}  ${gray(bold("Network"))}${gray(": use ")}${bold("--host")}${gray(" to expose")}`);
   std.log(`  ${gray(green("➜"))}  ${gray("press ")}${bold("h + enter")}${gray(" to show help")}`);
-  await play(history, () => 30);
+  await play(history, (a) => (a >= 100 ? 30 : 0));
   for (;;) {
     if (still) await sleep(60000);
-    else await play(live, (a) => Math.min(4000, Math.max(1500, a / 2)));
+    else await play(live, (a) => (a >= 100 ? Math.min(4000, Math.max(1500, a / 2)) : 0));
   }
 }

@@ -1,59 +1,59 @@
 tasks:
-  db:
+  app/db:
     script: scripts/db.js
     ready: {log: "ready to accept connections"}
     tags: [backend]
 
-  cache:
+  app/cache:
     script: scripts/cache.js
     ready: {log: "Ready to accept connections"}
     tags: [backend]
 
-  migrate:
+  app/migrate:
     type: job
     script: scripts/migrate.js
-    deps: [db]
+    deps: [app/db]
     tags: [backend]
 
-  api:
+  app/api:
     script: scripts/api.js
-    deps: [db, cache, migrate]
+    deps: [app/db, app/cache, app/migrate]
     ready: {log: "listening on"}
     env: {PORT: "4000"}
     autorestart: on-failure
     autostart: true
     tags: [backend]
 
-  worker:
+  app/worker:
     script: scripts/worker.js
-    deps: [db, cache, migrate]
+    deps: [app/db, app/cache, app/migrate]
     autorestart: always
     autostart: true
     tags: [backend]
 
-  web:
+  app/web:
     script: scripts/web.js
-    deps: [api]
+    deps: [app/api]
     ready: {log: "ready in"}
     env: {PORT: "5173"}
     autostart: true
     tags: [frontend]
 
-  lint:
+  utils/lint:
     type: job
     script: scripts/lint.js
     autostart: true
     tags: [check]
 
-  test:
+  utils/test:
     type: job
     script: scripts/test.js
-    deps: [migrate]
+    deps: [app/migrate]
     autostart: true
     tags: [check]
 
-  e2e:
+  utils/e2e:
     type: job
     script: scripts/e2e.js
-    deps: [web]
+    deps: [app/web]
     tags: [check]

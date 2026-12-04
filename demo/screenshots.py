@@ -25,16 +25,19 @@ PADDING = 48
 
 # What `dekit up` leaves behind, as `dekit ls --json` reports it.
 SETTLED = {
-    "db": "ready",
-    "cache": "ready",
-    "migrate": "done",
-    "api": "ready",
-    "worker": "ready",
-    "web": "ready",
-    "lint": "done",
-    "test": "exited",
-    "e2e": "idle",
+    "app/db": "ready",
+    "app/cache": "ready",
+    "app/migrate": "done",
+    "app/api": "ready",
+    "app/worker": "ready",
+    "app/web": "ready",
+    "utils/lint": "done",
+    "utils/test": "exited",
+    "utils/e2e": "idle",
 }
+
+# The task list has a row for each folder and one for each task in it.
+LIST_ROWS = len(SETTLED) + len({path.split("/")[0] for path in SETTLED})
 
 BACKGROUND = "#161b22"
 FOREGROUND = "#c9d1d9"
@@ -161,7 +164,7 @@ class Console:
         def attached():
             screen = self.screen()
             lines = plain_lines(screen)
-            return len(lines) == ROWS and len(lines[0]) == COLS and len(task_rows(screen)) == len(SETTLED)
+            return len(lines) == ROWS and len(lines[0]) == COLS and len(task_rows(screen)) == LIST_ROWS
 
         wait_for("the terminal UI to attach", attached)
         return self
