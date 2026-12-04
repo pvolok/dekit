@@ -53,8 +53,8 @@ use crate::upgrade::snapshot as snap;
 struct DatagramSocket;
 
 /// An OS signal a `Signal` stop can deliver. The name table and the libc
-/// mapping are generated from one list so they can't drift. On Windows only
-/// INT/TERM/KILL have a (terminate) fallback; every other signal is ignored.
+/// mapping are generated from one list so they can't drift. On Windows
+/// INT/TERM are a Ctrl-C and KILL ends the job; the rest are ignored.
 macro_rules! signals {
   ($($name:literal => $variant:ident => $libc:ident,)+) => {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,18 +136,6 @@ impl Default for StopSignal {
     StopSignal::Signal {
       sig: Sig::Term,
       group: true,
-    }
-  }
-}
-
-impl StopSignal {
-  /// Target for a force-kill (the grace-period timeout or an explicit `Kill`):
-  /// honor a `Signal` stop's own choice, otherwise force-kill the whole group
-  /// so orphaned children don't leak.
-  fn kill_group(&self) -> bool {
-    match self {
-      StopSignal::Signal { group, .. } => *group,
-      StopSignal::Keys(_) | StopSignal::Cmd(_) => true,
     }
   }
 }
@@ -687,9 +675,8 @@ async fn process_main(
   let mut log_lines: Vec<String> = Vec::new();
 
   // The child must not outlive this future (it panicked, or the kernel
-  // went away): one that ignores SIGHUP survives the PTY's hangup.
-  #[cfg(unix)]
-  let kill_group = config.stop.kill_group();
+  // went away): one that ignores SIGHUP survives the PTY's hangup. Like
+  // every hard kill, this takes the whole tree; `group` is the stop's.
   let mut process =
     scopeguard::guard(None, move |process: Option<NativeProcess>| {
       #[cfg(unix)]
@@ -697,11 +684,13 @@ async fn process_main(
         crate::process::unix_processes_waiter::UnixProcessesWaiter::kill(
           p.pid,
           libc::SIGKILL,
-          kill_group,
+          true,
         );
       }
       #[cfg(windows)]
-      drop(process);
+      if let Some(mut p) = process {
+        p.send_signal(9, true).log_ignore();
+      }
     });
   let mut instance = Instance::default();
   let mut read_buf = [0u8; 8 * 1024];
@@ -902,7 +891,7 @@ async fn process_main(
           probe = None;
           instance.stop_sent = true;
           if let Some(p) = process.as_mut() {
-            p.kill(config.stop.kill_group()).await.log_ignore();
+            p.kill(true).await.log_ignore();
           }
         }
         TaskCmd::Freeze(number) => {
@@ -1104,56 +1093,11 @@ fn stopped(ctx: &TaskContext, task_screen: &mut TaskScreen, info: ExitInfo) {
 
 /// What the task's screen shows when its program could not start.
 fn spawn_error_message(spec: &ProcessSpec, err: &anyhow::Error) -> String {
-  #[allow(unused_mut)]
-  let mut message = format!(
+  format!(
     "\x1b[31mCannot start `{}`: {}\x1b[0m\r\n",
     spec.prog,
     err.root_cause()
-  );
-  #[cfg(windows)]
-  let not_found = err
-    .root_cause()
-    .downcast_ref::<std::io::Error>()
-    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-  #[cfg(windows)]
-  if not_found && let Some(script) = batch_file_on_path(spec) {
-    let line = std::iter::once(&spec.prog)
-      .chain(&spec.args)
-      .map(String::as_str)
-      .collect::<Vec<_>>()
-      .join(" ");
-    message.push_str(&format!(
-      "`{}` is {}, a batch file; Windows runs those only through cmd:\r\n  cmd: [\"cmd\", \"/c\", \"{}\"]\r\n",
-      spec.prog,
-      script.display(),
-      line.replace('\\', "\\\\").replace('"', "\\\""),
-    ));
-  }
-  message
-}
-
-/// `npm` and the like are `npm.cmd` on Windows, which CreateProcess does
-/// not find or run by the bare name.
-#[cfg(windows)]
-fn batch_file_on_path(spec: &ProcessSpec) -> Option<std::path::PathBuf> {
-  let prog = std::path::Path::new(&spec.prog);
-  if prog.extension().is_some() || prog.components().count() != 1 {
-    return None;
-  }
-  let path = spec
-    .env
-    .iter()
-    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-    .map_or_else(
-      || std::env::var_os("PATH"),
-      |(_, value)| value.as_ref().map(Into::into),
-    )?;
-  std::env::split_paths(&path).find_map(|dir| {
-    ["cmd", "bat"]
-      .iter()
-      .map(|ext| dir.join(prog).with_extension(ext))
-      .find(|file| file.is_file())
-  })
+  )
 }
 
 async fn apply_effects(
@@ -1240,12 +1184,12 @@ async fn stop_process(
   spec: &ProcessSpec,
 ) {
   match stop {
-    // Windows has no real signals: INT/TERM/KILL fall back to terminating the
-    // process; everything else has no equivalent and is ignored. TODO: a
-    // Ctrl-C through the ConPTY for INT/TERM, and the whole tree via a Job
-    // Object.
-    StopSignal::Signal { sig, .. } => match sig {
-      Sig::Int | Sig::Term | Sig::Kill => process.kill(true).await.log_ignore(),
+    // Windows has no signals: INT/TERM are a Ctrl-C, which reaches the whole
+    // console whatever `group` says; KILL ends the job, or the process
+    // alone without `group`. The rest have no equivalent.
+    StopSignal::Signal { sig, group } => match sig {
+      Sig::Int | Sig::Term => process.interrupt().log_ignore(),
+      Sig::Kill => process.kill(*group).await.log_ignore(),
       _ => log::debug!("{sig:?} has no Windows equivalent; ignoring"),
     },
     StopSignal::Keys(keys) => {
@@ -2204,44 +2148,4 @@ fn adopt_native(
     }),
   );
   Ok((process, Some(exits)))
-}
-
-#[cfg(windows)]
-#[cfg(test)]
-mod win_tests {
-  use super::*;
-
-  #[test]
-  fn spawn_error_names_a_batch_file_and_the_cmd_to_use() {
-    let dir = std::env::temp_dir()
-      .join(format!("dekit_batch_hint_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("fake-npm.cmd"), "@echo off\r\n").unwrap();
-    let mut spec = ProcessSpec::from_argv(vec![
-      "fake-npm".into(),
-      "run".into(),
-      "a \"b\"".into(),
-    ]);
-    spec
-      .env
-      .insert("Path".into(), Some(dir.to_string_lossy().into_owned()));
-    let not_found =
-      anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
-
-    let message = spawn_error_message(&spec, &not_found);
-    assert!(message.contains("Cannot start `fake-npm`"), "{message}");
-    assert!(message.contains("fake-npm.cmd, a batch file"), "{message}");
-    assert!(
-      message.contains(r#"cmd: ["cmd", "/c", "fake-npm run a \"b\""]"#),
-      "{message}"
-    );
-
-    // Another failure is not about the batch file.
-    let denied = anyhow::Error::from(std::io::Error::from(
-      std::io::ErrorKind::PermissionDenied,
-    ));
-    assert!(!spawn_error_message(&spec, &denied).contains("batch file"));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
 }

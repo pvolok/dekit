@@ -195,10 +195,11 @@ tasks:
 ```
 
 :::callout note
-On Windows, dekit does not yet start programs that are `.cmd` or `.bat`
-files, such as `npm`, `npx`, or `yarn`, since it looks only for `.exe`
-files. Run them through `cmd /c` for now, as in
-`cmd: ["cmd", "/c", "npm run dev"]`.
+On Windows, a bare name such as `npm` is looked for on the task's PATH,
+`add_path` included, with each extension in `PATHEXT`, so it finds
+`npm.cmd`; `.cmd` and `.bat` files run through `cmd`. A name with a `/`
+or `\`, such as `./bin/server.exe`, is from the task's `cwd`. A bare name
+is not looked for in `cwd`: write `./tool` for a program there.
 :::
 
 ## Ready {#ready}
@@ -294,7 +295,7 @@ keeps the default.
 - key: tasks.*.stop.group
   type: boolean
   default: "true"
-  desc: With `signal`, send it to the whole process group. `false` sends it to the main process only.
+  desc: With `signal`, send it to the whole process group. `false` sends it to the main process only. It is about the stop alone; a kill, after the timeout or from `dekit kill`, always takes the whole group.
 - key: tasks.*.stop.keys
   type: string[]
   desc: Type these keys into the task's terminal, such as `["<C-c>"]`.
@@ -311,8 +312,14 @@ keeps the default.
 should then exit on its own, as `docker compose up` does after
 `{cmd: docker compose stop}`.
 
-On Windows, `SIGINT`, `SIGTERM`, and `SIGKILL` end the process; other
-signals do nothing, so the task is killed after the timeout.
+On Windows, the process group is a job that holds every process the task
+starts. `SIGINT` and `SIGTERM` are a Ctrl-C, which reaches every process
+in the task's terminal, whatever `group` says; a task without a terminal
+(|config/tasks#pty|) has no Ctrl-C, so they end its job. `SIGKILL` ends
+the job, or only the task's own process with `group: false`. Other
+signals do nothing, so the task is killed after the timeout. A program
+that must outlive a kill starts it outside the job, with
+`CREATE_BREAKAWAY_FROM_JOB`, as `setsid` leaves a process group on Unix.
 
 ## Logs {#logs}
 

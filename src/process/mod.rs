@@ -5,6 +5,8 @@ pub mod unix_process;
 #[cfg(unix)]
 pub mod unix_processes_waiter;
 #[cfg(windows)]
+pub mod win_cmdline;
+#[cfg(windows)]
 pub mod win_process;
 
 #[cfg(unix)]

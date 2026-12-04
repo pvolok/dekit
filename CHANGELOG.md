@@ -1,5 +1,22 @@
 ## Unreleased
 
+- Windows: a task's program is found on the task's own PATH, with
+  `add_path` and the `PATHEXT` extensions, so `npm` and other `.cmd` and
+  `.bat` programs start without `cmd /c`; a path such as `./bin/x.exe`
+  is from the task's `cwd` (#174)
+- Windows: `SIGINT` and `SIGTERM` stop a task in a terminal with a
+  Ctrl-C (#90, #104); a batch file's `cmd` does not wait at "Terminate
+  batch job (Y/N)?"
+- Windows: a program can leave its task's job, and outlive a kill, with
+  `CREATE_BREAKAWAY_FROM_JOB`
+- A kill, after the stop timeout or from `dekit kill`, takes the task's
+  whole process group even with `stop: {group: false}`, which is now
+  about the stop signal alone
+- Windows: tasks under a runner see Ctrl-C again, typed or sent by
+  `stop: {keys: ["<C-c>"]}`
+- Windows: empty arguments, and arguments with `"` or a trailing `\`,
+  reach the program as written
+
 ## 0.11.0 - 2026-12-03
 
 - `DEKIT_DATA_DIR` names dekit's data directory on every system, in
