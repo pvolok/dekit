@@ -345,6 +345,9 @@ pub mod v1 {
     pub title_stack: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Active OSC 9;4 progress indicator, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressSnapshot>,
     /// The hyperlink new cells belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkSnapshot>,
@@ -377,6 +380,23 @@ pub mod v1 {
   /// For `skip_serializing_if`: a value at its default is left out.
   fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
+  }
+
+  #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+  #[serde(deny_unknown_fields)]
+  pub struct ProgressSnapshot {
+    pub state: ProgressStateSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u8>,
+  }
+
+  #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+  #[serde(rename_all = "snake_case")]
+  pub enum ProgressStateSnapshot {
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
   }
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

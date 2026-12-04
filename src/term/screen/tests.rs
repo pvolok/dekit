@@ -326,12 +326,132 @@ fn title_links_clipboard_notifications() {
     vec![
       VtEvent::Notify {
         title: "Title".to_string(),
-        body: "Body".to_string()
+        body: "Body".to_string(),
+        urgency: crate::term::NotifyUrgency::Normal,
       },
       VtEvent::Notify {
         title: String::new(),
-        body: "plain".to_string()
+        body: "plain".to_string(),
+        urgency: crate::term::NotifyUrgency::Normal,
       }
+    ]
+  );
+}
+
+#[test]
+fn osc_activity_sequences() {
+  use crate::term::{NotifyUrgency, Progress};
+
+  let mut s = screen(20, 4);
+
+  // OSC 7: CWD on screen and frame.
+  feed(&mut s, b"\x1b]7;file://host/tmp/work\x1b\\");
+  assert_eq!(s.cwd(), Some("file://host/tmp/work"));
+  assert_eq!(s.frame().cwd.as_deref(), Some("file://host/tmp/work"));
+  feed(&mut s, b"\x1b]7;\x1b\\");
+  assert_eq!(s.cwd(), None);
+
+  // OSC 9;4: progress (must not fire a notification).
+  let events = feed(&mut s, b"\x1b]9;4;1;42\x1b\\");
+  assert!(events.is_empty());
+  assert_eq!(s.progress(), Some(Progress::Normal(42)));
+  assert_eq!(s.frame().progress, Some(Progress::Normal(42)));
+  // Omitting percentage on error/paused preserves the previous percentage.
+  feed(&mut s, b"\x1b]9;4;2\x07");
+  assert_eq!(s.progress(), Some(Progress::Error(Some(42))));
+  feed(&mut s, b"\x1b]9;4;4\x07");
+  assert_eq!(s.progress(), Some(Progress::Paused(Some(42))));
+  feed(&mut s, b"\x1b]9;4;2;99\x07");
+  assert_eq!(s.progress(), Some(Progress::Error(Some(99))));
+  feed(&mut s, b"\x1b]9;4;3\x07");
+  assert_eq!(s.progress(), Some(Progress::Indeterminate));
+  // After indeterminate (no prior percentage), omitted value stays None.
+  feed(&mut s, b"\x1b]9;4;2\x07");
+  assert_eq!(s.progress(), Some(Progress::Error(None)));
+  // Large values (even past u16::MAX / u32::MAX) clamp to 100.
+  feed(&mut s, b"\x1b]9;4;4;150\x07");
+  assert_eq!(s.progress(), Some(Progress::Paused(Some(100))));
+  feed(&mut s, b"\x1b]9;4;1;999999999999\x07");
+  assert_eq!(s.progress(), Some(Progress::Normal(100)));
+  feed(&mut s, b"\x1b]9;4;0\x07");
+  assert_eq!(s.progress(), None);
+
+  // ConEmu / Windows Terminal OSC 9 subcommands are not notifications.
+  let events = feed(
+    &mut s,
+    b"\x1b]9;9;C:\\Users\\me\x1b\\\
+      \x1b]9;1;100\x07\
+      \x1b]9;2;box\x07\
+      \x1b]9;3;tab\x07\
+      \x1b]9;5\x07",
+  );
+  assert!(events.is_empty());
+
+  // OSC 99: kitty notification protocol (chunked + base64 + urgency + query).
+  let events = feed(&mut s, b"\x1b]99;i=q1:p=?;\x1b\\");
+  assert_eq!(
+    reply_bytes(&events),
+    vec![b"\x1b]99;i=q1:p=?;p=title,body,?:e=0,1:u=0,1,2\x1b\\".to_vec()]
+  );
+
+  let events = feed(
+    &mut s,
+    b"\x1b]99;i=n1:d=0:p=title:u=2;Build \x1b\\\
+      \x1b]99;i=n1:d=0:p=title;failed\x1b\\\
+      \x1b]99;i=n1:d=1:p=body:e=1;ZXJyb3IgMQ==\x1b\\",
+  );
+  assert_eq!(
+    events,
+    vec![VtEvent::Notify {
+      title: "Build failed".to_string(),
+      body: "error 1".to_string(),
+      urgency: NotifyUrgency::Critical,
+    }]
+  );
+
+  // close/alive parts do not emit notifications.
+  assert!(feed(&mut s, b"\x1b]99;i=n1:p=close;\x1b\\").is_empty());
+  assert!(feed(&mut s, b"\x1b]99;i=n1:p=alive;\x1b\\").is_empty());
+
+  // OSC 133: shell integration is ignored (not forwarded).
+  assert!(feed(&mut s, b"\x1b]133;A\x1b\\\x1b]133;D;0\x07").is_empty());
+
+  // OSC 1337: RequestAttention.
+  let events = feed(&mut s, b"\x1b]1337;RequestAttention=once\x07");
+  assert_eq!(events, vec![VtEvent::Attention("once".to_string())]);
+  // Other OSC 1337 commands are still ignored.
+  assert!(feed(&mut s, b"\x1b]1337;SetUserVar=foo=YmFy\x07").is_empty());
+
+  // Round-trip emitted sequences through Screen.
+  let mut emitted = Vec::new();
+  crate::term::vt::emit::osc_cwd(&mut emitted, "file://host/a");
+  crate::term::vt::emit::osc_progress(&mut emitted, Some(Progress::Normal(75)));
+  crate::term::vt::emit::osc_request_attention(&mut emitted, "yes");
+  crate::term::vt::emit::osc9_notify(&mut emitted, "", "2;hi");
+  crate::term::vt::emit::osc99_notify(
+    &mut emitted,
+    "Hi;there",
+    "Line 1\nLine 2",
+    NotifyUrgency::Low,
+  );
+  let mut s2 = screen(20, 4);
+  let events = feed(&mut s2, &emitted);
+  assert_eq!(s2.cwd(), Some("file://host/a"));
+  assert_eq!(s2.progress(), Some(Progress::Normal(75)));
+  assert_eq!(
+    events,
+    vec![
+      VtEvent::Attention("yes".to_string()),
+      VtEvent::Notify {
+        title: String::new(),
+        body: " 2;hi".to_string(),
+        urgency: NotifyUrgency::Normal,
+      },
+      VtEvent::Notify {
+        title: "Hi;there".to_string(),
+        body: "Line 1\nLine 2".to_string(),
+        urgency: NotifyUrgency::Low,
+      },
     ]
   );
 }
@@ -654,6 +774,35 @@ mod snapshot_tests {
     assert_eq!(restored.modes, screen.modes);
     assert!(!restored.modes().autowrap);
     assert!(restored.modes().focus_report);
+  }
+
+  #[test]
+  fn progress_survives_snapshot() {
+    use crate::term::Progress;
+    for (seq, expected) in [
+      (&b"\x1b]9;4;1;42\x1b\\"[..], Some(Progress::Normal(42))),
+      (&b"\x1b]9;4;2;80\x1b\\"[..], Some(Progress::Error(Some(80)))),
+      (&b"\x1b]9;4;3\x1b\\"[..], Some(Progress::Indeterminate)),
+      (&b"\x1b]9;4;4\x1b\\"[..], Some(Progress::Paused(None))),
+      (&b"\x1b]9;4;0\x1b\\"[..], None),
+    ] {
+      let mut screen = Screen::new(
+        Size {
+          width: 10,
+          height: 3,
+        },
+        0,
+      );
+      screen.process(seq);
+      let snap = screen.snapshot();
+      // Progress is omitted from JSON when unset.
+      let json = serde_json::to_string(&snap).unwrap();
+      assert_eq!(json.contains("\"progress\""), expected.is_some(), "{json}");
+      let back: crate::upgrade::snapshot::Screen =
+        serde_json::from_str(&json).unwrap();
+      let restored = Screen::from_snapshot(&back).unwrap();
+      assert_eq!(restored.progress(), expected);
+    }
   }
 
   #[test]

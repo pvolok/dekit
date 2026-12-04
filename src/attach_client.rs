@@ -4,7 +4,10 @@ use tokio::io::AsyncWriteExt;
 use crate::protocol::{
   ConnReceiver, ConnSender, CtlMsg, Msg, Request, RpcRequest, client_handshake,
   codes,
-  ctl::{CopyEvent, EVENT_COPY, GeometryParams, InputDialect},
+  ctl::{
+    CopyEvent, EVENT_COPY, EVENT_NOTIFY, GeometryParams, InputDialect,
+    NotifyEvent,
+  },
 };
 use crate::target::Target;
 use crate::term::TermEvent;
@@ -128,6 +131,7 @@ async fn client_loop(
 
   let mut stdout = tokio::io::stdout();
   let remote = crate::console::host::remote_terminal();
+  let mut progress_active = false;
 
   loop {
     let event = tokio::select! {
@@ -137,6 +141,9 @@ async fn client_loop(
     match event {
       LocalEvent::ServerMsg(msg) => match msg {
         Some(Ok(Msg::Out(bytes))) => {
+          if update_progress_active(&bytes, &mut progress_active) {
+            term_driver.set_clear_progress_on_drop(progress_active);
+          }
           stdout.write_all(&bytes).await?;
           stdout.flush().await?;
         }
@@ -170,6 +177,24 @@ async fn client_loop(
               Err(err) => log::debug!("dropping copy event: {err}"),
             }
           }
+          CtlMsg::Event(event) if event.name == EVENT_NOTIFY => {
+            match serde_json::from_value::<NotifyEvent>(event.params) {
+              Ok(notify) => {
+                let mut out = Vec::new();
+                term_driver.notify_protocol().emit(
+                  &mut out,
+                  &notify.title,
+                  &notify.body,
+                  notify.urgency.into(),
+                );
+                if !out.is_empty() {
+                  stdout.write_all(&out).await?;
+                  stdout.flush().await?;
+                }
+              }
+              Err(err) => log::debug!("dropping notify event: {err}"),
+            }
+          }
           msg @ (CtlMsg::Hello(_) | CtlMsg::Request(_) | CtlMsg::Event(_)) => {
             log::debug!("ignoring runner message {msg:?}");
           }
@@ -191,4 +216,53 @@ async fn client_loop(
   let _ = stdout.flush().await;
 
   Ok(LoopEnd::Detached { why: None })
+}
+
+/// Scans an `Out` chunk for `OSC 9;4;` progress sequences written by
+/// `attach.rs` and updates whether progress is currently active on the
+/// outer terminal. Returns `true` when `active` changed.
+fn update_progress_active(bytes: &[u8], active: &mut bool) -> bool {
+  const PREFIX: &[u8] = b"\x1b]9;4;";
+  let mut next = *active;
+  let mut i = 0;
+  while let Some(pos) = bytes[i..]
+    .windows(PREFIX.len())
+    .position(|window| window == PREFIX)
+  {
+    let state_pos = i + pos + PREFIX.len();
+    if let Some(&state) = bytes.get(state_pos) {
+      next = state != b'0';
+    }
+    i = state_pos;
+  }
+  let changed = next != *active;
+  *active = next;
+  changed
+}
+
+#[cfg(test)]
+mod tests {
+  use super::update_progress_active;
+
+  #[test]
+  fn tracks_progress_active_across_out_frames() {
+    let mut active = false;
+    assert!(!update_progress_active(b"hello world", &mut active));
+    assert!(!active);
+    assert!(update_progress_active(
+      b"foo\x1b]9;4;1;42\x1b\\bar",
+      &mut active
+    ));
+    assert!(active);
+    assert!(!update_progress_active(b"\x1b]9;4;3\x1b\\", &mut active));
+    assert!(active);
+    assert!(update_progress_active(b"\x1b]9;4;0\x1b\\", &mut active));
+    assert!(!active);
+    // Multiple transitions in one chunk settle on the last one.
+    assert!(update_progress_active(
+      b"\x1b]9;4;0\x1b\\\x1b]9;4;2;80\x1b\\",
+      &mut active
+    ));
+    assert!(active);
+  }
 }

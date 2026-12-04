@@ -2838,6 +2838,14 @@ impl Graph {
     }
   }
 
+  fn on_task_signal(&mut self, from: TaskId, notify: TaskNotify) {
+    let Some(task) = self.tasks.get(&from) else {
+      return;
+    };
+    let (space, path) = (task.space.clone(), task.path.clone());
+    self.notify_subscribers(from, space, path, notify);
+  }
+
   fn notify_subscribers(
     &mut self,
     from: TaskId,
@@ -2877,7 +2885,10 @@ impl Graph {
       return;
     }
     let (now, after) = match notify {
-      TaskNotify::Removed => (None, None),
+      TaskNotify::Removed
+      | TaskNotify::Bell
+      | TaskNotify::Notify { .. }
+      | TaskNotify::Progress(_) => (None, None),
       TaskNotify::FolderAdded { .. } => (None, self.listed_before(from)),
       _ => (self.describe(from).map(Box::new), self.listed_before(from)),
     };
@@ -3153,6 +3164,9 @@ impl Kernel {
       KernelCommand::TaskStarted
       | KernelCommand::TaskReady
       | KernelCommand::TaskStopped(_)
+      | KernelCommand::TaskBell
+      | KernelCommand::TaskNotify { .. }
+      | KernelCommand::TaskProgress(_)
       | KernelCommand::Query(..)
       | KernelCommand::Freeze(_)
       | KernelCommand::TaskFrozen(..)
@@ -3428,6 +3442,28 @@ impl Kernel {
       KernelCommand::TaskReady => self.graph.on_task_ready(msg.from),
       KernelCommand::TaskStopped(info) => {
         self.graph.on_task_stopped(msg.from, info)
+      }
+      KernelCommand::TaskBell => {
+        self.graph.on_task_signal(msg.from, TaskNotify::Bell);
+      }
+      KernelCommand::TaskNotify {
+        title,
+        body,
+        urgency,
+      } => {
+        self.graph.on_task_signal(
+          msg.from,
+          TaskNotify::Notify {
+            title,
+            body,
+            urgency,
+          },
+        );
+      }
+      KernelCommand::TaskProgress(progress) => {
+        self
+          .graph
+          .on_task_signal(msg.from, TaskNotify::Progress(progress));
       }
 
       KernelCommand::StateTimeout(task_id, epoch) => {

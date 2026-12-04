@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::upgrade::snapshot as snap;
 
-use super::{CharSet, KittyStack, Modes, Screen};
+use super::{CharSet, KittyStack, Modes, Progress, Screen};
 use crate::term::{
   cell::{Cell, CellText},
   color::Rgb,
@@ -551,7 +551,8 @@ impl Screen {
       alt_kitty_flags: self.alt_kitty.entries().to_vec(),
       title: self.title.to_string(),
       title_stack: self.title_stack.iter().map(|t| t.to_string()).collect(),
-      cwd: self.cwd.clone(),
+      cwd: self.cwd.as_deref().map(str::to_string),
+      progress: self.progress.map(progress_snapshot),
       link: self.link.as_ref().map(|link| snap::LinkSnapshot {
         uri: link.uri.clone(),
         id: link.id.clone(),
@@ -630,7 +631,9 @@ impl Screen {
         .iter()
         .map(|t| Arc::from(t.as_str()))
         .collect(),
-      cwd: saved.cwd.clone(),
+      cwd: saved.cwd.as_deref().map(Arc::from),
+      progress: saved.progress.map(progress_from_snapshot),
+      pending_notify: None,
       palette: crate::term::Palette::dark(),
       dynamic_fg: dynamic_color(saved, 0),
       dynamic_bg: dynamic_color(saved, 1),
@@ -651,5 +654,38 @@ impl Screen {
     restored.process(&pending);
     restored.events.clear();
     Ok(restored)
+  }
+}
+
+fn progress_snapshot(progress: Progress) -> snap::ProgressSnapshot {
+  match progress {
+    Progress::Normal(v) => snap::ProgressSnapshot {
+      state: snap::ProgressStateSnapshot::Normal,
+      value: Some(v),
+    },
+    Progress::Error(v) => snap::ProgressSnapshot {
+      state: snap::ProgressStateSnapshot::Error,
+      value: v,
+    },
+    Progress::Indeterminate => snap::ProgressSnapshot {
+      state: snap::ProgressStateSnapshot::Indeterminate,
+      value: None,
+    },
+    Progress::Paused(v) => snap::ProgressSnapshot {
+      state: snap::ProgressStateSnapshot::Paused,
+      value: v,
+    },
+  }
+}
+
+fn progress_from_snapshot(saved: snap::ProgressSnapshot) -> Progress {
+  let clamped = saved.value.map(|v| v.min(100));
+  match saved.state {
+    snap::ProgressStateSnapshot::Normal => {
+      Progress::Normal(clamped.unwrap_or(0))
+    }
+    snap::ProgressStateSnapshot::Error => Progress::Error(clamped),
+    snap::ProgressStateSnapshot::Indeterminate => Progress::Indeterminate,
+    snap::ProgressStateSnapshot::Paused => Progress::Paused(clamped),
   }
 }

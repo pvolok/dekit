@@ -247,6 +247,64 @@ pub struct RpcTaskInfo {
   /// The config entry it is written in; absent for the runner's own.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub origin: Option<crate::spec::Source>,
+  /// Active OSC 9;4 progress indicator, when set.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub progress: Option<RpcProgress>,
+}
+
+/// Progress state of a task on the wire (OSC 9;4).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcProgressState {
+  Normal,
+  Error,
+  Indeterminate,
+  Paused,
+}
+
+/// Progress indicator of a task on the wire.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RpcProgress {
+  pub state: RpcProgressState,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub value: Option<u8>,
+}
+
+impl From<crate::term::Progress> for RpcProgress {
+  fn from(progress: crate::term::Progress) -> Self {
+    use crate::term::Progress;
+    match progress {
+      Progress::Normal(v) => RpcProgress {
+        state: RpcProgressState::Normal,
+        value: Some(v),
+      },
+      Progress::Error(v) => RpcProgress {
+        state: RpcProgressState::Error,
+        value: v,
+      },
+      Progress::Indeterminate => RpcProgress {
+        state: RpcProgressState::Indeterminate,
+        value: None,
+      },
+      Progress::Paused(v) => RpcProgress {
+        state: RpcProgressState::Paused,
+        value: v,
+      },
+    }
+  }
+}
+
+impl From<RpcProgress> for crate::term::Progress {
+  fn from(progress: RpcProgress) -> Self {
+    use crate::term::Progress;
+    let clamped = progress.value.map(|v| v.min(100));
+    match progress.state {
+      RpcProgressState::Normal => Progress::Normal(clamped.unwrap_or(0)),
+      RpcProgressState::Error => Progress::Error(clamped),
+      RpcProgressState::Indeterminate => Progress::Indeterminate,
+      RpcProgressState::Paused => Progress::Paused(clamped),
+    }
+  }
 }
 
 /// What a `wait` on a target waits for; a command's verb implies its own.
@@ -373,6 +431,9 @@ pub const FEATURE_RELOAD_PLAN: &str = "reload-plan";
 pub const EVENT_TASK: &str = "task";
 pub const EVENT_FOLDER: &str = "folder";
 pub const EVENT_CONFIG_CHANGED: &str = "config-changed";
+pub const EVENT_TASK_BELL: &str = "task-bell";
+pub const EVENT_TASK_NOTIFY: &str = "task-notify";
+pub const EVENT_TASK_PROGRESS: &str = "task-progress";
 
 /// Params of a watch session's `tasks`: the selected tasks as `ls`
 /// answers them, and the folders among them, each with what it is listed
@@ -411,6 +472,31 @@ pub struct RpcFolder {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskRemovedEvent {
   pub id: TaskId,
+}
+
+/// Params of a watch session's `task-bell`: a task's terminal signalled
+/// (bell or attention request).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskBellEvent {
+  pub id: TaskId,
+}
+
+/// Params of a watch session's `task-notify`: a task's terminal sent a
+/// desktop notification.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskNotifyEvent {
+  pub id: TaskId,
+  #[serde(flatten)]
+  pub notify: crate::protocol::ctl::NotifyEvent,
+}
+
+/// Params of a watch session's `task-progress`: a task's OSC 9;4 progress
+/// changed (`progress` absent when cleared).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskProgressEvent {
+  pub id: TaskId,
+  #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+  pub progress: Option<RpcProgress>,
 }
 
 /// Result of `write_back`.
@@ -867,6 +953,7 @@ mod tests {
           state: ready.clone(),
           spec: None,
           origin: None,
+          progress: None,
         },
         RpcTaskInfo {
           id: TaskId(7),
@@ -876,6 +963,7 @@ mod tests {
           state: exited.clone(),
           spec: None,
           origin: None,
+          progress: None,
         },
       ],
     };
@@ -944,6 +1032,7 @@ mod tests {
       },
       spec: None,
       origin: None,
+      progress: None,
     };
     let pending = RpcWaitTask {
       info: api.clone(),
@@ -1056,6 +1145,80 @@ mod tests {
       )
     );
     assert_eq!(serde_json::from_str::<LogsResult>(&json).unwrap(), logs);
+
+    let bell = TaskBellEvent { id: TaskId(7) };
+    let json = serde_json::to_string(&bell).unwrap();
+    assert_eq!(json, r#"{"id":7}"#);
+    assert_eq!(serde_json::from_str::<TaskBellEvent>(&json).unwrap(), bell);
+
+    let notify = TaskNotifyEvent {
+      id: TaskId(7),
+      notify: crate::protocol::ctl::NotifyEvent {
+        title: "Build".to_string(),
+        body: "done".to_string(),
+        urgency: crate::protocol::ctl::NotifyUrgency::Normal,
+      },
+    };
+    let json = serde_json::to_string(&notify).unwrap();
+    assert_eq!(json, r#"{"id":7,"title":"Build","body":"done"}"#);
+    assert_eq!(
+      serde_json::from_str::<TaskNotifyEvent>(&json).unwrap(),
+      notify
+    );
+
+    let critical = TaskNotifyEvent {
+      id: TaskId(9),
+      notify: crate::protocol::ctl::NotifyEvent {
+        title: String::new(),
+        body: "failed".to_string(),
+        urgency: crate::protocol::ctl::NotifyUrgency::Critical,
+      },
+    };
+    let json = serde_json::to_string(&critical).unwrap();
+    assert_eq!(json, r#"{"id":9,"body":"failed","urgency":"critical"}"#);
+    assert_eq!(
+      serde_json::from_str::<TaskNotifyEvent>(&json).unwrap(),
+      critical
+    );
+
+    let progress = TaskProgressEvent {
+      id: TaskId(7),
+      progress: Some(RpcProgress {
+        state: RpcProgressState::Normal,
+        value: Some(65),
+      }),
+    };
+    let json = serde_json::to_string(&progress).unwrap();
+    assert_eq!(json, r#"{"id":7,"state":"normal","value":65}"#);
+    assert_eq!(
+      serde_json::from_str::<TaskProgressEvent>(&json).unwrap(),
+      progress
+    );
+
+    let indet = TaskProgressEvent {
+      id: TaskId(7),
+      progress: Some(RpcProgress {
+        state: RpcProgressState::Indeterminate,
+        value: None,
+      }),
+    };
+    let json = serde_json::to_string(&indet).unwrap();
+    assert_eq!(json, r#"{"id":7,"state":"indeterminate"}"#);
+    assert_eq!(
+      serde_json::from_str::<TaskProgressEvent>(&json).unwrap(),
+      indet
+    );
+
+    let cleared = TaskProgressEvent {
+      id: TaskId(7),
+      progress: None,
+    };
+    let json = serde_json::to_string(&cleared).unwrap();
+    assert_eq!(json, r#"{"id":7}"#);
+    assert_eq!(
+      serde_json::from_str::<TaskProgressEvent>(&json).unwrap(),
+      cleared
+    );
   }
 
   #[test]

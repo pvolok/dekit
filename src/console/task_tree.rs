@@ -24,6 +24,8 @@ pub struct Group {
   /// Starting, running, stopping, or waiting on deps.
   pub pending: usize,
   pub failed: usize,
+  /// Tasks under this group that signalled while unseen.
+  pub attention: usize,
   pub collapsed: bool,
   /// The folder's id, when it is one: it stays while it is empty.
   pub folder: Option<TaskId>,
@@ -38,6 +40,7 @@ impl Group {
       ready: 0,
       pending: 0,
       failed: 0,
+      attention: 0,
       collapsed,
       folder: None,
     }
@@ -66,12 +69,14 @@ impl Group {
     self.ready += usize::from(counts.ready);
     self.pending += usize::from(counts.pending);
     self.failed += usize::from(counts.failed);
+    self.attention += usize::from(counts.attention);
   }
 
   fn remove_counts(&mut self, counts: Counts) {
     self.ready -= usize::from(counts.ready);
     self.pending -= usize::from(counts.pending);
     self.failed -= usize::from(counts.failed);
+    self.attention -= usize::from(counts.attention);
   }
 }
 
@@ -81,6 +86,7 @@ struct Counts {
   ready: bool,
   pending: bool,
   failed: bool,
+  attention: bool,
 }
 
 impl Counts {
@@ -89,6 +95,7 @@ impl Counts {
       ready: task.ready(),
       pending: task.pending(),
       failed: task.failed(),
+      attention: task.attention,
     }
   }
 }
@@ -775,6 +782,8 @@ mod tests {
       live: false,
       spec: None,
       origin: None,
+      attention: false,
+      progress: None,
     }
   }
 

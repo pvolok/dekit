@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::console::{
   state::State,
   task_tree::{Group, Node},
   theme::{BlockStyle, Theme},
+  ui_tasks::progress_label,
 };
 use crate::kernel::task_path::TaskPath;
 use crate::term::{
@@ -49,7 +51,26 @@ pub fn render_term(
   let mut block = style.draw(grid, area);
   block.title(" Terminal ", style.title);
   let title = frame.title.as_ref();
-  if !title.is_empty() {
+  if let Some(progress) = frame.progress {
+    let (text, color) = progress_label(progress, &theme.tasks);
+    let pct_style = Style::default().bg(theme.block.bg.into()).fg(color.into());
+    // Reserve room for "• {text} " so a long process title cannot clip it.
+    let prog_w = text.len() as u16 + 3;
+    let title_budget = block.title_width().saturating_sub(prog_w);
+    if !title.is_empty() && title_budget >= 2 {
+      let max_title = title_budget - 1;
+      if title.width() <= max_title as usize {
+        block.title(title, style.dim).title(" ", style.dim);
+      } else {
+        let clipped = truncate_width(title, max_title - 1);
+        block.title(clipped, style.dim).title("… ", style.dim);
+      }
+    }
+    block
+      .title("\u{2022} ", style.dim)
+      .title(&text, pct_style)
+      .title(" ", style.dim);
+  } else if !title.is_empty() {
     block.title(title, style.dim).title(" ", style.dim);
   }
 
@@ -194,5 +215,139 @@ pub fn render_frame(
       grid.add_image(image.clone());
       grid.put_placement(shown);
     }
+  }
+}
+
+/// Prefix of `text` whose display width is at most `max_width` columns.
+fn truncate_width(text: &str, max_width: u16) -> &str {
+  let mut used = 0u16;
+  let mut end = 0usize;
+  for g in text.graphemes(true) {
+    let w = u16::from(crate::term::unicode::cluster_width(g).max(1));
+    if used + w > max_width {
+      break;
+    }
+    used += w;
+    end += g.len();
+  }
+  &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::console::{
+    app::RunnerId,
+    state::{ConfigStatus, Scope},
+    task_tree::TaskTree,
+    task_view::TaskView,
+  };
+  use crate::kernel::task::{TaskId, TaskKind, TaskState};
+  use crate::term::{Progress, Size};
+
+  #[test]
+  fn border_shows_dot_and_percent_after_title() {
+    let mut tree = TaskTree::new();
+    tree.add(
+      TaskView {
+        id: TaskId(1),
+        runner: RunnerId(1),
+        remote: TaskId(1),
+        label: None,
+        path: Arc::new(TaskPath::new("api").unwrap()),
+        kind: TaskKind::Service,
+        status: TaskState::Ready,
+        wanted: true,
+        live: true,
+        spec: None,
+        origin: None,
+        attention: false,
+        progress: None,
+      },
+      None,
+    );
+    let state = State {
+      scope: Scope::Term,
+      tasks: tree,
+      hide_keymap_window: true,
+      pending: Default::default(),
+      quitting: false,
+      header: Default::default(),
+      unsaved_hit: None,
+      hover: None,
+      toast: None,
+      config: ConfigStatus::default(),
+      drag: None,
+      copy: false,
+      all_projects: false,
+    };
+    let theme = Theme::dark();
+
+    let mut shown = Frame::empty(Size {
+      width: 38,
+      height: 4,
+    });
+    shown.title = Arc::from("build");
+    shown.progress = Some(Progress::Normal(75));
+
+    let mut grid = Grid::new(
+      Size {
+        width: 40,
+        height: 6,
+      },
+      0,
+    );
+    render_term(grid.area(), &mut grid, &state, Some(&shown), &theme);
+    let top = grid.row_text(0);
+    assert!(top.contains("Terminal build • 75%"), "{top}");
+    let pct_col = top.chars().take_while(|&c| c != '7').count() as u16;
+    assert!(
+      !grid
+        .style_at(Pos {
+          row: 0,
+          col: pct_col
+        })
+        .unwrap()
+        .blink()
+    );
+
+    shown.title = Arc::from("");
+    shown.progress = Some(Progress::Indeterminate);
+    let mut grid = Grid::new(
+      Size {
+        width: 40,
+        height: 6,
+      },
+      0,
+    );
+    render_term(grid.area(), &mut grid, &state, Some(&shown), &theme);
+    let top = grid.row_text(0);
+    assert!(top.contains("Terminal • 0%"), "{top}");
+    let pct_col = top.chars().take_while(|&c| c != '0').count() as u16;
+    assert!(
+      !grid
+        .style_at(Pos {
+          row: 0,
+          col: pct_col
+        })
+        .unwrap()
+        .blink()
+    );
+
+    // A very long title truncates with `…` so `• x%` remains visible.
+    shown.title = Arc::from("very-long-process-title-that-would-overflow");
+    shown.progress = Some(Progress::Normal(88));
+    let mut grid = Grid::new(
+      Size {
+        width: 32,
+        height: 6,
+      },
+      0,
+    );
+    render_term(grid.area(), &mut grid, &state, Some(&shown), &theme);
+    let top = grid.row_text(0);
+    assert!(top.contains("… • 88%"), "{top}");
   }
 }

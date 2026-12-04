@@ -971,6 +971,11 @@ pub(crate) fn rpc_task_info(task: &TaskInfo) -> RpcTaskInfo {
     state: task_state(task.state, task.reason, task.wanted, task.live),
     spec: None,
     origin: None,
+    progress: task
+      .vt
+      .as_ref()
+      .and_then(|vt| vt.load().progress)
+      .map(Into::into),
   }
 }
 

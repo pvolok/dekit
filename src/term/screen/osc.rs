@@ -1,9 +1,22 @@
 //! Operating system commands: title, colors, hyperlinks, clipboard,
 //! notifications.
 
+use std::sync::Arc;
+
 use crate::term::{color::Rgb, style::Link, vt::emit};
 
-use super::{Screen, VtEvent};
+use super::{NotifyUrgency, Progress, Screen, VtEvent};
+
+/// Cap on accumulated bytes of a chunked `OSC 99` notification.
+const MAX_NOTIFY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingNotify {
+  id: Option<String>,
+  title: String,
+  body: String,
+  urgency: NotifyUrgency,
+}
 
 impl Screen {
   pub(super) fn osc(&mut self, data: &[u8]) {
@@ -23,23 +36,22 @@ impl Screen {
       1 => (),
       4 => self.osc_palette(pt),
       // 5 (special colors), 6/106 (color mode) are not ours.
-      7 => self.cwd = Some(pt.to_string()),
+      7 => self.set_cwd(pt),
       8 => self.osc_hyperlink(pt),
-      9 => self.events.push(VtEvent::Notify {
-        title: String::new(),
-        body: pt.to_string(),
-      }),
+      9 => self.osc_9(pt),
       10 | 11 | 12 | 17 | 19 => self.osc_dynamic_color(code, pt),
       // Pointer shape: the client's business, nothing to keep.
       22 => (),
       52 => self.osc_clipboard(pt),
+      99 => self.osc_notify_99(pt),
       104 => self.reset_palette(pt),
       110 => self.dynamic_fg = None,
       111 => self.dynamic_bg = None,
       112 => self.dynamic_cursor = None,
-      // Shell integration marks.
+      // Shell integration marks (not forwarded: diffing paints do not track prompt rows).
       133 => (),
       777 => self.osc_notify_777(pt),
+      1337 => self.osc_1337(pt),
       // iTerm2 inline images and other proprietary commands.
       _ => log::debug!("Ignored OSC {code}"),
     }
@@ -47,7 +59,176 @@ impl Screen {
 
   fn set_title(&mut self, title: &str) {
     if self.title.as_ref() != title {
-      self.title = std::sync::Arc::from(title);
+      self.title = Arc::from(title);
+    }
+  }
+
+  fn set_cwd(&mut self, cwd: &str) {
+    if cwd.is_empty() {
+      self.cwd = None;
+    } else if self.cwd.as_deref() != Some(cwd) {
+      self.cwd = Some(Arc::from(cwd));
+    }
+  }
+
+  /// OSC 9: ConEmu / Windows Terminal subcommands (`9;4;...` progress,
+  /// `9;9;...` cwd, `9;1..=12` control commands) or iTerm2 / ConEmu
+  /// desktop notification (`9;<message>`).
+  fn osc_9(&mut self, pt: &str) {
+    let first = pt.split(';').next().unwrap_or("");
+    match first {
+      "4" => self.osc_progress(pt),
+      // ConEmu / Windows Terminal subcommands (sleep, msgbox, title, wait,
+      // macro, cwd, etc.): never desktop notifications.
+      "1" | "2" | "3" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" => (),
+      _ if !pt.is_empty() => {
+        self.events.push(VtEvent::Notify {
+          title: String::new(),
+          body: pt.to_string(),
+          urgency: NotifyUrgency::Normal,
+        });
+      }
+      _ => (),
+    }
+  }
+
+  /// OSC 9 ; 4 ; state [; progress]
+  fn osc_progress(&mut self, pt: &str) {
+    let mut parts = pt.split(';');
+    let _sub = parts.next(); // "4"
+    let state = parts.next().unwrap_or("0");
+    let value = parts.next().filter(|s| !s.is_empty()).and_then(|s| match s
+      .parse::<u32>()
+    {
+      Ok(v) => Some(v.min(100) as u8),
+      Err(err) if *err.kind() == std::num::IntErrorKind::PosOverflow => {
+        Some(100)
+      }
+      Err(_) => None,
+    });
+    let prev_value = match self.progress {
+      Some(Progress::Normal(v)) => Some(v),
+      Some(Progress::Error(v)) | Some(Progress::Paused(v)) => v,
+      Some(Progress::Indeterminate) | None => None,
+    };
+    self.progress = match state {
+      "0" => None,
+      "1" => Some(Progress::Normal(value.unwrap_or(0))),
+      "2" => Some(Progress::Error(value.or(prev_value))),
+      "3" => Some(Progress::Indeterminate),
+      "4" => Some(Progress::Paused(value.or(prev_value))),
+      _ => return,
+    };
+  }
+
+  /// OSC 99 ; metadata ; payload (kitty desktop notification protocol).
+  fn osc_notify_99(&mut self, pt: &str) {
+    let (meta, payload) = match pt.split_once(';') {
+      Some(split) => split,
+      None => (pt, ""),
+    };
+    let mut id: Option<&str> = None;
+    let mut done = true;
+    let mut part = "title";
+    let mut base64_encoded = false;
+    let mut urgency: Option<NotifyUrgency> = None;
+
+    for kv in meta.split(':') {
+      let Some((k, v)) = kv.split_once('=') else {
+        continue;
+      };
+      match k {
+        "i" => id = Some(v),
+        "d" => done = v != "0",
+        "p" => part = v,
+        "e" => base64_encoded = v == "1",
+        "u" => {
+          urgency = match v {
+            "0" => Some(NotifyUrgency::Low),
+            "1" => Some(NotifyUrgency::Normal),
+            "2" => Some(NotifyUrgency::Critical),
+            _ => None,
+          };
+        }
+        _ => (),
+      }
+    }
+
+    if part == "?" {
+      let mut reply = Vec::new();
+      reply.extend_from_slice(b"\x1b]99;");
+      if let Some(id) = id
+        && !id.is_empty()
+        && id.bytes().all(|b| {
+          b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'.')
+        })
+      {
+        reply.extend_from_slice(b"i=");
+        reply.extend_from_slice(id.as_bytes());
+        reply.push(b':');
+      }
+      reply.extend_from_slice(b"p=?;p=title,body,?:e=0,1:u=0,1,2\x1b\\");
+      self.events.push(VtEvent::Reply(reply));
+      return;
+    }
+
+    if matches!(part, "close" | "alive") {
+      return;
+    }
+
+    let decoded = if base64_encoded {
+      use base64::Engine as _;
+      let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload)
+      else {
+        return;
+      };
+      std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+      std::borrow::Cow::Borrowed(payload)
+    };
+
+    let mut pending = match self.pending_notify.take() {
+      Some(existing) if existing.id.as_deref() == id => existing,
+      _ => PendingNotify {
+        id: id.map(str::to_string),
+        title: String::new(),
+        body: String::new(),
+        urgency: NotifyUrgency::Normal,
+      },
+    };
+    if let Some(u) = urgency {
+      pending.urgency = u;
+    }
+    let remaining =
+      MAX_NOTIFY_BYTES.saturating_sub(pending.title.len() + pending.body.len());
+    if remaining > 0 {
+      let text = truncate_utf8(&decoded, remaining);
+      match part {
+        "title" => pending.title.push_str(text),
+        "body" => pending.body.push_str(text),
+        _ => (),
+      }
+    }
+
+    if done {
+      if !pending.title.is_empty() || !pending.body.is_empty() {
+        self.events.push(VtEvent::Notify {
+          title: pending.title,
+          body: pending.body,
+          urgency: pending.urgency,
+        });
+      }
+    } else {
+      self.pending_notify = Some(pending);
+    }
+  }
+
+  /// OSC 1337 (iTerm2): RequestAttention.
+  fn osc_1337(&mut self, pt: &str) {
+    if let Some(val) = pt.strip_prefix("RequestAttention=")
+      && !val.is_empty()
+    {
+      self.events.push(VtEvent::Attention(val.to_string()));
     }
   }
 
@@ -157,8 +338,25 @@ impl Screen {
     }
     let title = parts.next().unwrap_or("").to_string();
     let body = parts.next().unwrap_or("").to_string();
-    self.events.push(VtEvent::Notify { title, body });
+    if !title.is_empty() || !body.is_empty() {
+      self.events.push(VtEvent::Notify {
+        title,
+        body,
+        urgency: NotifyUrgency::Normal,
+      });
+    }
   }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+  if s.len() <= max_bytes {
+    return s;
+  }
+  let mut end = max_bytes;
+  while end > 0 && !s.is_char_boundary(end) {
+    end -= 1;
+  }
+  &s[..end]
 }
 
 /// `rgb:rr/gg/bb`, `rgb:rrrr/gggg/bbbb`, or `#rrggbb`.

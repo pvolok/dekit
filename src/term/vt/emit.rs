@@ -454,6 +454,141 @@ pub fn osc_title(out: &mut Vec<u8>, title: &str) {
   out.push(0x07);
 }
 
+/// OSC 7: report the current working directory URI.
+pub fn osc_cwd(out: &mut Vec<u8>, cwd: &str) {
+  out.extend_from_slice(b"\x1b]7;");
+  push_osc_safe(out, cwd, false);
+  out.extend_from_slice(b"\x1b\\");
+}
+
+/// OSC 9;4: ConEmu / Windows Terminal progress indicator.
+pub fn osc_progress(
+  out: &mut Vec<u8>,
+  progress: Option<crate::term::Progress>,
+) {
+  use crate::term::Progress;
+  out.extend_from_slice(b"\x1b]9;4;");
+  match progress {
+    None => out.push(b'0'),
+    Some(Progress::Normal(v)) => {
+      out.extend_from_slice(format!("1;{}", v.min(100)).as_bytes());
+    }
+    Some(Progress::Error(Some(v))) => {
+      out.extend_from_slice(format!("2;{}", v.min(100)).as_bytes());
+    }
+    Some(Progress::Error(None)) => out.push(b'2'),
+    Some(Progress::Indeterminate) => out.push(b'3'),
+    Some(Progress::Paused(Some(v))) => {
+      out.extend_from_slice(format!("4;{}", v.min(100)).as_bytes());
+    }
+    Some(Progress::Paused(None)) => out.push(b'4'),
+  }
+  out.extend_from_slice(b"\x1b\\");
+}
+
+/// OSC 1337;RequestAttention=<value> (iTerm2 / WezTerm).
+pub fn osc_request_attention(out: &mut Vec<u8>, value: &str) {
+  out.extend_from_slice(b"\x1b]1337;RequestAttention=");
+  push_osc_safe(out, value, false);
+  out.extend_from_slice(b"\x1b\\");
+}
+
+/// OSC 9: iTerm2 / ConEmu desktop notification.
+pub fn osc9_notify(out: &mut Vec<u8>, title: &str, body: &str) {
+  let mut msg = String::new();
+  if !title.is_empty() && !body.is_empty() {
+    msg.push_str(title);
+    msg.push_str(": ");
+    msg.push_str(body);
+  } else if !title.is_empty() {
+    msg.push_str(title);
+  } else if !body.is_empty() {
+    msg.push_str(body);
+  } else {
+    return;
+  }
+  out.extend_from_slice(b"\x1b]9;");
+  // Avoid accidentally emitting a ConEmu/Windows Terminal numeric
+  // subcommand (e.g. `9;2;...`, `9;4;...`, `9;9;...`).
+  let first = msg.split(';').next().unwrap_or("");
+  if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
+    out.push(b' ');
+  }
+  push_osc_safe(out, &msg, false);
+  out.extend_from_slice(b"\x1b\\");
+}
+
+/// OSC 777: urxvt / VTE / WezTerm / Foot / Ghostty desktop notification.
+pub fn osc777_notify(out: &mut Vec<u8>, title: &str, body: &str) {
+  if title.is_empty() && body.is_empty() {
+    return;
+  }
+  out.extend_from_slice(b"\x1b]777;notify;");
+  push_osc_safe(out, title, true);
+  out.push(b';');
+  push_osc_safe(out, body, false);
+  out.extend_from_slice(b"\x1b\\");
+}
+
+/// OSC 99: kitty desktop notification protocol (base64-encoded payload).
+pub fn osc99_notify(
+  out: &mut Vec<u8>,
+  title: &str,
+  body: &str,
+  urgency: crate::term::NotifyUrgency,
+) {
+  use crate::term::NotifyUrgency;
+  if title.is_empty() && body.is_empty() {
+    return;
+  }
+  let urgency_param = match urgency {
+    NotifyUrgency::Low => ":u=0",
+    NotifyUrgency::Normal => "",
+    NotifyUrgency::Critical => ":u=2",
+  };
+  let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+  if !title.is_empty() && !body.is_empty() {
+    out.extend_from_slice(b"\x1b]99;d=0:p=title:e=1");
+    out.extend_from_slice(urgency_param.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(enc(title).as_bytes());
+    out.extend_from_slice(b"\x1b\\\x1b]99;d=1:p=body:e=1;");
+    out.extend_from_slice(enc(body).as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+  } else if !title.is_empty() {
+    out.extend_from_slice(b"\x1b]99;d=1:p=title:e=1");
+    out.extend_from_slice(urgency_param.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(enc(title).as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+  } else {
+    out.extend_from_slice(b"\x1b]99;d=1:p=body:e=1");
+    out.extend_from_slice(urgency_param.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(enc(body).as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+  }
+}
+
+/// Appends text safe inside an OSC payload, stripping C0/C1/DEL control
+/// characters and optionally replacing `;` when it separates fields.
+fn push_osc_safe(out: &mut Vec<u8>, text: &str, replace_semicolon: bool) {
+  let mut buf = [0u8; 4];
+  for c in text.chars() {
+    if (c as u32) < 0x20 || c == '\x7f' || ('\u{80}'..'\u{a0}').contains(&c) {
+      if matches!(c, '\n' | '\r' | '\t') {
+        out.push(b' ');
+      }
+      continue;
+    }
+    if replace_semicolon && c == ';' {
+      out.push(b' ');
+      continue;
+    }
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+  }
+}
+
 /// OSC 52: copy text to the clipboard through the outer terminal.
 pub fn osc52_copy(out: &mut Vec<u8>, text: &str) {
   out.extend_from_slice(b"\x1b]52;;");

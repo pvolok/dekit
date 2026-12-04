@@ -91,6 +91,8 @@ pub struct Frame {
   pub cursor: Option<Pos>,
   pub cursor_style: CursorStyle,
   pub title: Arc<str>,
+  pub cwd: Option<Arc<str>>,
+  pub progress: Option<super::Progress>,
   /// The images placements refer to.
   pub images: Arc<ImageTable>,
   /// Image placements in view, in view coordinates.
@@ -111,6 +113,8 @@ impl Frame {
       cursor: grid.cursor_pos,
       cursor_style: grid.cursor_style,
       title: Arc::from(""),
+      cwd: None,
+      progress: None,
       images: grid.image_table().clone(),
       placements,
       mouse: Default::default(),

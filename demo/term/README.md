@@ -12,6 +12,7 @@ with `python3 demo/term/<name>.py`.
 | `term/images` | Kitty graphics, one section per key press: direct display in three formats, placements (scale, crop, offsets, z-index), scrolling with text and back from history, Unicode placeholders, animation, deletions, queries with replies, chunked transfer. |
 | `term/sixel` | A sixel color wheel decoded by dekit, and the DA1 answer. |
 | `term/modes` | Mouse (cell and pixel), focus, bracketed paste, kitty keyboard events with modifiers and releases, cursor shapes, reverse video flash, OSC 10/11 colors, bell, OSC 52 clipboard, notifications, titles, alt scroll, in-band resize, synchronized output. F-keys drive it; q quits. |
+| `term/activity` | OSC 9;4 progress states (ramp, error, indeterminate, paused, clear), immediate and 3s-delayed bell / OSC 9, 777, 99 notifications / OSC 1337 RequestAttention (switch away to test sidebar `!` and progress), OSC 7 CWD, OSC 2 title. |
 | `term/queries` | Every query a program may send and dekit's reply. |
 | `term/regions` | Scroll regions, left/right margins, IL/DL/ICH/DCH/ECH, DECIC/DECDC, REP, tab stops, DECALN, DEC line drawing, autowrap off, insert mode. |
 | `term/sync` | A 30 fps full-screen repaint; `s` toggles `?2026` wrapping. |

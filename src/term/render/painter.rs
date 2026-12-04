@@ -67,6 +67,7 @@ impl Painter {
     emit::dec_set(out, emit::DecMode::ShowCursor);
     emit::cursor_style(out, CursorStyle::Default, caps.cursor_reset);
     emit::osc_link(out, None);
+    emit::osc_progress(out, None);
     if caps.kitty.graphics.is_some() {
       emit::kitty_graphics(out, "a=d,d=A,q=2", b"");
     }

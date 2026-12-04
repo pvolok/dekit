@@ -4310,7 +4310,11 @@ async fn listen(pc: &TaskContext) -> UnboundedReceiver<Heard> {
           let path = path.map_or(String::new(), |p| p.to_string());
           Heard::Moved(from, path, after)
         }
-        TaskNotify::StateChanged(_) | TaskNotify::Changed { .. } => continue,
+        TaskNotify::StateChanged(_)
+        | TaskNotify::Changed { .. }
+        | TaskNotify::Bell
+        | TaskNotify::Notify { .. }
+        | TaskNotify::Progress(_) => continue,
       };
       if tx.send(heard).is_err() {
         break;

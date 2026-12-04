@@ -21,10 +21,14 @@ use crate::{
     task_path::TaskPath,
   },
   protocol::{
-    Bye, CtlMsg, RpcError, codes, ok_result,
+    Bye, CtlMsg, RpcError, codes,
+    ctl::NotifyEvent,
+    ok_result,
     rpc::{
-      EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_REMOVED,
-      EVENT_TASKS, RpcFolder, RpcListed, TaskRemovedEvent, WatchTasksEvent,
+      EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_BELL,
+      EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS, EVENT_TASK_REMOVED, EVENT_TASKS,
+      RpcFolder, RpcListed, TaskBellEvent, TaskNotifyEvent, TaskProgressEvent,
+      TaskRemovedEvent, WatchTasksEvent,
     },
   },
   target::Target,
@@ -349,6 +353,9 @@ async fn notify_event(
     TaskNotify::StateChanged(_)
     | TaskNotify::Changed { .. }
     | TaskNotify::Moved { .. }
+    | TaskNotify::Bell
+    | TaskNotify::Notify { .. }
+    | TaskNotify::Progress(_)
       if !watch.known.contains(&from) =>
     {
       None
@@ -368,5 +375,30 @@ async fn notify_event(
       }
       Some(event(EVENT_TASK_REMOVED, &TaskRemovedEvent { id: from }))
     }
+    TaskNotify::Bell => {
+      Some(event(EVENT_TASK_BELL, &TaskBellEvent { id: from }))
+    }
+    TaskNotify::Notify {
+      title,
+      body,
+      urgency,
+    } => Some(event(
+      EVENT_TASK_NOTIFY,
+      &TaskNotifyEvent {
+        id: from,
+        notify: NotifyEvent {
+          title,
+          body,
+          urgency: urgency.into(),
+        },
+      },
+    )),
+    TaskNotify::Progress(progress) => Some(event(
+      EVENT_TASK_PROGRESS,
+      &TaskProgressEvent {
+        id: from,
+        progress: progress.map(Into::into),
+      },
+    )),
   }
 }

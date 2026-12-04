@@ -30,5 +30,5 @@ pub use grid::Grid;
 pub use modes::{MouseProtocolEncoding, MouseProtocolMode};
 pub use palette::Palette;
 pub use render::Painter;
-pub use screen::{Screen, VtEvent};
+pub use screen::{NotifyUrgency, Progress, Screen, VtEvent};
 pub use style::Style;

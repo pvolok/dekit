@@ -19,8 +19,8 @@ use crate::{
   },
   task::logger::LogMsg,
   term::{
-    Color, Frame, Geometry, MouseProtocolMode, Screen, ScreenHandle, Size,
-    TermEvent, VtEvent, Winsize,
+    Color, Frame, Geometry, MouseProtocolMode, NotifyUrgency, Progress, Screen,
+    ScreenHandle, Size, TermEvent, VtEvent, Winsize,
     cell::{Cell, CellText},
     common::CursorStyle,
     frame::FrameColors,
@@ -165,6 +165,12 @@ pub enum ScreenNotify {
   /// The screen changed; paint it.
   Render,
   Bell,
+  Notify {
+    title: String,
+    body: String,
+    urgency: NotifyUrgency,
+  },
+  Attention(String),
   /// Copy mode began (`Some`, draw this surface instead) or ended.
   CopyPresent {
     handle: Option<ScreenHandle>,
@@ -182,6 +188,13 @@ pub enum TaskScreenEffect {
   Resize(Winsize),
   Key(Key),
   Paste(String),
+  Bell,
+  Notify {
+    title: String,
+    body: String,
+    urgency: NotifyUrgency,
+  },
+  Progress(Option<Progress>),
 }
 
 impl TaskScreen {
@@ -254,6 +267,18 @@ impl TaskScreen {
     self.screen.reset_with(scrollback_len);
     self.wheel_lines = wheel_lines.max(1);
     self.publish();
+  }
+
+  /// Clears any active OSC 9;4 progress indicator and notifies observers
+  /// if it changed. Returns `true` when progress was active.
+  pub fn clear_progress(&mut self) -> bool {
+    if self.screen.progress().is_some() {
+      self.screen.clear_progress();
+      self.render();
+      true
+    } else {
+      false
+    }
   }
 
   fn publish(&mut self) {
@@ -344,27 +369,51 @@ impl TaskScreen {
     bytes: &[u8],
     effects: &mut Vec<TaskScreenEffect>,
   ) {
+    let prev_progress = self.screen.progress();
     if self.pipe_output {
       let shown = lf_to_crlf(bytes, &mut self.after_cr);
       self.guarded("processing output", |screen| screen.process(&shown));
     } else {
       self.guarded("processing output", |screen| screen.process(bytes));
     }
+    let next_progress = self.screen.progress();
+    if next_progress != prev_progress {
+      effects.push(TaskScreenEffect::Progress(next_progress));
+    }
     self.screen.take_events(&mut self.events_buf);
     for event in std::mem::take(&mut self.events_buf) {
       match event {
-        VtEvent::Bell => self.broadcast(|| ScreenNotify::Bell),
+        VtEvent::Bell => {
+          self.broadcast(|| ScreenNotify::Bell);
+          effects.push(TaskScreenEffect::Bell);
+        }
         VtEvent::Reply(bytes) => effects.push(TaskScreenEffect::Write(bytes)),
         // The program put text on the clipboard: the attached clients
         // own the user's clipboard.
         VtEvent::SetClipboard(text) => {
           self.broadcast(|| ScreenNotify::Yank { text: text.clone() });
         }
-        VtEvent::Notify { title, body } => {
-          log::debug!(
-            "notification from task {}: {title} {body}",
-            self.task_id.0
-          );
+        VtEvent::Notify {
+          title,
+          body,
+          urgency,
+        } => {
+          self.broadcast(|| ScreenNotify::Notify {
+            title: title.clone(),
+            body: body.clone(),
+            urgency,
+          });
+          effects.push(TaskScreenEffect::Notify {
+            title,
+            body,
+            urgency,
+          });
+        }
+        VtEvent::Attention(value) => {
+          self.broadcast(|| ScreenNotify::Attention(value.clone()));
+          if value != "no" {
+            effects.push(TaskScreenEffect::Bell);
+          }
         }
       }
     }
@@ -804,6 +853,8 @@ impl TaskScreen {
       cursor,
       cursor_style: CursorStyle::Default,
       title: Arc::from(""),
+      cwd: None,
+      progress: None,
       images: images.table(),
       placements,
       mouse: Default::default(),
@@ -984,6 +1035,8 @@ mod tests {
         Ok(ScreenNotify::Attached) => out.push("attached"),
         Ok(ScreenNotify::Render) => out.push("render"),
         Ok(ScreenNotify::Bell) => out.push("bell"),
+        Ok(ScreenNotify::Notify { .. }) => out.push("notify"),
+        Ok(ScreenNotify::Attention(_)) => out.push("attention"),
         Ok(ScreenNotify::CopyPresent { .. }) => out.push("copy"),
         Ok(ScreenNotify::Yank { .. }) => out.push("yank"),
         Ok(ScreenNotify::Detached) => out.push("detached"),

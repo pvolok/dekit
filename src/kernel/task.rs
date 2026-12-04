@@ -341,6 +341,16 @@ pub enum TaskNotify {
     path: Option<TaskPath>,
     after: Option<TaskId>,
   },
+  /// The task's terminal signalled (bell or attention request).
+  Bell,
+  /// The task's terminal sent a desktop notification.
+  Notify {
+    title: String,
+    body: String,
+    urgency: crate::term::NotifyUrgency,
+  },
+  /// The task's OSC 9;4 progress changed (`None` when cleared).
+  Progress(Option<crate::term::Progress>),
 }
 
 impl fmt::Debug for TaskNotify {
@@ -362,6 +372,11 @@ impl fmt::Debug for TaskNotify {
       TaskNotify::Moved { path, after } => {
         write!(f, "Moved({:?}, {:?})", path, after)
       }
+      TaskNotify::Bell => write!(f, "Bell"),
+      TaskNotify::Notify { title, body, .. } => {
+        write!(f, "Notify({:?}, {:?})", title, body)
+      }
+      TaskNotify::Progress(progress) => write!(f, "Progress({:?})", progress),
     }
   }
 }

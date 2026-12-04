@@ -69,6 +69,8 @@ pub struct TaskListTheme {
   pub done: Rgb,
   /// FAILED, DOWN (code or signal), NOT READY, BLOCKED.
   pub failed: Rgb,
+  /// A task (or collapsed group) that signalled while unseen.
+  pub attention: Rgb,
 }
 
 impl Theme {
@@ -140,6 +142,7 @@ impl Theme {
         down: Rgb(0xa3, 0xac, 0xb8),
         done: Rgb(0x79, 0xc0, 0xff),
         failed: Rgb(0xff, 0xa1, 0x98),
+        attention: Rgb(0xf0, 0x88, 0x3e),
       },
     }
   }
@@ -201,6 +204,7 @@ impl Theme {
         down: Rgb(0x59, 0x63, 0x6e),
         done: Rgb(0x09, 0x69, 0xda),
         failed: Rgb(0xd1, 0x24, 0x2f),
+        attention: Rgb(0xbc, 0x4c, 0x00),
       },
     }
   }

@@ -91,6 +91,18 @@ fn print_acted(
 
 const TASKS: (&str, &str) = ("task", "tasks");
 
+fn format_task_line(t: &crate::protocol::RpcTaskInfo) -> String {
+  match t.progress {
+    Some(p) => format!(
+      "{}\t{}\t{}%",
+      t.path,
+      human_state(&t.state),
+      p.value.unwrap_or(0).min(100)
+    ),
+    None => format!("{}\t{}", t.path, human_state(&t.state)),
+  }
+}
+
 fn print_task_list(
   result: serde_json::Value,
   json: bool,
@@ -102,7 +114,7 @@ fn print_task_list(
     println!("No tasks.");
   } else {
     for t in &list.tasks {
-      println!("{}\t{}", t.path, human_state(&t.state));
+      println!("{}", format_task_line(t));
     }
   }
   Ok(())
@@ -1802,4 +1814,53 @@ fn map_js_error<T>(
   scope: &str,
 ) -> anyhow::Result<T> {
   result.catch(ctx).map_err(|err| anyhow!("{scope}:\n{err}"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::format_task_line;
+  use crate::kernel::task::TaskId;
+  use crate::protocol::{
+    RpcState, RpcTaskInfo,
+    rpc::{RpcProgress, RpcProgressState},
+  };
+
+  fn sample_task(progress: Option<RpcProgress>) -> RpcTaskInfo {
+    RpcTaskInfo {
+      id: TaskId(1),
+      path: "build".to_string(),
+      label: None,
+      kind: Some("job".to_string()),
+      state: RpcState {
+        state: "running".to_string(),
+        exit_code: None,
+        signal: None,
+        reason: None,
+        wanted: true,
+        live: true,
+      },
+      spec: None,
+      origin: None,
+      progress,
+    }
+  }
+
+  #[test]
+  fn ls_line_includes_progress_percent_when_set() {
+    assert_eq!(format_task_line(&sample_task(None)), "build\trunning");
+    assert_eq!(
+      format_task_line(&sample_task(Some(RpcProgress {
+        state: RpcProgressState::Normal,
+        value: Some(42),
+      }))),
+      "build\trunning\t42%"
+    );
+    assert_eq!(
+      format_task_line(&sample_task(Some(RpcProgress {
+        state: RpcProgressState::Indeterminate,
+        value: None,
+      }))),
+      "build\trunning\t0%"
+    );
+  }
 }

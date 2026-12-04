@@ -19,9 +19,36 @@ use crate::term::modes::{KITTY_ALL_FLAGS, KITTY_TEXT};
 use crate::{
   error::ResultLogger,
   term::{
-    CursorStyle, Geometry, Rgb, Size, TermEvent, color::ColorDepth, vt::emit,
+    CursorStyle, Geometry, NotifyUrgency, Rgb, Size, TermEvent,
+    color::ColorDepth, vt::emit,
   },
 };
+
+/// Which OSC sequence this client's outer terminal uses for desktop
+/// notifications, decided once from the startup probe and environment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotifyProtocol {
+  Osc99,
+  #[default]
+  Osc777,
+  Osc9,
+}
+
+impl NotifyProtocol {
+  pub fn emit(
+    self,
+    out: &mut Vec<u8>,
+    title: &str,
+    body: &str,
+    urgency: NotifyUrgency,
+  ) {
+    match self {
+      NotifyProtocol::Osc99 => emit::osc99_notify(out, title, body, urgency),
+      NotifyProtocol::Osc777 => emit::osc777_notify(out, title, body),
+      NotifyProtocol::Osc9 => emit::osc9_notify(out, title, body),
+    }
+  }
+}
 
 use self::{
   input::EventDecoder,
@@ -67,6 +94,10 @@ pub struct TermDriver {
   keyboard: KeyboardMode,
   probe: Probe,
   caps: TermCaps,
+  notify: NotifyProtocol,
+  /// Whether to emit `OSC 9;4;0` on drop so an abrupt detach/exit cannot
+  /// leave a stale progress indicator on the outer terminal.
+  clear_progress_on_drop: bool,
   /// The size of a cell in pixels: from the probe, then from each resize
   /// whose winsize says, since a zoom changes it with the window.
   cell_pixels: Option<(u16, u16)>,
@@ -93,6 +124,8 @@ struct Probe {
   background: Option<Rgb>,
   /// DECRQSS's answer for DECSCUSR: the cursor style dekit started in.
   cursor_style: Option<u8>,
+  /// OSC 99 capability query was answered.
+  kitty_notify: bool,
 }
 
 impl TermDriver {
@@ -301,6 +334,8 @@ impl TermDriver {
       probe: Probe::default(),
       probe_finished: false,
       caps: TermCaps::default(),
+      notify: NotifyProtocol::default(),
+      clear_progress_on_drop: false,
       cell_pixels: None,
     })
   }
@@ -309,6 +344,17 @@ impl TermDriver {
   /// answers arrived through `input`); the assumed defaults before.
   pub fn caps(&self) -> &TermCaps {
     &self.caps
+  }
+
+  /// How to emit desktop notifications for this terminal.
+  pub fn notify_protocol(&self) -> NotifyProtocol {
+    self.notify
+  }
+
+  /// Records whether the outer terminal currently has an active `OSC 9;4`
+  /// progress indicator so `Drop` clears it on an abrupt exit.
+  pub fn set_clear_progress_on_drop(&mut self, clear: bool) {
+    self.clear_progress_on_drop = clear;
   }
 
   /// The terminal's size, and the size of a cell in pixels when it said:
@@ -416,6 +462,9 @@ impl TermDriver {
       InternalTermEvent::BackgroundColor(rgb) => {
         self.probe.background = Some(*rgb);
       }
+      InternalTermEvent::KittyNotifyReply => {
+        self.probe.kitty_notify = true;
+      }
       _ => return Ok(false),
     }
     Ok(true)
@@ -450,7 +499,9 @@ impl TermDriver {
     let cell_pixels =
       cell_pixels.or_else(|| winsize.as_ref().and_then(cell_pixels_of));
     self.cell_pixels = cell_pixels;
-    self.caps = caps_from_probe(&self.probe, &Env::read());
+    let env = Env::read();
+    self.caps = caps_from_probe(&self.probe, &env);
+    self.notify = notify_from_probe(&self.probe, &env);
 
     let mut seq = Vec::new();
     if self.probe.kitty_keyboard {
@@ -514,7 +565,8 @@ impl TermDriver {
       | InternalTermEvent::ModeReport { .. }
       | InternalTermEvent::GraphicsReply(_)
       | InternalTermEvent::DcsReply(_)
-      | InternalTermEvent::BackgroundColor(_) => (),
+      | InternalTermEvent::BackgroundColor(_)
+      | InternalTermEvent::KittyNotifyReply => (),
     };
     Ok(None)
   }
@@ -675,6 +727,8 @@ fn write_probes(seq: &mut Vec<u8>) {
     // itself when it knows the pane's color; otherwise nothing comes and
     // `COLORFGBG` decides.
     seq.extend_from_slice(b"\x1b]11;?\x07");
+    // Kitty notification protocol capability query.
+    seq.extend_from_slice(b"\x1b]99;i=dekit:p=?;\x1b\\");
   }
   seq.extend_from_slice(emit::DA1_QUERY.as_bytes());
 }
@@ -687,6 +741,10 @@ struct Env {
   /// `fg;bg` (or `fg;default;bg`) in ANSI color numbers, set by rxvt,
   /// Konsole, and a few others.
   colorfgbg: String,
+  /// `WT_SESSION` is set by Windows Terminal.
+  wt_session: bool,
+  /// `ConEmuANSI` is set by ConEmu.
+  conemu_ansi: bool,
 }
 
 impl Env {
@@ -696,6 +754,8 @@ impl Env {
       term_program: std::env::var("TERM_PROGRAM").unwrap_or_default(),
       colorterm: std::env::var("COLORTERM").unwrap_or_default(),
       colorfgbg: std::env::var("COLORFGBG").unwrap_or_default(),
+      wt_session: std::env::var_os("WT_SESSION").is_some(),
+      conemu_ansi: std::env::var_os("ConEmuANSI").is_some(),
     }
   }
 }
@@ -743,6 +803,31 @@ fn size_of(ws: &rustix::termios::Winsize) -> Size {
 fn cell_pixels_of(ws: &rustix::termios::Winsize) -> Option<(u16, u16)> {
   (ws.ws_xpixel > 0 && ws.ws_ypixel > 0 && ws.ws_col > 0 && ws.ws_row > 0)
     .then(|| (ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row))
+}
+
+fn notify_from_probe(probe: &Probe, env: &Env) -> NotifyProtocol {
+  if probe.kitty_notify {
+    return NotifyProtocol::Osc99;
+  }
+  let name = probe
+    .terminal
+    .as_deref()
+    .unwrap_or(&env.term_program)
+    .to_ascii_lowercase();
+  let is = |needle: &str| name.contains(needle);
+  if is("kitty") {
+    NotifyProtocol::Osc99
+  } else if env.wt_session
+    || env.conemu_ansi
+    || is("iterm")
+    || is("windows terminal")
+    || is("mintty")
+    || is("conemu")
+  {
+    NotifyProtocol::Osc9
+  } else {
+    NotifyProtocol::Osc777
+  }
 }
 
 fn caps_from_probe(probe: &Probe, env: &Env) -> TermCaps {
@@ -868,9 +953,12 @@ impl Drop for TermDriver {
         emit::dec_reset(&mut seq, emit::DecMode::Win32Input)
       }
     }
-    // Images the runner placed on this screen go with it.
+    // Images and progress the runner placed on this screen go with it.
     if self.caps.kitty.graphics.is_some() {
       emit::kitty_graphics(&mut seq, "a=d,d=A,q=2", b"");
+    }
+    if self.clear_progress_on_drop {
+      emit::osc_progress(&mut seq, None);
     }
 
     emit::dec_reset(&mut seq, emit::DecMode::FocusEvents);
@@ -923,6 +1011,8 @@ mod tests {
       term_program: program.to_string(),
       colorterm: String::new(),
       colorfgbg: String::new(),
+      wt_session: false,
+      conemu_ansi: false,
     }
   }
 
@@ -940,6 +1030,7 @@ mod tests {
       terminal: Some("kitty(0.40.0)".to_string()),
       background: Some(Rgb(0xff, 0xff, 0xff)),
       cursor_style: Some(6),
+      kitty_notify: true,
     };
     let caps = caps_from_probe(&probe, &env("xterm-kitty", ""));
     assert_eq!(
@@ -1051,5 +1142,64 @@ mod tests {
     let mut seq = Vec::new();
     write_probes(&mut seq);
     assert!(seq.ends_with(emit::DA1_QUERY.as_bytes()));
+  }
+
+  #[test]
+  fn notify_protocol_follows_probe_and_terminal() {
+    let probed = Probe {
+      kitty_notify: true,
+      ..Probe::default()
+    };
+    assert_eq!(
+      notify_from_probe(&probed, &env("xterm-256color", "")),
+      NotifyProtocol::Osc99
+    );
+
+    let iterm = Probe {
+      terminal: Some("iTerm2 3.5.11".to_string()),
+      ..Probe::default()
+    };
+    assert_eq!(
+      notify_from_probe(&iterm, &env("xterm-256color", "")),
+      NotifyProtocol::Osc9
+    );
+
+    let silent = Probe::default();
+    assert_eq!(
+      notify_from_probe(&silent, &env("xterm-256color", "WezTerm")),
+      NotifyProtocol::Osc777
+    );
+    assert_eq!(
+      notify_from_probe(&silent, &env("xterm-256color", "iTerm.app")),
+      NotifyProtocol::Osc9
+    );
+    assert_eq!(
+      notify_from_probe(
+        &silent,
+        &Env {
+          wt_session: true,
+          ..env("xterm-256color", "")
+        }
+      ),
+      NotifyProtocol::Osc9
+    );
+    assert_eq!(
+      notify_from_probe(
+        &silent,
+        &Env {
+          conemu_ansi: true,
+          ..env("xterm-256color", "")
+        }
+      ),
+      NotifyProtocol::Osc9
+    );
+
+    // Input decoder recognizes OSC 99 capability replies.
+    let mut decoder = EventDecoder::new();
+    let mut events = Vec::new();
+    decoder.feed(b"\x1b]99;i=dekit:p=?;p=title,body\x1b\\", |e| {
+      events.push(e)
+    });
+    assert_eq!(events, vec![InternalTermEvent::KittyNotifyReply]);
   }
 }

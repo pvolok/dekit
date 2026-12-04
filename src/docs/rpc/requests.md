@@ -172,6 +172,9 @@ changes it.
 - `task {..task-info, after?}`: a selected task, new or as it is now, listed right after `after`: the client adds it, or updates it and moves it there.
 - `folder {id, path, after?, collapsed?}`: a folder, with the default `**`, new or listed elsewhere now; `collapsed` is how a new one starts out.
 - `task-removed {id}`: the task or folder is gone.
+- `task-bell {id}`: a selected task's terminal signalled (bell or attention request).
+- `task-notify {id, title?, body?, urgency?}`: a selected task's terminal sent a desktop notification (`urgency`: `low`, `normal`, or `critical`, omitted when `normal`).
+- `task-progress {id, state?, value?}`: a selected task's OSC 9;4 progress indicator changed (`state`: `normal`, `error`, `indeterminate`, or `paused`; `value`: `0..=100`; `state` absent when cleared).
 - `config-changed {}`: a file the runner's config is read from changed, or what it last took in of it did (a reload, a write-back): a dry `reload` may answer otherwise now.
 
 `after` is in the order of the whole list: with a target other than

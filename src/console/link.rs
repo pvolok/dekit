@@ -16,9 +16,10 @@ use crate::protocol::{
   client_handshake_with, codes,
   ctl::Hello,
   rpc::{
-    EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_REMOVED,
-    EVENT_TASKS, FEATURE_WATCH, RpcFolder, RpcListed, TaskRemovedEvent,
-    WatchTasksEvent,
+    EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_BELL,
+    EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS, EVENT_TASK_REMOVED, EVENT_TASKS,
+    FEATURE_WATCH, RpcFolder, RpcListed, TaskBellEvent, TaskNotifyEvent,
+    TaskProgressEvent, TaskRemovedEvent, WatchTasksEvent,
   },
 };
 use crate::runner::RunnerSpec;
@@ -224,6 +225,12 @@ pub enum RunnerEvent {
   Removed(TaskId),
   /// What the runner's config is read from changed.
   ConfigChanged,
+  /// A task's terminal signalled (bell or attention request).
+  Bell(TaskId),
+  /// A task's terminal sent a desktop notification.
+  Notify(TaskNotifyEvent),
+  /// A task's OSC 9;4 progress changed.
+  Progress(TaskProgressEvent),
   /// The runner is gone, or can't be followed: why, unless it quit.
   Lost(Option<String>),
 }
@@ -264,6 +271,14 @@ async fn watch(
       EVENT_TASK_REMOVED => serde_json::from_value(params)
         .map(|removed: TaskRemovedEvent| RunnerEvent::Removed(removed.id)),
       EVENT_CONFIG_CHANGED => Ok(RunnerEvent::ConfigChanged),
+      EVENT_TASK_BELL => serde_json::from_value(params)
+        .map(|bell: TaskBellEvent| RunnerEvent::Bell(bell.id)),
+      EVENT_TASK_NOTIFY => {
+        serde_json::from_value(params).map(RunnerEvent::Notify)
+      }
+      EVENT_TASK_PROGRESS => {
+        serde_json::from_value(params).map(RunnerEvent::Progress)
+      }
       _ => continue,
     };
     match parsed {

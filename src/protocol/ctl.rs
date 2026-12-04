@@ -206,11 +206,64 @@ pub const EVENT_SCREEN: &str = "screen";
 /// Server-to-client event in an attach session: text copied from the
 /// attached screen, for the client to put on the user's clipboard.
 pub const EVENT_COPY: &str = "copy";
+/// Server-to-client event in an attach session: a desktop notification
+/// from the attached screen, for the client to emit on its terminal.
+pub const EVENT_NOTIFY: &str = "notify";
 
 /// Params of a `copy` event.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CopyEvent {
   pub text: String,
+}
+
+/// Urgency of a desktop notification on the wire.
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyUrgency {
+  Low,
+  #[default]
+  Normal,
+  Critical,
+}
+
+impl NotifyUrgency {
+  fn is_normal(&self) -> bool {
+    *self == NotifyUrgency::Normal
+  }
+}
+
+impl From<crate::term::NotifyUrgency> for NotifyUrgency {
+  fn from(urgency: crate::term::NotifyUrgency) -> Self {
+    match urgency {
+      crate::term::NotifyUrgency::Low => NotifyUrgency::Low,
+      crate::term::NotifyUrgency::Normal => NotifyUrgency::Normal,
+      crate::term::NotifyUrgency::Critical => NotifyUrgency::Critical,
+    }
+  }
+}
+
+impl From<NotifyUrgency> for crate::term::NotifyUrgency {
+  fn from(urgency: NotifyUrgency) -> Self {
+    match urgency {
+      NotifyUrgency::Low => crate::term::NotifyUrgency::Low,
+      NotifyUrgency::Normal => crate::term::NotifyUrgency::Normal,
+      NotifyUrgency::Critical => crate::term::NotifyUrgency::Critical,
+    }
+  }
+}
+
+/// Params of a `notify` event in an attach session.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct NotifyEvent {
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub title: String,
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub body: String,
+  #[serde(skip_serializing_if = "NotifyUrgency::is_normal")]
+  pub urgency: NotifyUrgency,
 }
 
 /// Client feature `screen-state`: the client runs the screen stream
@@ -723,6 +776,30 @@ mod tests {
         named_input(&with_cells(120, 40, (10, 20))),
         r#"{"type":"event","name":"resize","params":{"cell_height":20,"cell_width":10,"height":40,"width":120}}"#,
       ),
+      (
+        CtlMsg::Event(Event {
+          name: EVENT_NOTIFY.to_string(),
+          params: serde_json::to_value(NotifyEvent {
+            title: String::new(),
+            body: "done".to_string(),
+            urgency: NotifyUrgency::Normal,
+          })
+          .unwrap(),
+        }),
+        r#"{"type":"event","name":"notify","params":{"body":"done"}}"#,
+      ),
+      (
+        CtlMsg::Event(Event {
+          name: EVENT_NOTIFY.to_string(),
+          params: serde_json::to_value(NotifyEvent {
+            title: "Build".to_string(),
+            body: "failed".to_string(),
+            urgency: NotifyUrgency::Critical,
+          })
+          .unwrap(),
+        }),
+        r#"{"type":"event","name":"notify","params":{"body":"failed","title":"Build","urgency":"critical"}}"#,
+      ),
     ]
   }
 
@@ -755,7 +832,7 @@ mod tests {
         assert_eq!(back, expected);
       }
     }
-    for name in [EVENT_SCREEN, EVENT_COPY, "frobnicate"] {
+    for name in [EVENT_SCREEN, EVENT_COPY, EVENT_NOTIFY, "frobnicate"] {
       assert!(!is_input_event(name), "{name}");
     }
     // A zero cell size is a terminal that does not know, as in a winsize.

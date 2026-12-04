@@ -30,7 +30,10 @@ cursor visibility and style, and text: a delta per flush, a full repaint
 whenever it chooses. It addresses cells from the top-left corner and never
 scrolls the client terminal; the screen renders at the smallest attached
 size and cells outside it are left alone. Bell is `BEL`, a title change is
-OSC 2. Copied text is not in the stream: it arrives as a `copy` event.
+OSC 2, working directory is OSC 7, progress is OSC 9;4 (cleared on
+detach/exit if set), and attention requests are OSC 1337;RequestAttention.
+Copied text and desktop notifications are not in the stream: they arrive
+as `copy` and `notify` events.
 A client that is not a terminal runs the stream through a terminal
 emulator; there is no cell-level encoding.
 
@@ -73,4 +76,5 @@ Events that fail to decode are dropped, not fatal.
 ## Server events
 
 - `copy` with `{text}`: text copied from the attached screen, for the client to put on the user's clipboard.
+- `notify` with `{title?, body?, urgency?}`: desktop notification from the attached screen (OSC 9, 777, or 99), for the client to emit in its terminal's dialect (`urgency` is `low`, `normal`, or `critical`, omitted when `normal`).
 - `screen-state` with `{width, height, copy?, mouse?}`, to a client whose hello names the feature `screen-state`: what the stream cannot say of the attached screen, for a client that runs the stream through its own emulator. `width` and `height` are the size it is painted at, the smallest attached size; `copy` is whether it is in copy mode; `mouse` is the mouse reports the program asked for: `press`, `press-release`, `button-motion`, or `any-motion`. While `mouse` is absent the mouse is the screen's own: a drag selects, and the wheel scrolls its history. Each event is the whole state; it comes before the first paint, and again ahead of the paint that shows a change.

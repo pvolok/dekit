@@ -929,6 +929,7 @@ async fn process_main(
           Ok(cmd) => {
             task_screen.handle_cmd(*cmd, &mut screen_effects);
             apply_effects(
+              &ctx,
               &mut screen_effects,
               &mut process,
               task_screen.screen(),
@@ -970,6 +971,7 @@ async fn process_main(
         let lines = log_lines.drain(..).map(RecordKind::Line);
         ctx.logs().push(ctx.task_id, lines, open);
         apply_effects(
+          &ctx,
           &mut screen_effects,
           &mut process,
           task_screen.screen(),
@@ -1082,6 +1084,9 @@ fn start_instance(
 /// Reports that the program is gone (or never started): its last line
 /// and the exit go to the log first.
 fn stopped(ctx: &TaskContext, task_screen: &mut TaskScreen, info: ExitInfo) {
+  if task_screen.clear_progress() {
+    ctx.send(KernelCommand::TaskProgress(None));
+  }
   task_screen.screen_mut().finish_log_line();
   let mut lines = Vec::new();
   task_screen.take_log_lines(&mut lines);
@@ -1101,6 +1106,7 @@ fn spawn_error_message(spec: &ProcessSpec, err: &anyhow::Error) -> String {
 }
 
 async fn apply_effects(
+  ctx: &TaskContext,
   effects: &mut Vec<TaskScreenEffect>,
   process: &mut Option<NativeProcess>,
   vt: &Screen,
@@ -1130,6 +1136,19 @@ async fn apply_effects(
         if let Some(p) = process.as_mut() {
           p.resize(size).log_ignore();
         }
+      }
+      TaskScreenEffect::Bell => ctx.send(KernelCommand::TaskBell),
+      TaskScreenEffect::Notify {
+        title,
+        body,
+        urgency,
+      } => ctx.send(KernelCommand::TaskNotify {
+        title,
+        body,
+        urgency,
+      }),
+      TaskScreenEffect::Progress(progress) => {
+        ctx.send(KernelCommand::TaskProgress(progress));
       }
     }
   }

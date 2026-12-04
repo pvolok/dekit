@@ -151,6 +151,8 @@ fn decode_seq<F: FnMut(E)>(seq: Seq, f: &mut F) {
           std::str::from_utf8(spec).ok().and_then(parse_color_spec)
       {
         f(E::BackgroundColor(rgb));
+      } else if data.starts_with(b"99;") {
+        f(E::KittyNotifyReply);
       }
     }
   }

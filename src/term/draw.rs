@@ -232,6 +232,11 @@ impl Block<'_> {
     self
   }
 
+  /// Remaining horizontal cells available on the top border.
+  pub fn title_width(&self) -> u16 {
+    self.title.width
+  }
+
   /// Puts `text` at the right end of the top border, left of what is
   /// there already; nothing when it does not fit. Returns where it went.
   pub fn title_right(&mut self, text: &str, style: Style) -> Option<Rect> {

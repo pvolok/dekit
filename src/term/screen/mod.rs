@@ -64,6 +64,28 @@ impl ShownCache {
   }
 }
 
+/// Urgency of a desktop notification (OSC 99 `u=0|1|2`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotifyUrgency {
+  Low,
+  #[default]
+  Normal,
+  Critical,
+}
+
+/// Progress indicator reported by OSC 9;4;state[;value].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+  /// State 1: normal progress (`0..=100`).
+  Normal(u8),
+  /// State 2: error progress (`0..=100`, or none when omitted).
+  Error(Option<u8>),
+  /// State 3: indeterminate / pulsing progress.
+  Indeterminate,
+  /// State 4: paused / warning progress (`0..=100`, or none when omitted).
+  Paused(Option<u8>),
+}
+
 /// What a screen reports to its owner while processing output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VtEvent {
@@ -72,11 +94,14 @@ pub enum VtEvent {
   Reply(Vec<u8>),
   /// OSC 52: the program put text on the clipboard.
   SetClipboard(String),
-  /// OSC 9 / 777: a desktop notification.
+  /// OSC 9 / 777 / 99: a desktop notification.
   Notify {
     title: String,
     body: String,
+    urgency: NotifyUrgency,
   },
+  /// OSC 1337;RequestAttention=<value>.
+  Attention(String),
 }
 
 /// Cell size in pixels assumed until a client says otherwise.
@@ -111,7 +136,10 @@ pub struct Screen {
 
   title: Arc<str>,
   title_stack: Vec<Arc<str>>,
-  cwd: Option<String>,
+  cwd: Option<Arc<str>>,
+  progress: Option<Progress>,
+  /// A chunked kitty notification (`OSC 99` with `d=0`) in progress.
+  pending_notify: Option<osc::PendingNotify>,
 
   /// The colors a program sees when it asks (OSC 4/10/11), and what it
   /// set them to.
@@ -163,6 +191,8 @@ impl Screen {
       title: Arc::from(""),
       title_stack: Vec::new(),
       cwd: None,
+      progress: None,
+      pending_notify: None,
       palette: Palette::dark(),
       dynamic_fg: None,
       dynamic_bg: None,
@@ -218,6 +248,8 @@ impl Screen {
     self.single_shift = None;
     self.mouse_mode = MouseProtocolMode::None;
     self.mouse_encoding = MouseProtocolEncoding::Default;
+    self.progress = None;
+    self.pending_notify = None;
     for grid in [&mut self.grid, &mut self.alt_grid] {
       grid.set_scroll_region(0, height - 1);
       grid.set_margins(0, width - 1);
@@ -372,6 +404,19 @@ impl Screen {
     &self.title
   }
 
+  pub fn cwd(&self) -> Option<&str> {
+    self.cwd.as_deref()
+  }
+
+  pub fn progress(&self) -> Option<Progress> {
+    self.progress
+  }
+
+  /// Clears any active OSC 9;4 progress indicator (e.g. when a process exits).
+  pub fn clear_progress(&mut self) {
+    self.progress = None;
+  }
+
   /// The cursor as (row, col), never past the last column.
   pub fn cursor_position(&self) -> (u16, u16) {
     let grid = self.active_grid();
@@ -517,6 +562,8 @@ impl Screen {
       },
       cursor_style: self.cursor_style,
       title: self.title.clone(),
+      cwd: self.cwd.clone(),
+      progress: self.progress,
       images,
       mouse: self.mouse_mode,
       placements,

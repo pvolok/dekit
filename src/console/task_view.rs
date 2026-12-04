@@ -28,6 +28,10 @@ pub struct TaskView {
   pub spec: Option<TaskSpec>,
   /// The config entry it is written in; none for the runner's own.
   pub origin: Option<Source>,
+  /// Signalled (bell or notification) while not viewed in this console.
+  pub attention: bool,
+  /// Active OSC 9;4 progress indicator, when set.
+  pub progress: Option<crate::term::Progress>,
 }
 
 impl TaskView {

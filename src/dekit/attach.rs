@@ -22,15 +22,16 @@ use crate::{
     Bye, ConnReceiver, ConnSender, CtlMsg, Event, Feature, Msg, RpcState,
     ScreenCommand, TermCaps, codes,
     ctl::{
-      CopyEvent, EVENT_COPY, EVENT_SCREEN, EVENT_SCREEN_STATE,
-      FEATURE_SCREEN_STATE, Hello, MouseReports, ScreenStateEvent, input_of,
-      is_input_event,
+      CopyEvent, EVENT_COPY, EVENT_NOTIFY, EVENT_SCREEN, EVENT_SCREEN_STATE,
+      FEATURE_SCREEN_STATE, Hello, MouseReports, NotifyEvent, ScreenStateEvent,
+      input_of, is_input_event,
     },
     ok_result, screen,
   },
   target::Target,
   term::{
-    Frame, Geometry, MouseProtocolMode, Painter, TermEvent, reveal, vt::emit,
+    Frame, Geometry, MouseProtocolMode, Painter, Progress, TermEvent, reveal,
+    vt::emit,
   },
   upgrade::snapshot as snap,
 };
@@ -176,6 +177,7 @@ async fn run_attached(
   let states = hello.has(FEATURE_SCREEN_STATE);
   let freeze = FreezeInfo { fd, hello, attach };
   let mut painter = Painter::new(caps);
+  let mut meta = AttachMeta::default();
   let end = session(
     pc,
     task,
@@ -189,14 +191,18 @@ async fn run_attached(
     &mut reg.ctl,
     freeze,
     &mut painter,
+    &mut meta,
     states,
   )
   .await;
   // Whatever ended the session, the screen must not keep our geometry.
   pc.send_msg(task, TaskScreenCmd::Detach { observer });
-  // Images placed on the client's terminal go with the session.
+  // Images and progress placed on the client's terminal go with the session.
   let mut cleanup = Vec::new();
   painter.cleanup(&mut cleanup);
+  if meta.progress_emitted && meta.progress.is_some() {
+    emit::osc_progress(&mut cleanup, None);
+  }
   if !cleanup.is_empty() {
     let _ = sender.queue_out(cleanup.into());
   }
@@ -302,6 +308,17 @@ enum SessionEnd {
   TaskExited(Option<RpcState>),
 }
 
+/// Screen metadata last emitted to the attached client, so changes are
+/// forwarded once and active progress is cleared on detach/exit.
+#[derive(Default)]
+struct AttachMeta {
+  title: String,
+  cwd: Option<String>,
+  progress: Option<Progress>,
+  progress_emitted: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
   pc: &TaskContext,
   task: TaskId,
@@ -315,6 +332,7 @@ async fn session(
   ctl: &mut UnboundedReceiver<ConnCtl>,
   mut freeze: FreezeInfo<'_>,
   painter: &mut Painter,
+  meta: &mut AttachMeta,
   states: bool,
 ) -> SessionEnd {
   // What the client was last told of the screen, with `screen-state`.
@@ -344,7 +362,6 @@ async fn session(
   };
   // Copy-mode surface, painted instead of `vt` while set.
   let mut present: Option<ScreenHandle> = None;
-  let mut title = String::new();
   let mut batch = Vec::new();
   // Frozen for an upgrade: nothing read or painted until thawed.
   let mut frozen = false;
@@ -375,7 +392,7 @@ async fn session(
       if !state(&mut out, &present, sender) {
         return SessionEnd::Closed;
       }
-      render(painter, vt, &present, &mut title, &mut out);
+      render(painter, vt, &present, meta, &mut out);
       if !out.is_empty() {
         let _ = sender.queue_out(out.into());
       }
@@ -429,6 +446,27 @@ async fn session(
               paint = true
             }
             ScreenNotify::Bell => out.push(0x07),
+            ScreenNotify::Notify {
+              title,
+              body,
+              urgency,
+            } => {
+              let event = CtlMsg::Event(Event {
+                name: EVENT_NOTIFY.to_string(),
+                params: serde_json::to_value(NotifyEvent {
+                  title,
+                  body,
+                  urgency: urgency.into(),
+                })
+                .expect("a notification serializes"),
+              });
+              if sender.queue_ctl(event).is_err() {
+                return SessionEnd::Closed;
+              }
+            }
+            ScreenNotify::Attention(value) => {
+              emit::osc_request_attention(&mut out, &value);
+            }
             ScreenNotify::CopyPresent { handle, .. } => {
               present = handle;
               paint = true;
@@ -453,7 +491,7 @@ async fn session(
         }
         match &reveal {
           Reveal::Off if paint => {
-            render(painter, vt, &present, &mut title, &mut out);
+            render(painter, vt, &present, meta, &mut out);
           }
           Reveal::Settling { deadline, .. } if paint => {
             let quiet = tokio::time::Instant::now() + REVEAL_SETTLE;
@@ -494,7 +532,7 @@ async fn session(
           if !state(&mut out, &present, sender) {
             return SessionEnd::Closed;
           }
-          render(painter, vt, &present, &mut title, &mut out);
+          render(painter, vt, &present, meta, &mut out);
         } else {
           reveal = Reveal::Sweeping { frames, shown };
           reveal_timer
@@ -581,13 +619,28 @@ fn render(
   painter: &mut Painter,
   vt: &ScreenHandle,
   present: &Option<ScreenHandle>,
-  title: &mut String,
+  meta: &mut AttachMeta,
   out: &mut Vec<u8>,
 ) {
   let live = vt.load();
-  if live.title.as_ref() != title.as_str() {
-    *title = live.title.to_string();
-    emit::osc_title(out, title);
+  if live.title.as_ref() != meta.title.as_str() {
+    meta.title = live.title.to_string();
+    emit::osc_title(out, &meta.title);
+  }
+  if live.cwd.as_deref() != meta.cwd.as_deref() {
+    meta.cwd = live.cwd.as_deref().map(str::to_string);
+    if let Some(cwd) = meta.cwd.as_deref() {
+      emit::osc_cwd(out, cwd);
+    }
+  }
+  if live.progress != meta.progress {
+    meta.progress = live.progress;
+    if meta.progress.is_some() {
+      meta.progress_emitted = true;
+    }
+    if meta.progress_emitted {
+      emit::osc_progress(out, meta.progress);
+    }
   }
   let frame = match present {
     Some(present) => present.load(),
@@ -1194,5 +1247,280 @@ mod tests {
       None,
     ));
     finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[cfg(not(windows))]
+  #[tokio::test]
+  async fn direct_attach_forwards_activity_and_clears_progress_on_detach() {
+    use crate::{
+      protocol::ctl::{EVENT_NOTIFY, NotifyEvent, NotifyUrgency},
+      task::process_task::{RunCx, process_task},
+    };
+
+    let config = Arc::new(Config::make_default());
+    let mut kernel = Kernel::new();
+    let pc = kernel.context();
+    let script = concat!(
+      "printf '\\033]7;file://host/work\\033\\\\",
+      "\\033]9;4;1;65\\033\\\\",
+      "\\033]1337;RequestAttention=once\\033\\\\",
+      "\\033]99;i=n1:d=0:p=title:u=2;Alert\\033\\\\",
+      "\\033]99;i=n1:d=1:p=body;Ready\\033\\\\",
+      "\\007done-marker\\n'; sleep 30"
+    );
+    let mut task = process_task(
+      &RunCx::of(&config),
+      pc.alloc_id(),
+      Some(TaskKey::default_space(TaskPath::new("sig").unwrap())),
+      serde_json::from_value(serde_json::json!({
+        "cmd": ["sh", "-c", script]
+      }))
+      .unwrap(),
+    )
+    .unwrap();
+    task.def.pinned = true;
+    kernel.register_task_registration(task).unwrap();
+    let kernel_handle = tokio::spawn(kernel.run());
+
+    let (sender, mut receiver, session) =
+      attach(&pc, &config, "sig", false).await;
+
+    let mut out = Vec::new();
+    let mut notified: Option<NotifyEvent> = None;
+    timeout(Duration::from_secs(3), async {
+      while !(out
+        .windows(b"done-marker".len())
+        .any(|w| w == b"done-marker")
+        && notified.is_some())
+      {
+        match receiver.recv().await {
+          Some(Ok(Msg::Out(bytes))) => out.extend_from_slice(&bytes),
+          Some(Ok(Msg::Ctl(CtlMsg::Event(ev)))) if ev.name == EVENT_NOTIFY => {
+            notified = Some(serde_json::from_value(ev.params).unwrap());
+          }
+          Some(Ok(Msg::Ctl(_))) => (),
+          other => panic!("unexpected attach msg: {other:?}"),
+        }
+      }
+    })
+    .await
+    .unwrap();
+
+    assert!(
+      out
+        .windows(b"\x1b]7;file://host/work\x1b\\".len())
+        .any(|w| w == b"\x1b]7;file://host/work\x1b\\"),
+      "missing OSC 7 in {:?}",
+      String::from_utf8_lossy(&out)
+    );
+    assert!(
+      out
+        .windows(b"\x1b]9;4;1;65\x1b\\".len())
+        .any(|w| w == b"\x1b]9;4;1;65\x1b\\"),
+      "missing OSC 9;4 in {:?}",
+      String::from_utf8_lossy(&out)
+    );
+    assert!(
+      out
+        .windows(b"\x1b]1337;RequestAttention=once\x1b\\".len())
+        .any(|w| w == b"\x1b]1337;RequestAttention=once\x1b\\"),
+      "missing OSC 1337 in {:?}",
+      String::from_utf8_lossy(&out)
+    );
+    assert!(out.contains(&0x07), "missing BEL");
+    assert_eq!(
+      notified,
+      Some(NotifyEvent {
+        title: "Alert".to_string(),
+        body: "Ready".to_string(),
+        urgency: NotifyUrgency::Critical,
+      })
+    );
+
+    // Ending the session while progress is active emits OSC 9;4;0 cleanup.
+    pc.send(KernelCommand::Remove(
+      crate::kernel::kernel_message::TaskSelector::all(),
+      None,
+    ));
+    let mut cleanup = Vec::new();
+    timeout(Duration::from_secs(2), async {
+      while let Some(Ok(msg)) = receiver.recv().await {
+        match msg {
+          Msg::Out(bytes) => cleanup.extend_from_slice(&bytes),
+          Msg::Ctl(CtlMsg::Bye(_)) => break,
+          Msg::Ctl(_) => (),
+        }
+      }
+    })
+    .await
+    .unwrap();
+    assert!(
+      cleanup
+        .windows(b"\x1b]9;4;0\x1b\\".len())
+        .any(|w| w == b"\x1b]9;4;0\x1b\\"),
+      "missing progress cleanup in {:?}",
+      String::from_utf8_lossy(&cleanup)
+    );
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[cfg(not(windows))]
+  #[tokio::test]
+  async fn watch_receives_signals_from_unattached_background_task() {
+    use crate::{
+      protocol::{
+        ctl::{NotifyEvent, NotifyUrgency},
+        rpc::{
+          EVENT_TASK_BELL, EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS, EVENT_TASKS,
+          RpcProgress, RpcProgressState, TaskBellEvent, TaskNotifyEvent,
+          TaskProgressEvent,
+        },
+      },
+      task::process_task::{RunCx, process_task},
+    };
+
+    let config = Arc::new(Config::make_default());
+    let mut kernel = Kernel::new();
+    let pc = kernel.context();
+    let task_id = pc.alloc_id();
+    let script = concat!(
+      "sleep 0.1; ",
+      "printf '\\007'; ",
+      "printf '\\033]1337;RequestAttention=yes\\033\\\\'; ",
+      "printf '\\033]1337;RequestAttention=no\\033\\\\'; ",
+      "printf '\\033]777;notify;BG;Finished\\033\\\\'; ",
+      "printf '\\033]9;4;1;42\\033\\\\'; ",
+      "sleep 0.05; ",
+      "printf '\\033]9;4;3\\033\\\\'; ",
+      "sleep 0.05; ",
+      "printf '\\033]9;4;0\\033\\\\'; ",
+      "sleep 30"
+    );
+    let mut task = process_task(
+      &RunCx::of(&config),
+      task_id,
+      Some(TaskKey::default_space(TaskPath::new("bg").unwrap())),
+      serde_json::from_value(serde_json::json!({
+        "cmd": ["sh", "-c", script]
+      }))
+      .unwrap(),
+    )
+    .unwrap();
+    task.def.pinned = true;
+    kernel.register_task_registration(task).unwrap();
+    let kernel_handle = tokio::spawn(kernel.run());
+
+    let ctx = ServerCtx::local(pc.clone(), config.clone());
+    let (client, server) = duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let session = tokio::spawn(dispatch_connection(
+      ctx.clone(),
+      Connections::register(&ctx),
+      ConnSender::new(server_write),
+      ConnReceiver::new(server_read),
+      None,
+      None,
+    ));
+    let mut sender = ConnSender::new(client_write);
+    let mut receiver = ConnReceiver::new(client_read);
+    sender.send_ctl(CtlMsg::Hello(local_hello())).await.unwrap();
+    assert!(matches!(
+      receiver.recv_ctl().await.unwrap(),
+      CtlMsg::Hello(_)
+    ));
+    let (method, params) = RpcRequest::Watch { target: None }.to_wire();
+    sender
+      .send_ctl(CtlMsg::Request(Request {
+        id: 1,
+        method,
+        params,
+      }))
+      .await
+      .unwrap();
+
+    let mut saw_tasks = false;
+    let mut bells = Vec::new();
+    let mut notifies = Vec::new();
+    let mut progresses = Vec::new();
+    timeout(Duration::from_secs(3), async {
+      while !(saw_tasks
+        && bells.len() >= 2
+        && !notifies.is_empty()
+        && progresses.len() >= 3)
+      {
+        match receiver.recv_ctl().await.unwrap() {
+          CtlMsg::Event(ev) if ev.name == EVENT_TASKS => saw_tasks = true,
+          CtlMsg::Event(ev) if ev.name == EVENT_TASK_BELL => {
+            bells.push(
+              serde_json::from_value::<TaskBellEvent>(ev.params).unwrap(),
+            );
+          }
+          CtlMsg::Event(ev) if ev.name == EVENT_TASK_NOTIFY => {
+            notifies.push(
+              serde_json::from_value::<TaskNotifyEvent>(ev.params).unwrap(),
+            );
+          }
+          CtlMsg::Event(ev) if ev.name == EVENT_TASK_PROGRESS => {
+            progresses.push(
+              serde_json::from_value::<TaskProgressEvent>(ev.params).unwrap(),
+            );
+          }
+          _ => (),
+        }
+      }
+    })
+    .await
+    .unwrap();
+
+    // BEL + RequestAttention=yes -> 2 bells (RequestAttention=no does not ring).
+    assert_eq!(
+      bells,
+      vec![TaskBellEvent { id: task_id }, TaskBellEvent { id: task_id }]
+    );
+    assert_eq!(
+      notifies,
+      vec![TaskNotifyEvent {
+        id: task_id,
+        notify: NotifyEvent {
+          title: "BG".to_string(),
+          body: "Finished".to_string(),
+          urgency: NotifyUrgency::Normal,
+        },
+      }]
+    );
+    assert_eq!(
+      progresses,
+      vec![
+        TaskProgressEvent {
+          id: task_id,
+          progress: Some(RpcProgress {
+            state: RpcProgressState::Normal,
+            value: Some(42),
+          }),
+        },
+        TaskProgressEvent {
+          id: task_id,
+          progress: Some(RpcProgress {
+            state: RpcProgressState::Indeterminate,
+            value: None,
+          }),
+        },
+        TaskProgressEvent {
+          id: task_id,
+          progress: None,
+        },
+      ]
+    );
+
+    drop(sender);
+    drop(receiver);
+    let _ = session.await;
+    pc.send(KernelCommand::Remove(
+      crate::kernel::kernel_message::TaskSelector::all(),
+      None,
+    ));
+    pc.send(KernelCommand::Quit);
+    let _ = kernel_handle.await;
   }
 }

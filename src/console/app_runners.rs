@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::config::Config;
 use crate::console::{
+  app::HostMsg,
   link::{Link, RunnerEvent, is_code, socket_connector},
   state::ConfigStatus,
   task_tree::Node,
@@ -333,6 +334,53 @@ impl App {
       }
       RunnerEvent::Folder(folder) => self.upsert_folder(id, folder),
       RunnerEvent::ConfigChanged => self.touch_status(id),
+      RunnerEvent::Bell(remote) => {
+        let _ = self.host.send(HostMsg::Bell);
+        let local = self
+          .runner(id)
+          .and_then(|runner| runner.local.get(&remote).copied());
+        if let Some(local) = local
+          && self.shown_task() != Some(local)
+        {
+          self.state.tasks.update(local, |task| task.attention = true);
+        }
+      }
+      RunnerEvent::Notify(ev) => {
+        let local = self
+          .runner(id)
+          .and_then(|runner| runner.local.get(&ev.id).copied());
+        let background = local.is_some() && self.shown_task() != local;
+        let task_name = local
+          .and_then(|id| self.state.tasks.task(id))
+          .map(|task| task.name());
+        let title = match (task_name, ev.notify.title.is_empty(), background) {
+          (Some(name), true, _) => name,
+          (Some(name), false, true) => format!("{name}: {}", ev.notify.title),
+          _ => ev.notify.title,
+        };
+        let _ = self.host.send(HostMsg::Notify {
+          title,
+          body: ev.notify.body,
+          urgency: ev.notify.urgency.into(),
+        });
+        if let Some(local) = local
+          && background
+        {
+          self.state.tasks.update(local, |task| task.attention = true);
+        }
+      }
+      RunnerEvent::Progress(ev) => {
+        let local = self
+          .runner(id)
+          .and_then(|runner| runner.local.get(&ev.id).copied());
+        if let Some(local) = local {
+          let progress = ev.progress.map(Into::into);
+          self
+            .state
+            .tasks
+            .update(local, |task| task.progress = progress);
+        }
+      }
       RunnerEvent::Lost(why) => {
         let name = self
           .runner(id)
@@ -375,6 +423,8 @@ impl App {
       live: info.state.live,
       spec: info.spec,
       origin: info.origin,
+      attention: false,
+      progress: info.progress.map(Into::into),
     };
     if let Some(runner) = self.runner_mut(id) {
       runner.local.insert(info.id, local);
@@ -459,6 +509,7 @@ impl App {
       task.live = info.state.live;
       task.spec = info.spec;
       task.origin = info.origin;
+      task.progress = info.progress.map(Into::into);
     });
     if redefined {
       self.touch_status(id);
@@ -486,6 +537,14 @@ impl App {
       true => String::new(),
       false => format!("{}/", runner.name),
     };
+    let attending: std::collections::HashSet<TaskId> = runner
+      .local
+      .iter()
+      .filter(|(_, local)| {
+        self.state.tasks.task(**local).is_some_and(|t| t.attention)
+      })
+      .map(|(remote, _)| *remote)
+      .collect();
     let old: Vec<TaskId> = runner.local.values().copied().collect();
     self.state.tasks.seed(&prefix);
     for local in old {
@@ -497,7 +556,17 @@ impl App {
     }
     for listed in in_list_order(tasks, folders) {
       match listed {
-        Listed::Task(listed) => self.add_task(id, *listed),
+        Listed::Task(listed) => {
+          let remote = listed.info.id;
+          self.add_task(id, *listed);
+          if attending.contains(&remote)
+            && let Some(local) = self
+              .runner(id)
+              .and_then(|runner| runner.local.get(&remote).copied())
+          {
+            self.state.tasks.update(local, |task| task.attention = true);
+          }
+        }
         Listed::Folder(folder) => self.upsert_folder(id, folder),
       }
     }
@@ -1476,6 +1545,7 @@ mod tests {
         },
         spec: None,
         origin: None,
+        progress: None,
       },
       after: after.map(TaskId),
     }

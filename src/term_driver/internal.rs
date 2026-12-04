@@ -30,6 +30,8 @@ pub enum InternalTermEvent {
   DcsReply(Vec<u8>),
   /// The answer to an OSC 11 query: the default background color.
   BackgroundColor(Rgb),
+  /// The answer to an OSC 99 capability query: kitty notifications work.
+  KittyNotifyReply,
 }
 
 #[derive(Debug)]

@@ -46,7 +46,8 @@ use crate::{
   spec::TaskSpec,
   target::Target,
   term::{
-    CursorStyle, Geometry, Grid, Screen, ScreenHandle, TermEvent,
+    CursorStyle, Geometry, Grid, NotifyUrgency, Screen, ScreenHandle,
+    TermEvent,
     grid::Rect,
     key::{Key, KeyCode, KeyEventKind},
     mouse::{MouseButton, MouseEvent, MouseEventKind},
@@ -80,6 +81,14 @@ pub enum AppMsg {
 pub enum HostMsg {
   /// The screen changed.
   Paint,
+  /// Ring the terminal bell.
+  Bell,
+  /// Emit a desktop notification on the host terminal.
+  Notify {
+    title: String,
+    body: String,
+    urgency: NotifyUrgency,
+  },
   /// Text to put on the user's clipboard.
   Copy(String),
   /// The console is done: the user left it, or else why.
@@ -901,7 +910,7 @@ impl App {
   }
 
   /// The task whose terminal the console shows.
-  fn shown_task(&self) -> Option<TaskId> {
+  pub(super) fn shown_task(&self) -> Option<TaskId> {
     match self.state.tasks.selected() {
       Some((_, Node::Task(task))) => Some(task.id),
       _ => None,
@@ -917,6 +926,12 @@ impl App {
   /// keeps it the size of the pane.
   fn sync_pane(&mut self) {
     let shown = self.shown_task();
+    if let Some(id) = shown
+      && self.state.tasks.task(id).is_some_and(|t| t.attention)
+    {
+      self.state.tasks.update(id, |t| t.attention = false);
+      self.dirty = true;
+    }
     if self.pane_failed.is_some() && self.pane_failed != shown {
       self.pane_failed = None;
     }

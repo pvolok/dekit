@@ -55,6 +55,12 @@ async fn terminal_loop(
         for msg in messages.drain(..) {
           match msg {
             HostMsg::Paint => paint = true,
+            HostMsg::Bell => out.push(0x07),
+            HostMsg::Notify {
+              title,
+              body,
+              urgency,
+            } => term.notify_protocol().emit(&mut out, &title, &body, urgency),
             HostMsg::Copy(text) => copy(&mut out, text, remote),
             HostMsg::Exit(why) => {
               stdout.write_all(&out).await?;

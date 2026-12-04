@@ -12,7 +12,7 @@ use crate::console::theme::{TaskListTheme, Theme};
 use crate::console::widgets::wrap::wrap;
 use crate::kernel::task::{ExitInfo, TaskKind, TaskState};
 use crate::kernel::task_path::is_at_or_under;
-use crate::term::{Grid, Rgb, grid::Rect, style::Style};
+use crate::term::{Grid, Progress, Rgb, grid::Rect, style::Style};
 
 /// Blank cells between the border and each row.
 pub(crate) const PAD: u16 = 1;
@@ -116,6 +116,14 @@ pub fn render_tasks(
     }
     let status = area.take_right(status_text.width() as u16);
     grid.draw_text(status, &status_text, paint(status_color));
+    if let Node::Task(task) = node
+      && let Some(progress) = task.progress
+    {
+      let (label, color) = progress_label(progress, &theme.tasks);
+      let mut cell = area.take_right(label.len() as u16 + 1);
+      cell.take_left(1);
+      grid.draw_text(cell, &label, paint(color));
+    }
 
     let mut text = paint(if project {
       theme.block.header_project
@@ -131,7 +139,7 @@ pub fn render_tasks(
     // Groups end like directories: `web/` open, `web/…` closed over what
     // is in it.
     let (name, suffix) = match node {
-      Node::Group(_) if project => (path.name(), " "),
+      Node::Group(_) if project => (path.name(), ""),
       // A label equal to the path would repeat the groups above.
       Node::Task(task) => match &task.label {
         Some(label) if label != path.as_str() => (label.as_str(), ""),
@@ -149,9 +157,22 @@ pub fn render_tasks(
         .folder
         .is_some_and(|id| state.config.edited.contains(&id)),
     };
+    // A task (or a collapsed group holding one) that signalled while unseen.
+    let attention = match node {
+      Node::Task(task) => task.attention,
+      Node::Group(group) => group.collapsed && group.attention > 0,
+    };
+    if attention {
+      text = text.set_bold(true);
+    }
     let edited_w = if edited { 2 } else { 0 };
-    let mut name_area =
-      area.take_left((name.width() + suffix.width()) as u16 + edited_w);
+    let attention_w = if attention { 2 } else { 0 };
+    let trail_w = if project { 1 } else { 0 };
+    let mut name_area = area.take_left(
+      (name.width() + suffix.width()) as u16 + edited_w + attention_w + trail_w,
+    );
+    let trail_area = name_area.take_right(trail_w);
+    let attention_area = name_area.take_right(attention_w);
     let edited_area = name_area.take_right(edited_w);
     let suffix_area = name_area.take_right(suffix.width() as u16);
     if name.width() > name_area.width as usize {
@@ -163,6 +184,14 @@ pub fn render_tasks(
       let mut dot = edited_area;
       dot.take_left(1);
       grid.draw_text(dot, "•", paint(theme.block.key));
+    }
+    if attention {
+      let mut mark = attention_area;
+      mark.take_left(1);
+      grid.draw_text(mark, "!", paint(theme.tasks.attention).set_bold(true));
+    }
+    if project {
+      grid.draw_text(trail_area, " ", paint(theme.tasks.mark));
     }
 
     if let Some((_, Some(drop))) = &dragging
@@ -213,6 +242,22 @@ pub fn render_tasks(
         grid.draw_text(hint.take_top(1), "one.", dim);
       }
     }
+  }
+}
+
+/// Formats OSC 9;4 progress as `x%` (`0%` when the value is unknown)
+/// with its theme color.
+pub(crate) fn progress_label(
+  progress: Progress,
+  theme: &TaskListTheme,
+) -> (String, Rgb) {
+  match progress {
+    Progress::Normal(v) => (format!("{v}%"), theme.done),
+    Progress::Error(Some(v)) => (format!("{v}%"), theme.failed),
+    Progress::Error(None) => ("0%".to_string(), theme.failed),
+    Progress::Indeterminate => ("0%".to_string(), theme.done),
+    Progress::Paused(Some(v)) => (format!("{v}%"), theme.pending),
+    Progress::Paused(None) => ("0%".to_string(), theme.pending),
   }
 }
 
@@ -340,6 +385,8 @@ mod tests {
       live,
       spec: None,
       origin: None,
+      attention: false,
+      progress: None,
     };
     let (text, color) = task_status(&task, &Theme::dark().tasks);
     (text.trim().to_string(), color)
@@ -424,5 +471,168 @@ mod tests {
     assert_eq!(status(Service, TaskState::Idle, (true, false)), blocked);
     let exited = TaskState::Exited(ExitInfo::code(1));
     assert_eq!(status(Service, exited, (true, false)).0, "DOWN (1)");
+  }
+
+  #[test]
+  fn attention_shows_on_task_and_collapsed_group() {
+    use crate::console::{
+      keymap::Keymap,
+      state::{ConfigStatus, Scope, State},
+      task_tree::TaskTree,
+    };
+    use crate::term::common::Size;
+
+    let mut tree = TaskTree::new();
+    tree.add(
+      TaskView {
+        id: TaskId(1),
+        runner: RunnerId(1),
+        remote: TaskId(1),
+        label: None,
+        path: Arc::new(TaskPath::new("web/api").unwrap()),
+        kind: TaskKind::Service,
+        status: TaskState::Ready,
+        wanted: true,
+        live: true,
+        spec: None,
+        origin: None,
+        attention: false,
+        progress: None,
+      },
+      None,
+    );
+    tree.update(TaskId(1), |task| task.attention = true);
+
+    let config = Config::make_default();
+    let keymap = Keymap::default();
+    let theme = Theme::dark();
+    let mut state = State {
+      scope: Scope::Tasks,
+      tasks: tree,
+      hide_keymap_window: true,
+      pending: Default::default(),
+      quitting: false,
+      header: Default::default(),
+      unsaved_hit: None,
+      hover: None,
+      toast: None,
+      config: ConfigStatus::default(),
+      drag: None,
+      copy: false,
+      all_projects: false,
+    };
+
+    let render = |state: &mut State| {
+      let mut grid = Grid::new(
+        Size {
+          width: 30,
+          height: 6,
+        },
+        0,
+      );
+      render_tasks(grid.area(), &mut grid, state, &config, &keymap, &theme);
+      let frame = crate::term::Frame::of_grid(&grid);
+      (0..frame.size.height)
+        .map(|row| frame.row_text(row, 0, frame.size.width))
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+
+    // Expanded: child shows `!`, expanded parent group does not.
+    let expanded = render(&mut state);
+    assert!(expanded.contains("api !"), "{expanded}");
+    assert!(!expanded.contains("web/ !"), "{expanded}");
+
+    // Collapsed: parent group rolls up `!`.
+    state
+      .tasks
+      .fold(crate::console::action::FoldOp::Close, Some("web"));
+    let collapsed = render(&mut state);
+    assert!(collapsed.contains("web/… !"), "{collapsed}");
+
+    // Clearing attention removes the indicator from the group too.
+    state.tasks.update(TaskId(1), |task| task.attention = false);
+    let cleared = render(&mut state);
+    assert!(!cleared.contains('!'), "{cleared}");
+  }
+
+  #[test]
+  fn progress_shows_left_of_status_without_blinking() {
+    use crate::console::{
+      keymap::Keymap,
+      state::{ConfigStatus, Scope, State},
+      task_tree::TaskTree,
+    };
+    use crate::term::common::Size;
+    use crate::term::grid::Pos;
+
+    let mut tree = TaskTree::new();
+    tree.add(
+      TaskView {
+        id: TaskId(1),
+        runner: RunnerId(1),
+        remote: TaskId(1),
+        label: None,
+        path: Arc::new(TaskPath::new("api").unwrap()),
+        kind: TaskKind::Service,
+        status: TaskState::Ready,
+        wanted: true,
+        live: true,
+        spec: None,
+        origin: None,
+        attention: false,
+        progress: Some(Progress::Normal(42)),
+      },
+      None,
+    );
+
+    let config = Config::make_default();
+    let keymap = Keymap::default();
+    let theme = Theme::dark();
+    let mut state = State {
+      scope: Scope::Tasks,
+      tasks: tree,
+      hide_keymap_window: true,
+      pending: Default::default(),
+      quitting: false,
+      header: Default::default(),
+      unsaved_hit: None,
+      hover: None,
+      toast: None,
+      config: ConfigStatus::default(),
+      drag: None,
+      copy: false,
+      all_projects: false,
+    };
+
+    let mut grid = Grid::new(
+      Size {
+        width: 30,
+        height: 5,
+      },
+      0,
+    );
+    render_tasks(grid.area(), &mut grid, &mut state, &config, &keymap, &theme);
+    let row = grid.row_text(1);
+    assert!(row.contains("42% UP"), "{row}");
+    let col = row[..row.find("42%").unwrap()].chars().count() as u16;
+    assert!(!grid.style_at(Pos { row: 1, col }).unwrap().blink());
+
+    // Indeterminate renders `0%` left of `UP` without blinking.
+    state.tasks.update(TaskId(1), |task| {
+      task.progress = Some(Progress::Indeterminate)
+    });
+    let mut grid = Grid::new(
+      Size {
+        width: 30,
+        height: 5,
+      },
+      0,
+    );
+    render_tasks(grid.area(), &mut grid, &mut state, &config, &keymap, &theme);
+    let row = grid.row_text(1);
+    assert!(row.contains("0% UP"), "{row}");
+    let col = row[..row.find("0%").unwrap()].chars().count() as u16;
+    assert!(!grid.style_at(Pos { row: 1, col }).unwrap().blink());
   }
 }

@@ -210,6 +210,13 @@ pub enum KernelCommand {
   TaskStarted,
   TaskReady,
   TaskStopped(ExitInfo),
+  TaskBell,
+  TaskNotify {
+    title: String,
+    body: String,
+    urgency: crate::term::NotifyUrgency,
+  },
+  TaskProgress(Option<crate::term::Progress>),
 
   /// A time limit set on the task's current state ran out (stop grace,
   /// kill wait, backoff delay, ready timeout). The epoch says which
