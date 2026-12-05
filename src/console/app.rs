@@ -5,7 +5,7 @@
 //! terminal it shows (`link`, `pane`).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{
   UnboundedReceiver, UnboundedSender, unbounded_channel,
@@ -27,7 +27,7 @@ use crate::{
       runner_select::RunnerSelectModal,
     },
     pane::{Pane, PaneCtl, PaneEvent},
-    state::{ConfigStatus, Scope, State},
+    state::{ConfigStatus, Copied, Scope, State},
     task_tree::{Node, TaskTree},
     theme::{BlockTheme, Theme},
     ui_header::{HeaderInfo, render_header},
@@ -61,6 +61,9 @@ mod edit;
 mod runners;
 use edit::{ConsoleMsg, Purpose};
 pub(crate) use runners::{Runner, RunnerId};
+
+/// How long a copy is noted over the terminal.
+const COPIED: Duration = Duration::from_secs(2);
 
 /// What a console is told.
 pub enum AppMsg {
@@ -142,6 +145,7 @@ pub fn start(setup: Setup) -> Started {
       config: ConfigStatus::default(),
       drag: None,
       copy: false,
+      copied: None,
       all_projects: false,
     },
     config: setup.config,
@@ -255,6 +259,10 @@ impl App {
         }
         () = sleep_until(self.state.toast.as_ref().map(|toast| toast.until)) => {
           self.state.toast = None;
+          self.dirty = true;
+        }
+        () = sleep_until(self.state.copied.as_ref().map(|copied| copied.until)) => {
+          self.state.copied = None;
           self.dirty = true;
         }
       }
@@ -895,7 +903,14 @@ impl App {
         self.state.copy = pane.state.copy;
         self.dirty = true;
       }
-      PaneEvent::Copy(text) => self.yank(text),
+      PaneEvent::Copy(text) => {
+        self.state.copied = Some(Copied {
+          chars: text.chars().count(),
+          until: Instant::now() + COPIED,
+        });
+        self.dirty = true;
+        self.yank(text);
+      }
       PaneEvent::Ended(why) => {
         self.pane = None;
         self.state.copy = false;

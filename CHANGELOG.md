@@ -16,6 +16,9 @@
   `stop: {keys: ["<C-c>"]}`
 - Windows: empty arguments, and arguments with `"` or a trailing `\`,
   reach the program as written
+- Letting go of a mouse drag in a task's terminal copies the selection
+  (#258); after any copy, `copied N chars to clipboard` shows for a moment
+  where the COPY badge was
 
 ## 0.11.0 - 2026-12-03
 

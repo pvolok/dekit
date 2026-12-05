@@ -66,6 +66,9 @@ pub struct State {
   pub drag: Option<Drag>,
   /// The shown task's screen is in copy mode.
   pub copy: bool,
+  /// The last copy from the shown screen, noted for a moment where the
+  /// COPY badge was.
+  pub copied: Option<Copied>,
   /// Each running project's tasks under a row of its own, at the top of
   /// the list; otherwise one project's tasks at the top.
   pub all_projects: bool,
@@ -74,6 +77,12 @@ pub struct State {
 pub struct Toast {
   pub text: String,
   pub error: bool,
+  pub until: Instant,
+}
+
+pub struct Copied {
+  /// How many characters it took.
+  pub chars: usize,
   pub until: Instant,
 }
 

@@ -39,6 +39,13 @@ pub const DEFAULT_SIZE: Size = Size {
   height: 24,
 };
 
+/// The COPY badge in the top-right corner of a screen in copy mode.
+pub const COPY_BADGE: Style = Style {
+  fg: Color::BLACK,
+  bg: Color::BRIGHT_YELLOW,
+  ..Style::DEFAULT
+};
+
 const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A synchronized update a program leaves open is painted anyway after
@@ -580,8 +587,7 @@ impl TaskScreen {
     let mut snapshot = self.screen.grid().clone();
     let highlight =
       snapshot.intern_style(Style::default().fg(Color::BLACK).bg(Color::CYAN));
-    let badge = snapshot
-      .intern_style(Style::default().fg(Color::BLACK).bg(Color::BRIGHT_YELLOW));
+    let badge = snapshot.intern_style(COPY_BADGE);
     let present_handle = ScreenHandle::new(Frame::of_grid(&snapshot));
     self.copy = Some(CopySession {
       state: CopyState::new(snapshot),
@@ -712,8 +718,12 @@ impl TaskScreen {
       }
       MouseEventKind::Up(_) => {
         self.mouse_down = None;
-        self.drag = None;
         self.drag_scroll_at = None;
+        // Letting go of a drag copies what it selected, and leaves copy
+        // mode.
+        if self.drag.take().is_some() {
+          self.copy_yank();
+        }
       }
       MouseEventKind::ScrollUp => {
         self.scroll(self.wheel_lines as i32, ScrollUnit::Line)
@@ -1270,16 +1280,57 @@ mod tests {
     let text = screen.copy.as_ref().unwrap().state.selected_text().unwrap();
     assert!(text.starts_with("34\nline35\nline36\nline37\n"), "{text:?}");
 
-    // Release ends the drag and the timer; a stray tick does nothing.
+    // Release ends the drag and the timer, copies and leaves copy mode; a
+    // stray tick does nothing.
     input(
       &mut screen,
       observer,
       mouse(MouseEventKind::Up(MouseButton::Left), 4, 0),
     );
     assert!(screen.drag_scroll_deadline().is_none());
+    assert!(screen.copy.is_none());
     screen.drag_scroll_tick();
-    assert_eq!(copy_offset(&screen), 3);
-    assert_eq!(copy_end(&screen), Pos { y: -3, x: 4 });
+    assert!(screen.copy.is_none());
+  }
+
+  #[tokio::test]
+  async fn release_after_drag_copies_and_leaves_copy_mode() {
+    let (mut screen, observer, mut rx) = screen_with_history().await;
+    let _ = take_notifies(&mut rx);
+    input(
+      &mut screen,
+      observer,
+      mouse(MouseEventKind::Down(MouseButton::Left), 0, 10),
+    );
+    input(
+      &mut screen,
+      observer,
+      mouse(MouseEventKind::Drag(MouseButton::Left), 4, 12),
+    );
+    input(
+      &mut screen,
+      observer,
+      mouse(MouseEventKind::Up(MouseButton::Left), 4, 12),
+    );
+    assert!(take_notifies(&mut rx).contains(&"yank"));
+    assert!(screen.copy.is_none());
+  }
+
+  #[tokio::test]
+  async fn click_without_drag_does_not_copy() {
+    let (mut screen, observer, mut rx) = screen_with_history().await;
+    let _ = take_notifies(&mut rx);
+    input(
+      &mut screen,
+      observer,
+      mouse(MouseEventKind::Down(MouseButton::Left), 0, 10),
+    );
+    input(
+      &mut screen,
+      observer,
+      mouse(MouseEventKind::Up(MouseButton::Left), 0, 10),
+    );
+    assert!(!take_notifies(&mut rx).contains(&"yank"));
   }
 
   #[tokio::test]

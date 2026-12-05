@@ -519,6 +519,7 @@ mod tests {
       config: ConfigStatus::default(),
       drag: None,
       copy: false,
+      copied: None,
       all_projects: false,
     };
 
@@ -602,6 +603,7 @@ mod tests {
       config: ConfigStatus::default(),
       drag: None,
       copy: false,
+      copied: None,
       all_projects: false,
     };
 

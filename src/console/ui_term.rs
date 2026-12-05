@@ -9,7 +9,7 @@ use crate::console::{
   theme::{BlockStyle, Theme},
   ui_tasks::progress_label,
 };
-use crate::kernel::task_path::TaskPath;
+use crate::kernel::{task_path::TaskPath, task_screen::COPY_BADGE};
 use crate::term::{
   Frame, Grid, Palette,
   cell::{CellText, TextKind},
@@ -76,6 +76,12 @@ pub fn render_term(
 
   let inner = block.inner();
   render_frame(frame, inner, grid, &theme.palette);
+  if let Some(copied) = &state.copied {
+    // The badge ends at the screen's right edge, inside a wider pane.
+    let width = inner.width.min(frame.size.width);
+    let shown = Rect::new(inner.x, inner.y, width, inner.height);
+    render_copied(copied.chars, shown, grid, &theme.palette);
+  }
 
   if active
     && let Some(cursor) = frame.cursor
@@ -88,6 +94,25 @@ pub fn render_term(
     });
     grid.cursor_style = frame.cursor_style;
   }
+}
+
+/// How many characters a copy took, in place of the COPY badge it ends:
+/// the top-right corner of `area`, in the badge's colors. Nothing when it
+/// does not fit.
+fn render_copied(chars: usize, area: Rect, grid: &mut Grid, palette: &Palette) {
+  let unit = if chars == 1 { "char" } else { "chars" };
+  let text = format!(" copied {chars} {unit} to clipboard ");
+  let width = text.width() as u16;
+  if width > area.width || area.height == 0 {
+    return;
+  }
+  let style = Style {
+    fg: palette.fg(COPY_BADGE.fg).into(),
+    bg: palette.bg(COPY_BADGE.bg).into(),
+    ..COPY_BADGE
+  };
+  let at = Rect::new(area.right() - width, area.y, width, 1);
+  grid.draw_text(at, &text, style);
 }
 
 /// In place of a terminal, what a group row stands for.
@@ -281,6 +306,7 @@ mod tests {
       config: ConfigStatus::default(),
       drag: None,
       copy: false,
+      copied: None,
       all_projects: false,
     };
     let theme = Theme::dark();
@@ -349,5 +375,35 @@ mod tests {
     render_term(grid.area(), &mut grid, &state, Some(&shown), &theme);
     let top = grid.row_text(0);
     assert!(top.contains("… • 88%"), "{top}");
+  }
+
+  #[test]
+  fn copied_notice_sits_in_the_top_right_corner() {
+    let palette = Theme::dark().palette;
+    let mut grid = Grid::new(
+      Size {
+        width: 40,
+        height: 4,
+      },
+      0,
+    );
+    render_copied(5, Rect::new(2, 1, 36, 3), &mut grid, &palette);
+    // Ends at the area's right edge, column 38, on its first row.
+    assert_eq!(
+      grid.row_text(1),
+      format!("{} copied 5 chars to clipboard", " ".repeat(9))
+    );
+    assert_eq!(grid.row_text(2), "");
+
+    // Too narrow for the whole notice: none of it.
+    let mut grid = Grid::new(
+      Size {
+        width: 20,
+        height: 2,
+      },
+      0,
+    );
+    render_copied(5, Rect::new(0, 0, 20, 2), &mut grid, &palette);
+    assert_eq!(grid.row_text(0), "");
   }
 }
