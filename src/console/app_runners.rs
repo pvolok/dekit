@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::config::Config;
+use crate::config::tui::EventBinding;
 use crate::console::{
-  app::HostMsg,
+  action::Action,
+  app::{EventWhat, TaskEvent},
+  keymap::Ran,
   link::{Link, RunnerEvent, is_code, socket_connector},
   state::ConfigStatus,
   task_tree::Node,
@@ -335,39 +338,13 @@ impl App {
       RunnerEvent::Folder(folder) => self.upsert_folder(id, folder),
       RunnerEvent::ConfigChanged => self.touch_status(id),
       RunnerEvent::Bell(remote) => {
-        let _ = self.host.send(HostMsg::Bell);
-        let local = self
-          .runner(id)
-          .and_then(|runner| runner.local.get(&remote).copied());
-        if let Some(local) = local
-          && self.shown_task() != Some(local)
-        {
-          self.state.tasks.update(local, |task| task.attention = true);
-        }
+        self.task_event(id, remote, EventWhat::Bell);
       }
       RunnerEvent::Notify(ev) => {
-        let local = self
-          .runner(id)
-          .and_then(|runner| runner.local.get(&ev.id).copied());
-        let background = local.is_some() && self.shown_task() != local;
-        let task_name = local
-          .and_then(|id| self.state.tasks.task(id))
-          .map(|task| task.name());
-        let title = match (task_name, ev.notify.title.is_empty(), background) {
-          (Some(name), true, _) => name,
-          (Some(name), false, true) => format!("{name}: {}", ev.notify.title),
-          _ => ev.notify.title,
-        };
-        let _ = self.host.send(HostMsg::Notify {
-          title,
-          body: ev.notify.body,
-          urgency: ev.notify.urgency.into(),
-        });
-        if let Some(local) = local
-          && background
-        {
-          self.state.tasks.update(local, |task| task.attention = true);
-        }
+        self.task_event(id, ev.id, EventWhat::Notify(ev.notify));
+      }
+      RunnerEvent::Exit(ev) => {
+        self.task_event(id, ev.id, EventWhat::Exit(ev.end));
       }
       RunnerEvent::Progress(ev) => {
         let local = self
@@ -396,6 +373,36 @@ impl App {
           None => self.toast(format!("{name} stopped."), false),
         }
       }
+    }
+  }
+
+  /// Runs what `tui.on` binds to what happened to a task, each binding
+  /// whose `if` matches in turn.
+  fn task_event(&mut self, id: RunnerId, remote: TaskId, what: EventWhat) {
+    let task = (self.runner(id)).and_then(|runner| runner.local.get(&remote));
+    let task = task.copied();
+    let kind = task.and_then(|task| self.state.tasks.task(task));
+    let kind = kind.map(|task| task.kind);
+    let on = &self.config.tui.on;
+    let bindings: Vec<&EventBinding> = match &what {
+      // Only `task-exit` bindings have an `if`, and it needs the task.
+      EventWhat::Exit(end) => {
+        let Some(kind) = kind else {
+          return;
+        };
+        let (ok, asked) = (end.ok(), end.asked());
+        (on.task_exit.iter())
+          .filter(|binding| binding.filter.matches(ok, asked, kind))
+          .collect()
+      }
+      EventWhat::Bell => on.task_bell.iter().collect(),
+      EventWhat::Notify(_) => on.task_notify.iter().collect(),
+    };
+    let actions: Vec<Action> =
+      bindings.into_iter().map(|b| b.action.clone()).collect();
+    let event = TaskEvent { task, what };
+    for action in actions {
+      self.run_action(action, &Ran::default(), Some(&event));
     }
   }
 
@@ -1073,6 +1080,137 @@ mod tests {
       .unwrap();
   }
 
+  /// What `tui.on` binds to a run's end runs when a run ends, on the
+  /// task it ended for; a task that had ended before the console
+  /// followed the runner sets nothing off.
+  #[tokio::test]
+  async fn a_run_ending_runs_its_bindings() {
+    use crate::{
+      config::tui::ExitFilter,
+      console::{
+        action::Action,
+        app::{HostMsg, Setup, Started, start},
+      },
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{KernelCommand, TaskRegistration, TaskSelector, Verb},
+        task::{TaskCmd, TaskDef},
+      },
+      term::Geometry,
+    };
+
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let task_id = pc.alloc_id();
+    let def = TaskDef {
+      path: Some(TaskPath::new("fails").unwrap()),
+      ..Default::default()
+    };
+    // Each run starts, then ends on its own with 3.
+    let _ack = pc.register_task(TaskRegistration::async_task(
+      task_id,
+      def,
+      |ctx, mut receiver| async move {
+        while let Some(cmd) = receiver.recv().await {
+          if let TaskCmd::Start(_) = cmd {
+            ctx.send(KernelCommand::TaskStarted);
+            ctx.send(KernelCommand::TaskStopped(ExitInfo::code(3)));
+          }
+        }
+      },
+    ));
+    let kernel = tokio::spawn(kernel.run());
+    let start_it = || {
+      pc.send(KernelCommand::Act(
+        Verb::Start,
+        TaskSelector::Id(task_id),
+        None,
+      ))
+    };
+    start_it();
+    // That run is over before the console links.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pc.list_tasks(TaskSelector::Id(task_id)).await[0]
+      .last
+      .is_none()
+    {
+      assert!(
+        tokio::time::Instant::now() < deadline,
+        "the run never ended"
+      );
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut config = Config::make_default();
+    config.tui.on.task_exit = vec![EventBinding {
+      filter: ExitFilter {
+        ok: Some(false),
+        asked: Some(false),
+        kind: None,
+      },
+      action: Action::Batch {
+        cmds: vec![
+          Action::Bell,
+          Action::Notify {
+            title: None,
+            body: None,
+            urgency: None,
+          },
+        ],
+      },
+    }];
+    let config = Arc::new(config);
+    let ctx =
+      crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+    let link =
+      Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
+    let Started { mut host, .. } = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      links: vec![link.unwrap()],
+      follow_user_config: false,
+    });
+    // What the console tells the terminal, but the paints: `n` things,
+    // or what it told by the time `wait` is up.
+    let mut told = async |n: usize, wait: Duration| {
+      let mut told = Vec::new();
+      let deadline = tokio::time::Instant::now() + wait;
+      while told.len() < n
+        && let Ok(Some(msg)) =
+          tokio::time::timeout_at(deadline, host.recv()).await
+      {
+        match msg {
+          HostMsg::Bell => told.push("bell".to_string()),
+          HostMsg::Notify { title, body, .. } => {
+            told.push(format!("notify {title}: {body}"))
+          }
+          HostMsg::Paint | HostMsg::Copy(_) | HostMsg::Exit(_) => (),
+        }
+      }
+      told
+    };
+
+    // The run that ended before is in the list it was sent, and sets off
+    // nothing.
+    assert_eq!(
+      told(1, Duration::from_millis(300)).await,
+      Vec::<String>::new()
+    );
+    start_it();
+    assert_eq!(
+      told(2, Duration::from_secs(5)).await,
+      ["bell", "notify fails: Exited with code 3"]
+    );
+
+    pc.send(KernelCommand::Quit);
+    tokio::time::timeout(Duration::from_secs(5), kernel)
+      .await
+      .unwrap()
+      .unwrap();
+  }
+
   /// A runner picked while the console shows one runner takes its place:
   /// the list is the new runner's alone, and the old one is no longer
   /// followed.
@@ -1546,6 +1684,8 @@ mod tests {
         spec: None,
         origin: None,
         progress: None,
+        run: 0,
+        last: None,
       },
       after: after.map(TaskId),
     }

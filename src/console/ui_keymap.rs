@@ -49,9 +49,9 @@ pub fn render_keymap(
       Action::ShowQuit,
       Action::NextTask,
       Action::PrevTask,
-      Action::StartTask,
-      Action::StopTask,
-      Action::RestartTask,
+      Action::StartTask { task: None },
+      Action::StopTask { task: None },
+      Action::RestartTask { task: None },
       Action::Zoom,
       Action::ShowCommandsMenu,
       Action::ShowRunnerSelect {

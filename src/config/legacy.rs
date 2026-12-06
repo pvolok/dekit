@@ -6,7 +6,9 @@ use crate::config::keymap::KeymapConfig;
 use crate::config::log::LogConfig;
 use crate::config::stop_signal::StopConfig;
 use crate::config::task::{CmdConfig, TaskConfig};
-use crate::config::tui::{SidebarConfig, ThemeMode, TipsConfig, TuiConfig};
+use crate::config::tui::{
+  EventBindings, SidebarConfig, ThemeMode, TipsConfig, TuiConfig,
+};
 use crate::kernel::task::{RestartMode, TaskKind};
 use crate::kernel::task_path::{path_name, unique};
 
@@ -49,6 +51,7 @@ impl From<crate::mprocs::config::Config> for Config {
         },
         zoom_tip: true,
         theme: ThemeMode::Auto,
+        on: EventBindings::builtin(),
       },
       keymap: KeymapConfig::classic(),
       on_init: legacy.on_init.map(Hook::LegacyAction),

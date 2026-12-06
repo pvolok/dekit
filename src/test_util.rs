@@ -41,6 +41,8 @@ pub fn task(
       reason: None,
       wanted: false,
       live: false,
+      runs: 0,
+      last: None,
       vt: None,
     },
     spec: Some(spec),

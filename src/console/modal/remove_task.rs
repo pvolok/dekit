@@ -39,9 +39,9 @@ impl Modal for RemoveTaskModal {
     }
     match key.code {
       KeyCode::Char('y') => ModalResult::Run(Action::Command {
-        command: Command::Remove {
+        command: Box::new(Command::Remove {
           target: self.target.clone(),
-        },
+        }),
       }),
       KeyCode::Char('n') | KeyCode::Esc => ModalResult::Close,
       _ => ModalResult::Keep,

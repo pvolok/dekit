@@ -114,8 +114,14 @@ once its deps are ready, so an `idle` one is waiting on them. `live:
 true` marks one the kernel will run, or keep running, without anyone
 acting (|rpc/requests#waits|); a wanted `idle` task that is not live
 waits on a dep that won't get ready by itself. Both are left out when
-false. Task-info is `{id, path, label?, kind, state, exit_code?,
-signal?, reason?, wanted?, live?, spec?, origin?}` where `path` is the space-qualified target of
+false. `run` is the number of the task's current or last run, counting
+from 1 (absent before the first), and `last` how the last run that
+ended did, kept through the runs after it: `{run, exit_code?, signal?,
+cause?}`, `cause` being absent when it ended on its own, `stop` when it
+was asked to (a stop, kill, restart, or quit, or its deps let go), and
+`ready_timeout` when it was stopped for not getting ready in time.
+Task-info is `{id, path, label?, kind, state, exit_code?, signal?,
+reason?, wanted?, live?, run?, last?, spec?, origin?}` where `path` is the space-qualified target of
 the task (`@space/path`, or just the path in the default space), `kind`
 is `service` or `job`, `spec` its definition as dekit.yaml writes an
 entry (absent for a task not made from one), and `origin` the config
@@ -172,6 +178,9 @@ changes it.
 - `task {..task-info, after?}`: a selected task, new or as it is now, listed right after `after`: the client adds it, or updates it and moves it there.
 - `folder {id, path, after?, collapsed?}`: a folder, with the default `**`, new or listed elsewhere now; `collapsed` is how a new one starts out.
 - `task-removed {id}`: the task or folder is gone.
+- `task-start {id, run}`: run `run` of a selected task started.
+- `task-ready {id, run}`: it got ready (a job never does).
+- `task-exit {id, run, exit_code?, signal?, cause?}`: it ended, as `last` then says.
 - `task-bell {id}`: a selected task's terminal signalled (bell or attention request).
 - `task-notify {id, title?, body?, urgency?}`: a selected task's terminal sent a desktop notification (`urgency`: `low`, `normal`, or `critical`, omitted when `normal`).
 - `task-progress {id, state?, value?}`: a selected task's OSC 9;4 progress indicator changed (`state`: `normal`, `error`, `indeterminate`, or `paused`; `value`: `0..=100`; `state` absent when cleared).
@@ -182,7 +191,10 @@ changes it.
 client places nothing after. Whether a target selects a task is settled
 when the task comes. A live upgrade ends a watch with `bye` (`upgrade`);
 the client watches again, and is sent `tasks` by the new image. The
-events come in the order the kernel made them. A client that stops
+events come in the order the kernel made them. `task-start`,
+`task-ready`, and `task-exit` are told as they happen, each ahead of
+the `task` the change settles in; a client that wasn't watching, or
+fell behind, is not told them again, and has `run` and `last` instead. A client that stops
 reading is sent nothing more until it reads again; one that falls more
 than a few MiB behind is sent `tasks` in place of what it missed.
 

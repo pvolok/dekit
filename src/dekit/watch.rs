@@ -1,8 +1,9 @@
 //! The `watch` session: `ls` kept current. Like a wait, it is the last
 //! request on its connection: the ok response, the selected tasks as a
-//! `tasks` event, then an event for each change to them, and
-//! `config-changed` whenever what the config is read from changes, until
-//! the client hangs up or the runner quits.
+//! `tasks` event, then an event for each change to them and each thing
+//! that happens to them (a run starting, getting ready, or ending, a
+//! bell), and `config-changed` whenever what the config is read from
+//! changes, until the client hangs up or the runner quits.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
   dekit::server::{
-    ConnCtl, ServerCtx, SessionConn, carried, event, finish, rpc_task_described,
+    ConnCtl, ServerCtx, SessionConn, carried, event, finish, rpc_run_end,
+    rpc_task_described,
   },
   kernel::{
     kernel_message::{Heard, SpaceSelector, TaskDescription, TaskSelector},
@@ -26,9 +28,10 @@ use crate::{
     ok_result,
     rpc::{
       EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_BELL,
-      EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS, EVENT_TASK_REMOVED, EVENT_TASKS,
-      RpcFolder, RpcListed, TaskBellEvent, TaskNotifyEvent, TaskProgressEvent,
-      TaskRemovedEvent, WatchTasksEvent,
+      EVENT_TASK_EXIT, EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS,
+      EVENT_TASK_READY, EVENT_TASK_REMOVED, EVENT_TASK_START, EVENT_TASKS,
+      RpcFolder, RpcListed, TaskBellEvent, TaskExitEvent, TaskNotifyEvent,
+      TaskProgressEvent, TaskRemovedEvent, TaskRunEvent, WatchTasksEvent,
     },
   },
   target::Target,
@@ -356,6 +359,9 @@ async fn notify_event(
     | TaskNotify::Bell
     | TaskNotify::Notify { .. }
     | TaskNotify::Progress(_)
+    | TaskNotify::RunStarted(_)
+    | TaskNotify::RunReady(_)
+    | TaskNotify::RunEnded(_)
       if !watch.known.contains(&from) =>
     {
       None
@@ -398,6 +404,19 @@ async fn notify_event(
       &TaskProgressEvent {
         id: from,
         progress: progress.map(Into::into),
+      },
+    )),
+    TaskNotify::RunStarted(run) => {
+      Some(event(EVENT_TASK_START, &TaskRunEvent { id: from, run }))
+    }
+    TaskNotify::RunReady(run) => {
+      Some(event(EVENT_TASK_READY, &TaskRunEvent { id: from, run }))
+    }
+    TaskNotify::RunEnded(end) => Some(event(
+      EVENT_TASK_EXIT,
+      &TaskExitEvent {
+        id: from,
+        end: rpc_run_end(end),
       },
     )),
   }

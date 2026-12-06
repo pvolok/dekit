@@ -194,11 +194,11 @@ impl KeymapConfig {
       ("l", Action::Expand),
       ("H", fold(FoldOp::Close)),
       ("L", fold(FoldOp::Open)),
-      ("s", Action::StartTask),
-      ("x", Action::StopTask),
-      ("X", Action::KillTask),
-      ("r", Action::RestartTask),
-      ("R", Action::ForceRestartTask),
+      ("s", Action::StartTask { task: None }),
+      ("x", Action::StopTask { task: None }),
+      ("X", Action::KillTask { task: None }),
+      ("r", Action::RestartTask { task: None }),
+      ("R", Action::ForceRestartTask { task: None }),
       ("e", Action::ShowEditTask),
       ("<C-c>", Action::SendKey { key: ctrl_c }),
       ("a", Action::ShowAddTask),
@@ -277,11 +277,11 @@ impl KeymapConfig {
       ("?", Action::ToggleKeymapWindow),
       ("d", Action::Detach),
       ("q", Action::ShowQuit),
-      ("ts", Action::StartTask),
-      ("tx", Action::StopTask),
-      ("tX", Action::KillTask),
-      ("tr", Action::RestartTask),
-      ("tR", Action::ForceRestartTask),
+      ("ts", Action::StartTask { task: None }),
+      ("tx", Action::StopTask { task: None }),
+      ("tX", Action::KillTask { task: None }),
+      ("tr", Action::RestartTask { task: None }),
+      ("tR", Action::ForceRestartTask { task: None }),
       ("te", Action::ShowEditTask),
       ("ta", Action::ShowAddTask),
       ("tC", Action::ShowDuplicateTask),
@@ -323,6 +323,20 @@ fn tables_opened<'a>(action: &'a Action, into: &mut Vec<&'a str>) {
   }
 }
 
+/// An action: `{action: ..., ...}`, or its bare name for one without
+/// fields (`quit` for `{action: quit}`).
+pub(crate) fn parse_action(node: &CfgNode<'_>) -> Result<Action> {
+  let raw = match node.raw().clone() {
+    serde_yaml::Value::String(name) => {
+      let mut map = serde_yaml::Mapping::new();
+      map.insert("action".into(), name.into());
+      serde_yaml::Value::Mapping(map)
+    }
+    raw => raw,
+  };
+  serde_yaml::from_value(raw).map_err(|err| node.error(err))
+}
+
 fn add_keys(
   into: &mut Bindings,
   node: &CfgNode<'_>,
@@ -344,17 +358,7 @@ fn add_keys(
       into.shift_remove(&keys);
       continue;
     }
-    let raw = event.raw().clone();
-    // `q: quit` is shorthand for `q: {action: quit}`.
-    let raw = match raw {
-      serde_yaml::Value::String(name) => {
-        let mut map = serde_yaml::Mapping::new();
-        map.insert("action".into(), name.into());
-        serde_yaml::Value::Mapping(map)
-      }
-      raw => raw,
-    };
-    let event: Action = serde_yaml::from_value(raw)?;
+    let event = parse_action(&event)?;
     // It takes the place of what it starts, and of what starts it: of
     // a default without a word, of a binding next to it with one.
     added.retain(|(other, bound)| {
@@ -486,7 +490,7 @@ keymap:
     .unwrap();
     let leader =
       |keys: &str| config.tables[LEADER].get(&KeySeq::parse(keys).unwrap());
-    assert_eq!(leader("t"), Some(&Action::RestartTask));
+    assert_eq!(leader("t"), Some(&Action::RestartTask { task: None }));
     assert_eq!(leader("tr"), None);
     assert_eq!(leader("z"), Some(&Action::Zoom));
 
@@ -565,7 +569,10 @@ keymap:
         action(&keymap, group, "<C-a><Tab>"),
         Some(Action::ToggleFocus)
       );
-      assert_eq!(action(&keymap, group, "<C-a>tr"), Some(Action::RestartTask));
+      assert_eq!(
+        action(&keymap, group, "<C-a>tr"),
+        Some(Action::RestartTask { task: None })
+      );
       // Twice, it is sent on.
       let sent = action(&keymap, group, "<C-a><C-a>");
       assert_eq!(sent, Some(Action::SendOpener));
@@ -708,7 +715,7 @@ keymap:
       let restart = [ctrl_f.clone(), ru('е', 't', none), ru('к', 'r', none)];
       assert_eq!(
         press_keys(&keymap, group, &restart).0,
-        Some(Action::RestartTask)
+        Some(Action::RestartTask { task: None })
       );
       // The opener is kept as it matched, and sent on so.
       let twice = [ctrl_f.clone(), ctrl_f.clone()];

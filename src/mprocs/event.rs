@@ -89,14 +89,14 @@ impl AppEvent {
       AppEvent::Quit => Action::Down,
       // mprocs force-quit: a hard kill of everything, then quit.
       AppEvent::ForceQuit => Action::Command {
-        command: Command::Batch {
+        command: Box::new(Command::Batch {
           commands: vec![
             Command::Kill {
               target: Target::glob("**"),
             },
             Command::Down,
           ],
-        },
+        }),
       },
       AppEvent::ToggleFocus => Action::ToggleFocus,
       AppEvent::FocusProcs => Action::FocusTasks,
@@ -106,23 +106,23 @@ impl AppEvent {
       AppEvent::NextProc => Action::NextTask,
       AppEvent::PrevProc => Action::PrevTask,
       AppEvent::SelectProc { index } => Action::SelectTask { index },
-      AppEvent::StartProc => Action::StartTask,
-      AppEvent::TermProc => Action::StopTask,
-      AppEvent::KillProc => Action::KillTask,
-      AppEvent::RestartProc => Action::RestartTask,
+      AppEvent::StartProc => Action::StartTask { task: None },
+      AppEvent::TermProc => Action::StopTask { task: None },
+      AppEvent::KillProc => Action::KillTask { task: None },
+      AppEvent::RestartProc => Action::RestartTask { task: None },
       AppEvent::RestartAll => Action::RestartAll,
-      AppEvent::RenameProc { name } => Action::RenameTask { name },
-      AppEvent::ForceRestartProc => Action::ForceRestartTask,
+      AppEvent::RenameProc { name } => Action::RenameTask { name, task: None },
+      AppEvent::ForceRestartProc => Action::ForceRestartTask { task: None },
       AppEvent::ForceRestartAll => Action::ForceRestartAll,
       AppEvent::ShowAddProc => Action::ShowAddTask,
       AppEvent::ShowRenameProc => Action::ShowEditTask,
       AppEvent::AddProc { cmd, name } => Action::AddTask { cmd, name },
-      AppEvent::DuplicateProc => Action::DuplicateTask,
+      AppEvent::DuplicateProc => Action::DuplicateTask { task: None },
       AppEvent::ShowRemoveProc => Action::ShowRemoveTask,
       AppEvent::RemoveProc { id } => Action::Command {
-        command: crate::command::Command::Remove {
+        command: Box::new(crate::command::Command::Remove {
           target: crate::target::Target::Id(id),
-        },
+        }),
       },
       AppEvent::CloseCurrentModal => Action::CloseCurrentModal,
       AppEvent::ScrollDownLines { n } => Action::ScrollDown {

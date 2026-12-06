@@ -12,8 +12,8 @@ pub use crate::term::ScreenHandle;
 use super::logs::LogStore;
 use super::sub_trie::SubMode;
 use super::task::{
-  ExitInfo, NextRun, RestartMode, StateReason, Task, TaskCmd, TaskDef, TaskId,
-  TaskKind, TaskState,
+  ExitInfo, NextRun, RestartMode, RunEnd, StateReason, Task, TaskCmd, TaskDef,
+  TaskId, TaskKind, TaskState,
 };
 use super::task_key::{TaskKey, TaskSpaceId};
 use super::task_path::TaskPath;
@@ -622,6 +622,10 @@ pub struct TaskInfo {
   /// The kernel will run it, or keep it running, without anyone acting.
   /// Idle, wanted, and not live: a dep won't get ready by itself.
   pub live: bool,
+  /// Runs started: the current or last one's number.
+  pub runs: u64,
+  /// How the last run that ended did.
+  pub last: Option<RunEnd>,
   pub vt: Option<ScreenHandle>,
 }
 

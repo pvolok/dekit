@@ -15,7 +15,7 @@ use crate::{
   command::Command,
   config::config::Config,
   console::{
-    action::{Action, CopyMove, RunnerTab, ScrollUnit},
+    action::{Action, CopyMove, RunnerTab, ScrollUnit, TaskRef},
     app_layout::AppLayout,
     keymap::{Keymap, KeymapGroup, Lookup, Pending, Ran},
     link::{Link, RunnerEvent},
@@ -29,6 +29,7 @@ use crate::{
     pane::{Pane, PaneCtl, PaneEvent},
     state::{ConfigStatus, Copied, Scope, State},
     task_tree::{Node, TaskTree},
+    task_view::TaskView,
     theme::{BlockTheme, Theme},
     ui_header::{HeaderInfo, render_header},
     ui_keymap::render_keymap,
@@ -41,7 +42,11 @@ use crate::{
     task_path::{TaskPath, path_name, unique},
   },
   protocol::{
-    ScreenCommand, TermCaps, caps::Background, screen as wire_screen,
+    ScreenCommand, TermCaps,
+    caps::Background,
+    ctl::{NotifyEvent, NotifyUrgency as WireUrgency},
+    rpc::{RpcExitCause, RpcRunEnd},
+    screen as wire_screen,
   },
   spec::TaskSpec,
   target::Target,
@@ -78,6 +83,32 @@ pub enum AppMsg {
   Action(Action),
   /// The user config changed, as it reads now.
   UserConfig(Arc<Config>),
+}
+
+/// What happened to a task, for the actions `tui.on` binds to it.
+pub struct TaskEvent {
+  /// Its id in the list; none for a task the list has no place for.
+  pub task: Option<TaskId>,
+  pub what: EventWhat,
+}
+
+pub enum EventWhat {
+  /// A run ended.
+  Exit(RpcRunEnd),
+  /// Its terminal rang the bell or asked for attention.
+  Bell,
+  /// Its terminal sent a desktop notification.
+  Notify(NotifyEvent),
+}
+
+/// How a run ended, as a notification says.
+fn exit_text(end: &RpcRunEnd) -> String {
+  match (end.cause, end.exit_code, end.signal) {
+    (Some(RpcExitCause::ReadyTimeout), _, _) => "Not ready in time".into(),
+    (_, Some(code), _) => format!("Exited with code {code}"),
+    (_, None, Some(signal)) => format!("Killed by signal {signal}"),
+    (_, None, None) => "Exited".into(),
+  }
 }
 
 /// What a console tells its host.
@@ -555,7 +586,7 @@ impl App {
     match self.keymap.lookup(group, &mut self.state.pending, &key) {
       Lookup::Action(action, ran) => {
         let action = action.clone();
-        self.run_action(action, &ran);
+        self.run_action(action, &ran, None);
       }
       // Unbound keys go to the process; in copy mode the keymap is the
       // whole vocabulary, so they are dropped rather than fed to the
@@ -569,16 +600,22 @@ impl App {
   }
 
   pub(super) fn handle_action(&mut self, action: Action) {
-    self.run_action(action, &Ran::default());
+    self.run_action(action, &Ran::default(), None);
   }
 
-  /// Runs an action with the keys behind it; none for an action from
-  /// anywhere but a key's binding.
-  fn run_action(&mut self, action: Action, ran: &Ran) {
+  /// Runs an action with the keys behind it, none for an action from
+  /// anywhere but a key's binding, and the event that ran it, if one
+  /// did: an action given `task: $event` acts on the event's task.
+  pub(super) fn run_action(
+    &mut self,
+    action: Action,
+    ran: &Ran,
+    event: Option<&TaskEvent>,
+  ) {
     match action {
       Action::Batch { cmds } => {
         for cmd in cmds {
-          self.run_action(cmd, ran);
+          self.run_action(cmd, ran, event);
         }
       }
 
@@ -602,7 +639,7 @@ impl App {
           }
         });
       }
-      Action::Command { command } => self.issue(command),
+      Action::Command { command } => self.issue(*command),
 
       Action::ToggleFocus => self.state.scope = self.state.scope.toggle(),
       Action::FocusTasks => self.state.scope = Scope::Tasks,
@@ -687,23 +724,24 @@ impl App {
       }
       Action::SelectTask { index } => self.state.tasks.select_task(index),
 
-      Action::StartTask => {
-        self.issue_selected(|target| Command::Start { target })
+      Action::StartTask { task } => {
+        self.issue_subject(task, event, |target| Command::Start { target })
       }
-      Action::StopTask => {
-        self.issue_selected(|target| Command::Stop { target })
+      Action::StopTask { task } => {
+        self.issue_subject(task, event, |target| Command::Stop { target })
       }
-      Action::KillTask => {
-        self.issue_selected(|target| Command::Kill { target })
+      Action::KillTask { task } => {
+        self.issue_subject(task, event, |target| Command::Kill { target })
       }
-      Action::VetoTask => {
-        self.issue_selected(|target| Command::Veto { target })
+      Action::VetoTask { task } => {
+        self.issue_subject(task, event, |target| Command::Veto { target })
       }
-      Action::RestartTask => {
-        self.issue_selected(|target| Command::Restart { target })
+      Action::RestartTask { task } => {
+        self.issue_subject(task, event, |target| Command::Restart { target })
       }
-      Action::ForceRestartTask => {
-        self.issue_selected(|target| Command::ForceRestart { target })
+      Action::ForceRestartTask { task } => {
+        self
+          .issue_subject(task, event, |target| Command::ForceRestart { target })
       }
       // Every task of the runner in focus, not of every runner shown.
       Action::RestartAll => self.issue(Command::Restart {
@@ -722,8 +760,8 @@ impl App {
       Action::MoveTaskDown => self.move_selected(true),
       Action::ShowReload => self.show_reload(),
       Action::ShowWriteBack => self.show_write_back(Vec::new()),
-      Action::SaveToConfig => {
-        if let Some(task) = self.state.current_task() {
+      Action::SaveToConfig { task } => {
+        if let Some(task) = self.subject(task, event) {
           let id = task.id;
           self.show_write_back(vec![id]);
         }
@@ -757,8 +795,8 @@ impl App {
           (Err(err), Ok(_)) => log::warn!("Cannot add task '{path}': {err}"),
         }
       }
-      Action::DuplicateTask => {
-        if let Some(task) = self.state.current_task() {
+      Action::DuplicateTask { task } => {
+        if let Some(task) = self.subject(task, event) {
           let (runner, remote) = (task.runner, task.remote);
           let name = self.unique_label(runner, &task.name(), None);
           self.issue_on(
@@ -772,8 +810,8 @@ impl App {
           );
         }
       }
-      Action::RenameTask { name } => {
-        if let Some(task) = self.state.current_task() {
+      Action::RenameTask { name, task } => {
+        if let Some(task) = self.subject(task, event) {
           let (runner, remote, id) = (task.runner, task.remote, task.id);
           let name = self.unique_label(runner, &name, Some(id));
           self.issue_on(
@@ -830,7 +868,100 @@ impl App {
           self.handle_action(Action::SendKey { key: key.clone() });
         }
       }
+      Action::Bell => {
+        let _ = self.host.send(HostMsg::Bell);
+      }
+      Action::Notify {
+        title,
+        body,
+        urgency,
+      } => self.notify(event, title, body, urgency),
+      Action::Attention { task } => {
+        let shown = self.shown_task();
+        if let Some(id) = self.subject(task, event).map(|task| task.id)
+          && shown != Some(id)
+        {
+          self.state.tasks.update(id, |task| task.attention = true);
+        }
+      }
     }
+  }
+
+  /// The task an action acts on: the selected one, or the one `task`
+  /// names.
+  fn subject(
+    &self,
+    task: Option<TaskRef>,
+    event: Option<&TaskEvent>,
+  ) -> Option<&TaskView> {
+    match task {
+      None => self.state.current_task(),
+      Some(TaskRef::Event) => self.event_task(event),
+    }
+  }
+
+  /// The task the event happened to.
+  fn event_task(&self, event: Option<&TaskEvent>) -> Option<&TaskView> {
+    let task = event.and_then(|event| event.task)?;
+    self.state.tasks.task(task)
+  }
+
+  /// Runs a command on the selected task or every task in the selected
+  /// group, or on the one `task` names.
+  fn issue_subject(
+    &self,
+    task: Option<TaskRef>,
+    event: Option<&TaskEvent>,
+    make: fn(Target) -> Command,
+  ) {
+    match task {
+      None => self.issue_selected(make),
+      Some(_) => {
+        if let Some(task) = self.subject(task, event) {
+          self.issue_on(task.runner, make(Target::Id(task.remote)));
+        }
+      }
+    }
+  }
+
+  /// A notification of the task: what is not given comes from the event.
+  /// A task's own notification is titled with its name when another
+  /// one is shown.
+  fn notify(
+    &self,
+    event: Option<&TaskEvent>,
+    title: Option<String>,
+    body: Option<String>,
+    urgency: Option<WireUrgency>,
+  ) {
+    let task = match event {
+      Some(_) => self.event_task(event),
+      None => self.state.current_task(),
+    };
+    let name = task.map(|task| task.name());
+    let background =
+      task.is_some_and(|task| self.shown_task() != Some(task.id));
+    let (said, said_body, said_urgency) = match event.map(|event| &event.what) {
+      Some(EventWhat::Notify(notify)) => {
+        (notify.title.clone(), notify.body.clone(), notify.urgency)
+      }
+      Some(EventWhat::Exit(end)) => {
+        (String::new(), exit_text(end), WireUrgency::Normal)
+      }
+      Some(EventWhat::Bell) | None => {
+        (String::new(), String::new(), WireUrgency::Normal)
+      }
+    };
+    let title = title.unwrap_or_else(|| match (name, said.is_empty()) {
+      (Some(name), true) => name,
+      (Some(name), false) if background => format!("{name}: {said}"),
+      _ => said,
+    });
+    let _ = self.host.send(HostMsg::Notify {
+      title,
+      body: body.unwrap_or(said_body),
+      urgency: urgency.unwrap_or(said_urgency).into(),
+    });
   }
 
   /// Whether a runner shown has a project to reload and write back to;

@@ -426,13 +426,13 @@ impl App {
         let edited = self.state.config.edited.contains(&task.id);
         let mut items = vec![
           if active {
-            item("Stop", Action::StopTask)
+            item("Stop", Action::StopTask { task: None })
           } else {
-            item("Start", Action::StartTask)
+            item("Start", Action::StartTask { task: None })
           },
-          item("Restart", Action::RestartTask),
-          item("Force restart", Action::ForceRestartTask),
-          item("Kill", Action::KillTask).enabled(active),
+          item("Restart", Action::RestartTask { task: None }),
+          item("Force restart", Action::ForceRestartTask { task: None }),
+          item("Kill", Action::KillTask { task: None }).enabled(active),
           item("Edit…", Action::ShowEditTask).separated(),
           item("Duplicate…", Action::ShowDuplicateTask),
           item("Copy command", Action::CopyTaskCommand),
@@ -441,7 +441,10 @@ impl App {
           item("Zoom", Action::Zoom).separated(),
         ];
         if own {
-          items.push(item("Save to the config…", Action::SaveToConfig));
+          items.push(item(
+            "Save to the config…",
+            Action::SaveToConfig { task: None },
+          ));
         } else if edited {
           items.push(item("Write back to the config…", Action::ShowWriteBack));
         }
@@ -452,10 +455,10 @@ impl App {
         let runner = self.runner_at(path.as_str());
         let of_runner = runner.as_ref().is_some_and(|(_, rest)| rest.is_none());
         let mut items = vec![
-          item("Start all", Action::StartTask),
-          item("Stop all", Action::StopTask)
+          item("Start all", Action::StartTask { task: None }),
+          item("Stop all", Action::StopTask { task: None })
             .enabled(self.state.tasks.any_active(path)),
-          item("Restart all", Action::RestartTask),
+          item("Restart all", Action::RestartTask { task: None }),
           item("Add a task here…", Action::ShowAddTask).separated(),
           if group.collapsed {
             item("Expand", Action::Expand)

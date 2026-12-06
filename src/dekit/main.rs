@@ -1842,6 +1842,8 @@ mod tests {
       spec: None,
       origin: None,
       progress,
+      run: 0,
+      last: None,
     }
   }
 

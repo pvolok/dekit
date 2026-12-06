@@ -26,8 +26,9 @@ use super::{
   path_trie::PathConflict,
   sub_trie::SubMode,
   task::{
-    Effects, ExitInfo, INIT_TASK_ID, NextRun, Run, STOP_TIMEOUT, Task, TaskCmd,
-    TaskDef, TaskEffect, TaskHandle, TaskId, TaskKind, TaskNotify, TaskState,
+    Effects, ExitInfo, INIT_TASK_ID, NextRun, Run, RunEnd, STOP_TIMEOUT, Task,
+    TaskCmd, TaskDef, TaskEffect, TaskHandle, TaskId, TaskKind, TaskNotify,
+    TaskState,
   },
   task_key::{TaskKey, TaskSpaceId},
   task_path::TaskPath,
@@ -276,6 +277,8 @@ impl Graph {
       killed: false,
       attempts: 0,
       last_start: None,
+      runs: 0,
+      last: None,
       deadline: None,
       wanted: false,
       supported: false,
@@ -347,6 +350,13 @@ impl Graph {
         && handle.state == TaskState::Stopping
         && handle.ready.timeout().is_some();
       handle.attempts = saved.attempts;
+      // An older runner counted no runs: one it left going, or ended,
+      // is the first.
+      handle.runs = match handle.state {
+        TaskState::Idle => saved.runs,
+        _ => saved.runs.max(1),
+      };
+      handle.last = saved.last.map(Into::into);
       handle.last_start = saved.last_start_secs_ago.map(|secs| {
         self
           .now
@@ -1031,6 +1041,8 @@ impl Graph {
           reason: None,
           wanted: false,
           live: false,
+          runs: 0,
+          last: None,
           vt: None,
         },
       };
@@ -1916,14 +1928,31 @@ impl Graph {
       };
       self.land_exit(task_id, info);
     } else {
+      self.end_run(task_id, info, true);
       self.set_state(task_id, TaskState::Idle);
     }
+  }
+
+  /// Records how the run ended, and tells of it ahead of the state it
+  /// lands in.
+  fn end_run(&mut self, task_id: TaskId, info: ExitInfo, asked: bool) {
+    let Some(task) = self.tasks.get_mut(&task_id) else {
+      return;
+    };
+    let end = RunEnd {
+      run: task.runs,
+      info,
+      asked,
+    };
+    task.last = Some(end);
+    self.notify_task(task_id, TaskNotify::RunEnded(end));
   }
 
   /// The task ended on its own (or failed to start): a job's success is
   /// done; else it backs off and retries if its restart mode says so, or
   /// stays exited.
   fn land_exit(&mut self, task_id: TaskId, info: ExitInfo) {
+    self.end_run(task_id, info, false);
     let Some(task) = self.tasks.get_mut(&task_id) else {
       return;
     };
@@ -1962,6 +1991,10 @@ impl Graph {
     let (old_state, start_failed) = (task.state, task.start_failed);
     task.state = state;
     task.epoch += 1;
+    if state == TaskState::Starting {
+      task.runs += 1;
+    }
+    let run = task.runs;
     task.killed = false;
     task.start_failed = false;
     task.stop_timed_out = false;
@@ -1977,6 +2010,18 @@ impl Graph {
     self
       .transitions
       .push((task_id, old_state, state, start_failed));
+    match state {
+      TaskState::Starting => {
+        self.notify_task(task_id, TaskNotify::RunStarted(run))
+      }
+      TaskState::Ready => self.notify_task(task_id, TaskNotify::RunReady(run)),
+      TaskState::Idle
+      | TaskState::Running
+      | TaskState::Stopping
+      | TaskState::Backoff(_)
+      | TaskState::Done(_)
+      | TaskState::Exited(_) => (),
+    }
     self.enqueue(task_id);
     if was_satisfied != now_satisfied {
       // Dependents' `supported` depends on whether this task is satisfied.
@@ -2403,6 +2448,8 @@ impl Graph {
       reason: task.reason(),
       wanted: task.wanted,
       live: task.live,
+      runs: task.runs,
+      last: task.last,
       vt: task.vt.clone(),
     })
   }
@@ -2796,6 +2843,8 @@ impl Graph {
         last_start_secs_ago: task
           .last_start
           .map(|start| self.now.saturating_duration_since(start).as_secs()),
+        runs: task.runs,
+        last: task.last.map(Into::into),
         timer_ms: task.deadline.map(|deadline| {
           deadline.saturating_duration_since(self.now).as_millis() as u64
         }),
@@ -2838,7 +2887,7 @@ impl Graph {
     }
   }
 
-  fn on_task_signal(&mut self, from: TaskId, notify: TaskNotify) {
+  fn notify_task(&mut self, from: TaskId, notify: TaskNotify) {
     let Some(task) = self.tasks.get(&from) else {
       return;
     };
@@ -2888,7 +2937,10 @@ impl Graph {
       TaskNotify::Removed
       | TaskNotify::Bell
       | TaskNotify::Notify { .. }
-      | TaskNotify::Progress(_) => (None, None),
+      | TaskNotify::Progress(_)
+      | TaskNotify::RunStarted(_)
+      | TaskNotify::RunReady(_)
+      | TaskNotify::RunEnded(_) => (None, None),
       TaskNotify::FolderAdded { .. } => (None, self.listed_before(from)),
       _ => (self.describe(from).map(Box::new), self.listed_before(from)),
     };
@@ -3444,14 +3496,14 @@ impl Kernel {
         self.graph.on_task_stopped(msg.from, info)
       }
       KernelCommand::TaskBell => {
-        self.graph.on_task_signal(msg.from, TaskNotify::Bell);
+        self.graph.notify_task(msg.from, TaskNotify::Bell);
       }
       KernelCommand::TaskNotify {
         title,
         body,
         urgency,
       } => {
-        self.graph.on_task_signal(
+        self.graph.notify_task(
           msg.from,
           TaskNotify::Notify {
             title,
@@ -3463,7 +3515,7 @@ impl Kernel {
       KernelCommand::TaskProgress(progress) => {
         self
           .graph
-          .on_task_signal(msg.from, TaskNotify::Progress(progress));
+          .notify_task(msg.from, TaskNotify::Progress(progress));
       }
 
       KernelCommand::StateTimeout(task_id, epoch) => {

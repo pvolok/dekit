@@ -37,12 +37,15 @@ use crate::{
       KernelCommand, KernelSnapshot, MoveError, RegisterError, ScreenHandle,
       TaskContext, TaskDescription, TaskExplain, TaskInfo, TaskSelector,
     },
-    task::{StateReason, TaskKind, TaskState},
+    task::{RunEnd, StateReason, TaskKind, TaskState},
   },
   protocol::{
     ActResult, ConnReceiver, ConnSender, CtlMsg, QuitResult, RpcError,
     RpcRequest, RpcState, RpcTaskInfo, RpcWhy, RpcWhyDep, ScreenResult,
-    TaskListResult, codes, ctl::Hello, ok_result, rpc::UpgradeResult,
+    TaskListResult, codes,
+    ctl::Hello,
+    ok_result,
+    rpc::{RpcExitCause, RpcRunEnd, UpgradeResult},
     server_hello,
   },
   runner::{
@@ -976,6 +979,22 @@ pub(crate) fn rpc_task_info(task: &TaskInfo) -> RpcTaskInfo {
       .as_ref()
       .and_then(|vt| vt.load().progress)
       .map(Into::into),
+    run: task.runs,
+    last: task.last.map(rpc_run_end),
+  }
+}
+
+pub(crate) fn rpc_run_end(end: RunEnd) -> RpcRunEnd {
+  let cause = match (end.asked, end.info.ready_timeout) {
+    (true, _) => Some(RpcExitCause::Stop),
+    (false, true) => Some(RpcExitCause::ReadyTimeout),
+    (false, false) => None,
+  };
+  RpcRunEnd {
+    run: end.run,
+    exit_code: end.info.code,
+    signal: end.info.signal,
+    cause,
   }
 }
 

@@ -906,6 +906,8 @@ fn restored_running_task_follows_the_new_ready_check() {
     saved_pin: false,
     attempts: 0,
     last_start_secs_ago: Some(40),
+    runs: 0,
+    last: None,
     timer_ms: Some(5000),
     spec: None,
     run_spec: None,
@@ -3173,6 +3175,8 @@ fn saved_task(state: snap::TaskState) -> snap::Task {
     saved_pin: false,
     attempts: 0,
     last_start_secs_ago: Some(40),
+    runs: 0,
+    last: None,
     timer_ms: Some(4000),
     spec: None,
     run_spec: None,
@@ -4314,7 +4318,10 @@ async fn listen(pc: &TaskContext) -> UnboundedReceiver<Heard> {
         | TaskNotify::Changed { .. }
         | TaskNotify::Bell
         | TaskNotify::Notify { .. }
-        | TaskNotify::Progress(_) => continue,
+        | TaskNotify::Progress(_)
+        | TaskNotify::RunStarted(_)
+        | TaskNotify::RunReady(_)
+        | TaskNotify::RunEnded(_) => continue,
       };
       if tx.send(heard).is_err() {
         break;
@@ -5300,6 +5307,25 @@ async fn a_listen_is_told_the_list_then_its_changes() {
   fx.pc
     .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(db), None));
   assert_eq!(fx.recv().await, ("db", RecordedCmd::Start));
+  // The run starting is told as it happens, ahead of the state the
+  // graph settles in.
+  match next().await {
+    Listened::Notify {
+      from,
+      notify: TaskNotify::RunStarted(1),
+      now: None,
+      ..
+    } => assert_eq!(from, db),
+    heard => panic!("expected run 1 started, heard {heard:?}"),
+  }
+  // It is ready at once: told before the state too.
+  assert!(matches!(
+    next().await,
+    Listened::Notify {
+      notify: TaskNotify::RunReady(1),
+      ..
+    }
+  ));
   match next().await {
     Listened::Notify {
       from,
@@ -5334,4 +5360,127 @@ async fn a_listen_is_told_the_list_then_its_changes() {
     }
   }
   fx.quit(handle).await;
+}
+
+/// Each run has a number, and how the last one ended outlives the runs
+/// after it; each start, ready, and end is told as it happens.
+#[tokio::test]
+async fn runs_are_numbered_and_the_last_end_is_kept() {
+  let mut fx = Fixture::new();
+  let a = fx.add("a", path_def("a"));
+  let handle = fx.run();
+  let mut heard = notices(&fx.pc);
+  let mut runs = async || {
+    let mut told = Vec::new();
+    while let Ok((_, notify)) = heard.try_recv() {
+      match notify {
+        TaskNotify::RunStarted(run) => told.push(format!("start {run}")),
+        TaskNotify::RunReady(run) => told.push(format!("ready {run}")),
+        TaskNotify::RunEnded(end) => told.push(format!(
+          "end {} {:?} asked={}",
+          end.run, end.info.code, end.asked
+        )),
+        _ => (),
+      }
+    }
+    told
+  };
+  let info = async |pc: &TaskContext| {
+    let list = pc.list_tasks(TaskSelector::Id(a)).await;
+    let task = list.into_iter().next().unwrap();
+    (task.runs, task.last)
+  };
+
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(a), None));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Start));
+  fx.flush().await;
+  assert_eq!(runs().await, ["start 1", "ready 1"]);
+  assert_eq!(info(&fx.pc).await, (1, None));
+
+  // It ends on its own.
+  fx.pc.send_msg(a, Report::Stopped(ExitInfo::code(1)));
+  fx.flush().await;
+  assert_eq!(runs().await, ["end 1 Some(1) asked=false"]);
+  let ended = RunEnd {
+    run: 1,
+    info: ExitInfo::code(1),
+    asked: false,
+  };
+  assert_eq!(info(&fx.pc).await, (1, Some(ended)));
+
+  // Started again, the last end stays until this run ends.
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(a), None));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Start));
+  fx.flush().await;
+  assert_eq!(runs().await, ["start 2", "ready 2"]);
+  assert_eq!(info(&fx.pc).await, (2, Some(ended)));
+
+  // A restart ends a run that was asked to, and starts the next.
+  fx.pc
+    .send(KernelCommand::Act(Verb::Restart, TaskSelector::Id(a), None));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Stop));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Start));
+  fx.flush().await;
+  assert_eq!(
+    runs().await,
+    ["end 2 Some(0) asked=true", "start 3", "ready 3"]
+  );
+  let asked = RunEnd {
+    run: 2,
+    info: ExitInfo::code(0),
+    asked: true,
+  };
+  assert_eq!(info(&fx.pc).await, (3, Some(asked)));
+
+  fx.quit(handle).await;
+}
+
+/// Run numbers and the last end are carried across a live upgrade.
+#[test]
+fn runs_and_the_last_end_are_restored() {
+  let last = RunEnd {
+    run: 4,
+    info: ExitInfo::signal(9),
+    asked: true,
+  };
+  let saved = snap::Task {
+    runs: 5,
+    last: Some(last.into()),
+    ..saved_task(snap::TaskState::Ready {})
+  };
+  let mut kernel = Kernel::new();
+  kernel
+    .graph
+    .register_task_with_id(
+      TaskId(1),
+      path_def("a"),
+      Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
+      Some(&saved),
+    )
+    .unwrap();
+  let task = &kernel.graph.tasks[&TaskId(1)];
+  assert_eq!((task.runs, task.last), (5, Some(last)));
+}
+
+/// A task an older runner left going, which counted no runs, is on its
+/// first; an idle one has run none.
+#[test]
+fn a_run_an_older_runner_left_going_is_the_first() {
+  let restored = |state| {
+    let mut kernel = Kernel::new();
+    kernel
+      .graph
+      .register_task_with_id(
+        TaskId(1),
+        path_def("a"),
+        Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
+        Some(&saved_task(state)),
+      )
+      .unwrap();
+    kernel.graph.tasks[&TaskId(1)].runs
+  };
+  assert_eq!(restored(snap::TaskState::Ready {}), 1);
+  assert_eq!(restored(snap::TaskState::Idle {}), 0);
 }

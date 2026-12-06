@@ -110,6 +110,12 @@ pub mod v1 {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_start_secs_ago: Option<u64>,
+    /// Runs started; an older runner counted none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs: u64,
+    /// How the last run that ended did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<RunEnd>,
     /// Remaining stop-grace, backoff, or ready-timeout time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timer_ms: Option<u64>,
@@ -179,6 +185,20 @@ pub mod v1 {
     pub signal: Option<i32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready_timeout: bool,
+  }
+
+  /// `crate::kernel::task::RunEnd`.
+  #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+  #[serde(deny_unknown_fields)]
+  pub struct RunEnd {
+    pub run: u64,
+    pub info: ExitInfo,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
+  }
+
+  fn is_zero(n: &u64) -> bool {
+    *n == 0
   }
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -674,6 +694,26 @@ impl From<ExitInfo> for crate::kernel::task::ExitInfo {
       code: info.code,
       signal: info.signal,
       ready_timeout: info.ready_timeout,
+    }
+  }
+}
+
+impl From<crate::kernel::task::RunEnd> for RunEnd {
+  fn from(end: crate::kernel::task::RunEnd) -> Self {
+    RunEnd {
+      run: end.run,
+      info: end.info.into(),
+      asked: end.asked,
+    }
+  }
+}
+
+impl From<RunEnd> for crate::kernel::task::RunEnd {
+  fn from(end: RunEnd) -> Self {
+    crate::kernel::task::RunEnd {
+      run: end.run,
+      info: end.info.into(),
+      asked: end.asked,
     }
   }
 }

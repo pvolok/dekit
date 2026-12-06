@@ -17,9 +17,10 @@ use crate::protocol::{
   ctl::Hello,
   rpc::{
     EVENT_CONFIG_CHANGED, EVENT_FOLDER, EVENT_TASK, EVENT_TASK_BELL,
-    EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS, EVENT_TASK_REMOVED, EVENT_TASKS,
-    FEATURE_WATCH, RpcFolder, RpcListed, TaskBellEvent, TaskNotifyEvent,
-    TaskProgressEvent, TaskRemovedEvent, WatchTasksEvent,
+    EVENT_TASK_EXIT, EVENT_TASK_NOTIFY, EVENT_TASK_PROGRESS,
+    EVENT_TASK_REMOVED, EVENT_TASKS, FEATURE_WATCH, RpcFolder, RpcListed,
+    TaskBellEvent, TaskExitEvent, TaskNotifyEvent, TaskProgressEvent,
+    TaskRemovedEvent, WatchTasksEvent,
   },
 };
 use crate::runner::RunnerSpec;
@@ -231,6 +232,8 @@ pub enum RunnerEvent {
   Notify(TaskNotifyEvent),
   /// A task's OSC 9;4 progress changed.
   Progress(TaskProgressEvent),
+  /// A task's run ended.
+  Exit(TaskExitEvent),
   /// The runner is gone, or can't be followed: why, unless it quit.
   Lost(Option<String>),
 }
@@ -279,6 +282,7 @@ async fn watch(
       EVENT_TASK_PROGRESS => {
         serde_json::from_value(params).map(RunnerEvent::Progress)
       }
+      EVENT_TASK_EXIT => serde_json::from_value(params).map(RunnerEvent::Exit),
       _ => continue,
     };
     match parsed {

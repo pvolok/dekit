@@ -250,6 +250,51 @@ pub struct RpcTaskInfo {
   /// Active OSC 9;4 progress indicator, when set.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub progress: Option<RpcProgress>,
+  /// Runs started: the current or last one's number; absent before the
+  /// first.
+  #[serde(default, skip_serializing_if = "is_zero")]
+  pub run: u64,
+  /// How the last run that ended did; it outlives restarts.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last: Option<RpcRunEnd>,
+}
+
+fn is_zero(n: &u64) -> bool {
+  *n == 0
+}
+
+/// How a run ended, and params of a watch session's `task-exit` with the
+/// task's `id`. `cause` is absent when it ended on its own: `stop` when
+/// it was asked to (stop, kill, restart, quit, or its deps let go),
+/// `ready_timeout` when it was stopped for not getting ready in time.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RpcRunEnd {
+  pub run: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub exit_code: Option<i32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub signal: Option<i32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cause: Option<RpcExitCause>,
+}
+
+impl RpcRunEnd {
+  /// It was asked to stop.
+  pub fn asked(&self) -> bool {
+    self.cause == Some(RpcExitCause::Stop)
+  }
+
+  /// Exited with 0 and not stopped for not getting ready.
+  pub fn ok(&self) -> bool {
+    self.exit_code == Some(0) && self.cause != Some(RpcExitCause::ReadyTimeout)
+  }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcExitCause {
+  Stop,
+  ReadyTimeout,
 }
 
 /// Progress state of a task on the wire (OSC 9;4).
@@ -434,6 +479,9 @@ pub const EVENT_CONFIG_CHANGED: &str = "config-changed";
 pub const EVENT_TASK_BELL: &str = "task-bell";
 pub const EVENT_TASK_NOTIFY: &str = "task-notify";
 pub const EVENT_TASK_PROGRESS: &str = "task-progress";
+pub const EVENT_TASK_START: &str = "task-start";
+pub const EVENT_TASK_READY: &str = "task-ready";
+pub const EVENT_TASK_EXIT: &str = "task-exit";
 
 /// Params of a watch session's `tasks`: the selected tasks as `ls`
 /// answers them, and the folders among them, each with what it is listed
@@ -488,6 +536,22 @@ pub struct TaskNotifyEvent {
   pub id: TaskId,
   #[serde(flatten)]
   pub notify: crate::protocol::ctl::NotifyEvent,
+}
+
+/// Params of a watch session's `task-start` and `task-ready`: run `run`
+/// of a task started, or got ready.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskRunEvent {
+  pub id: TaskId,
+  pub run: u64,
+}
+
+/// Params of a watch session's `task-exit`: a task's run ended.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskExitEvent {
+  pub id: TaskId,
+  #[serde(flatten)]
+  pub end: RpcRunEnd,
 }
 
 /// Params of a watch session's `task-progress`: a task's OSC 9;4 progress
@@ -954,6 +1018,8 @@ mod tests {
           spec: None,
           origin: None,
           progress: None,
+          run: 0,
+          last: None,
         },
         RpcTaskInfo {
           id: TaskId(7),
@@ -964,6 +1030,8 @@ mod tests {
           spec: None,
           origin: None,
           progress: None,
+          run: 0,
+          last: None,
         },
       ],
     };
@@ -1033,6 +1101,8 @@ mod tests {
       spec: None,
       origin: None,
       progress: None,
+      run: 0,
+      last: None,
     };
     let pending = RpcWaitTask {
       info: api.clone(),

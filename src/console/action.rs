@@ -3,10 +3,11 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 
 use crate::command::Command;
+use crate::protocol::ctl::NotifyUrgency;
 use crate::term::key::{Key, key_spec};
 
 /// The built-in console's own messages: view state, modals, and verbs on
-/// the current task. Keymap config spells them `{action: ..., ...}`, or
+/// the selected task, or the one `task` names. Keymap config spells them `{action: ..., ...}`, or
 /// a bare name for argument-less ones.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "kebab-case")]
@@ -24,7 +25,7 @@ pub enum Action {
   Quit,
   /// Execute a kernel command as-is.
   Command {
-    command: Command,
+    command: Box<Command>,
   },
 
   ToggleFocus,
@@ -66,16 +67,36 @@ pub enum Action {
   SelectTask {
     index: usize,
   },
-  StartTask,
-  StopTask,
-  KillTask,
-  VetoTask,
-  RestartTask,
+  StartTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
+  StopTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
+  KillTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
+  VetoTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
+  RestartTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
   RestartAll,
   RenameTask {
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
   },
-  ForceRestartTask,
+  ForceRestartTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
   ForceRestartAll,
   ShowAddTask,
   /// The task dialog for the selected task. It replaced the rename
@@ -89,7 +110,10 @@ pub enum Action {
     name: Option<String>,
   },
   /// A copy of the selected task, right after it, without a dialog.
-  DuplicateTask,
+  DuplicateTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
   ShowRemoveTask,
   /// The selected task's menu, also on a right click.
   ShowTaskMenu,
@@ -104,7 +128,10 @@ pub enum Action {
   /// What changed here and is not in the config, to write back.
   ShowWriteBack,
   /// Write the selected task, the runner's own, into the config.
-  SaveToConfig,
+  SaveToConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
 
   CloseCurrentModal,
 
@@ -138,6 +165,23 @@ pub enum Action {
     #[serde(with = "key_spec")]
     key: Key,
   },
+  /// Ring the attached terminal's bell.
+  Bell,
+  /// A desktop notification through the attached terminal. What is left
+  /// out comes from the event, or else names the task.
+  Notify {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    urgency: Option<NotifyUrgency>,
+  },
+  /// Mark the task `!` until it is shown, unless it is.
+  Attention {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskRef>,
+  },
   /// Take the next binding from the table `keymap.<table>` instead of
   /// the focus's own, for one binding.
   OpenTable {
@@ -146,6 +190,15 @@ pub enum Action {
   /// Send the task the keys that opened the table the binding is in;
   /// nothing from the focus's tables.
   SendOpener,
+}
+
+/// The task an action acts on in place of the selected one.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum TaskRef {
+  /// The task the event that ran the binding happened to; nothing
+  /// outside an event. Not a target, which has no `$`.
+  #[serde(rename = "$event")]
+  Event,
 }
 
 impl Action {
@@ -198,20 +251,20 @@ impl Action {
         }
       }
       Action::SelectTask { index } => format!("Select task #{}", index),
-      Action::StartTask => "Start".to_string(),
-      Action::StopTask => "Stop".to_string(),
-      Action::KillTask => "Kill".to_string(),
-      Action::VetoTask => "Veto (stopped until started)".to_string(),
-      Action::RestartTask => "Restart".to_string(),
+      Action::StartTask { .. } => "Start".to_string(),
+      Action::StopTask { .. } => "Stop".to_string(),
+      Action::KillTask { .. } => "Kill".to_string(),
+      Action::VetoTask { .. } => "Veto (stopped until started)".to_string(),
+      Action::RestartTask { .. } => "Restart".to_string(),
       Action::RestartAll => "Restart all".to_string(),
-      Action::RenameTask { name } => format!("Rename to \"{}\"", name),
-      Action::ForceRestartTask => "Force restart".to_string(),
+      Action::RenameTask { name, .. } => format!("Rename to \"{}\"", name),
+      Action::ForceRestartTask { .. } => "Force restart".to_string(),
       Action::ForceRestartAll => "Force restart all".to_string(),
       Action::ShowAddTask => "New task".to_string(),
       Action::ShowEditTask => "Edit task".to_string(),
       Action::ShowDuplicateTask => "Duplicate task".to_string(),
       Action::AddTask { cmd, name: _ } => format!("New task `{}`", cmd),
-      Action::DuplicateTask => "Duplicate task at once".to_string(),
+      Action::DuplicateTask { .. } => "Duplicate task at once".to_string(),
       Action::ShowRemoveTask => "Remove task".to_string(),
       Action::ShowTaskMenu => "Task menu".to_string(),
       Action::MoveTaskUp => "Move up".to_string(),
@@ -219,7 +272,7 @@ impl Action {
       Action::CopyTaskCommand => "Copy command".to_string(),
       Action::ShowReload => "Reload the config".to_string(),
       Action::ShowWriteBack => "Write changes back to the config".to_string(),
-      Action::SaveToConfig => "Save the task to the config".to_string(),
+      Action::SaveToConfig { .. } => "Save the task to the config".to_string(),
       Action::CloseCurrentModal => "Close current modal".to_string(),
       Action::ScrollUp { n, unit } => scroll_desc("up", *n, *unit),
       Action::ScrollDown { n, unit } => scroll_desc("down", *n, *unit),
@@ -234,6 +287,12 @@ impl Action {
       Action::ToggleKeymapWindow => "Toggle help".to_string(),
       Action::ToggleTheme => "Toggle dark/light theme".to_string(),
       Action::SendKey { key } => format!("Send {} key", key.spec()),
+      Action::Bell => "Ring the bell".to_string(),
+      Action::Notify { title, .. } => match title {
+        Some(title) => format!("Notify \"{title}\""),
+        None => "Notify".to_string(),
+      },
+      Action::Attention { .. } => "Mark the task".to_string(),
       Action::OpenTable { table } => format!("Open the {table} keys"),
       Action::SendOpener => "Send the keys that opened these".to_string(),
     }

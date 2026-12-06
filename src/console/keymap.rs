@@ -337,7 +337,11 @@ mod tests {
     let mut keymap = Keymap::new();
     keymap.bind("global", vec![key('`')], open("leader"));
     keymap.bind("leader", vec![key('z')], Action::Zoom);
-    keymap.bind("leader", vec![key('t'), key('r')], Action::RestartTask);
+    keymap.bind(
+      "leader",
+      vec![key('t'), key('r')],
+      Action::RestartTask { task: None },
+    );
     keymap.bind("leader", vec![], Action::SendOpener);
     keymap.bind("leader", vec![key('w')], open("window"));
     keymap.bind("window", vec![key('l')], Action::FocusTerm);
@@ -374,7 +378,7 @@ mod tests {
       );
       assert_eq!(
         press(&keymap, group, &[key('`'), key('t'), key('r')]),
-        Some(Action::RestartTask)
+        Some(Action::RestartTask { task: None })
       );
       assert_eq!(
         press(&keymap, group, &[key('`'), key('w'), key('l')]),
@@ -454,7 +458,7 @@ mod tests {
     let label =
       |action| keys_label(&keymap.keys(KeymapGroup::Tasks, &action).unwrap());
     assert_eq!(label(Action::NextTask), "j");
-    assert_eq!(label(Action::RestartTask), "` t r");
+    assert_eq!(label(Action::RestartTask { task: None }), "` t r");
     assert_eq!(label(Action::FocusTerm), "` w l");
     assert!(keymap.keys(KeymapGroup::Tasks, &Action::Quit).is_none());
 

@@ -50,6 +50,58 @@ keymap:
   desc: Console colors. `auto` follows the terminal's background (asked with OSC 11, else `COLORFGBG`), and is dark when neither says.
 :::
 
+### Events {#events}
+
+`tui.on` binds what happens to a task to actions, as `keymap` binds
+keys: an action, or a list of them, each run in turn. An action on a
+task acts on the selected one, as from a key; given `task: $event`, it
+acts on the task the event happened to: `{action: restart-task, task:
+$event}`. `start-task`, `stop-task`, `kill-task`, `veto-task`,
+`restart-task`, `force-restart-task`, `rename-task`, `duplicate-task`,
+`save-to-config`, and `attention` take `task`.
+
+Each console attached to the runner runs its bindings: with two open,
+`restart-task` restarts the task twice.
+
+:::fields kind=config
+- key: tui.on.task-exit
+  type: "binding | binding[]"
+  default: "{if: {asked: false, ok: false}, do: {action: attention, task: $event}}"
+  desc: A run ended. `{if, do}` runs `do`, an action or a list of them, for the ends `if` matches.
+- key: tui.on.task-bell
+  type: "binding | binding[]"
+  default: "[bell, {action: attention, task: $event}]"
+  desc: The task's terminal rang the bell or asked for attention.
+- key: tui.on.task-notify
+  type: "binding | binding[]"
+  default: "[notify, {action: attention, task: $event}]"
+  desc: The task's terminal sent a desktop notification.
+:::
+
+`if` takes `ok` (it exited with 0, and got ready in time), `asked` (it
+was stopped, killed, or restarted, or the runner quit), and `kind`
+(`service` or `job`); each one given must match. An event set here
+takes the place of its defaults, and `null` leaves it none. Only runs
+that end while the console follows the runner set anything off. To be
+told when a task fails, and when a job is done:
+
+```yaml
+tui:
+  on:
+    task-exit:
+      - if: {asked: false, ok: false}
+        do: [bell, notify, {action: attention, task: $event}]
+      - {if: {kind: job, ok: true}, do: notify}
+    task-bell: null
+```
+
+`bell` rings the terminal's bell, and `notify` sends a desktop
+notification through it (`{action: notify, title, body, urgency}`, each
+optional; `urgency` is `low`, `normal`, or `critical`). Left out, they
+come from the event: the task's name, and how the run ended or the
+task's own notification. Both reach your terminal over SSH, as the
+console runs there. `attention` marks the task `!` until it is shown.
+
 ## Projects
 
 `projects` lists the projects you switch between, so the console's
@@ -236,7 +288,7 @@ In `term_copy`: `<Esc>` copy-mode-leave, `v` copy-mode-end, `c`
 copy-mode-copy, `h` `j` `k` `l` or the arrows copy-mode-move, and
 the same scroll keys. Other actions: focus-tasks, focus-term, restart-all,
 force-restart-all, veto-task, close-current-modal, duplicate-task (a
-copy without the dialog), show-reload, show-write-back, save-to-config,
+copy without the dialog), bell, notify (as in |config/user#events|), show-reload, show-write-back, save-to-config,
 show-main-menu (the
 menu under the `dekit` badge, also by clicking it), detach, quit (stops
 the runner without saving, like |cli/runner/stop|),

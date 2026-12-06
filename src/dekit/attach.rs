@@ -1523,4 +1523,134 @@ mod tests {
     pc.send(KernelCommand::Quit);
     let _ = kernel_handle.await;
   }
+
+  /// A watch is told each run start and end as it happens, and how the
+  /// last run ended stays in the task's info.
+  #[tokio::test]
+  async fn watch_is_told_runs_starting_and_ending() {
+    use crate::{
+      kernel::{
+        kernel_message::{TaskRegistration, TaskSelector, Verb},
+        task::{ExitInfo, TaskCmd, TaskDef},
+      },
+      protocol::rpc::{
+        EVENT_TASK, EVENT_TASK_EXIT, EVENT_TASK_START, EVENT_TASKS, RpcListed,
+        RpcRunEnd, TaskExitEvent, TaskRunEvent,
+      },
+    };
+
+    let config = Arc::new(Config::make_default());
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let task_id = pc.alloc_id();
+    // Starts, then ends on its own with 3.
+    let def = TaskDef {
+      path: Some(TaskPath::new("fails").unwrap()),
+      ..Default::default()
+    };
+    let _ack = pc.register_task(TaskRegistration::async_task(
+      task_id,
+      def,
+      |ctx, mut receiver| async move {
+        while let Some(cmd) = receiver.recv().await {
+          if let TaskCmd::Start(_) = cmd {
+            ctx.send(KernelCommand::TaskStarted);
+            ctx.send(KernelCommand::TaskStopped(ExitInfo::code(3)));
+          }
+        }
+      },
+    ));
+    let kernel_handle = tokio::spawn(kernel.run());
+
+    let ctx = ServerCtx::local(pc.clone(), config.clone());
+    let (client, server) = duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let session = tokio::spawn(dispatch_connection(
+      ctx.clone(),
+      Connections::register(&ctx),
+      ConnSender::new(server_write),
+      ConnReceiver::new(server_read),
+      None,
+      None,
+    ));
+    let mut sender = ConnSender::new(client_write);
+    let mut receiver = ConnReceiver::new(client_read);
+    sender.send_ctl(CtlMsg::Hello(local_hello())).await.unwrap();
+    assert!(matches!(
+      receiver.recv_ctl().await.unwrap(),
+      CtlMsg::Hello(_)
+    ));
+    let (method, params) = RpcRequest::Watch { target: None }.to_wire();
+    sender
+      .send_ctl(CtlMsg::Request(Request {
+        id: 1,
+        method,
+        params,
+      }))
+      .await
+      .unwrap();
+
+    let mut started = Vec::new();
+    let mut exit = None;
+    let mut last = None;
+    timeout(Duration::from_secs(3), async {
+      while last.is_none() {
+        let CtlMsg::Event(ev) = receiver.recv_ctl().await.unwrap() else {
+          continue;
+        };
+        match ev.name.as_str() {
+          // Started once the watch knows the task.
+          EVENT_TASKS => pc.send(KernelCommand::Act(
+            Verb::Start,
+            TaskSelector::Id(task_id),
+            None,
+          )),
+          EVENT_TASK_START => started
+            .push(serde_json::from_value::<TaskRunEvent>(ev.params).unwrap()),
+          EVENT_TASK_EXIT => {
+            exit =
+              Some(serde_json::from_value::<TaskExitEvent>(ev.params).unwrap());
+          }
+          // The task as it settled once its run ended.
+          EVENT_TASK if exit.is_some() => {
+            let listed: RpcListed = serde_json::from_value(ev.params).unwrap();
+            last = Some((listed.info.run, listed.info.last));
+          }
+          _ => (),
+        }
+      }
+    })
+    .await
+    .unwrap();
+
+    let ended = RpcRunEnd {
+      run: 1,
+      exit_code: Some(3),
+      signal: None,
+      cause: None,
+    };
+    assert_eq!(
+      started,
+      vec![TaskRunEvent {
+        id: task_id,
+        run: 1
+      }]
+    );
+    assert_eq!(
+      exit,
+      Some(TaskExitEvent {
+        id: task_id,
+        end: ended.clone(),
+      })
+    );
+    assert!(!ended.ok() && !ended.asked());
+    assert_eq!(last, Some((1, Some(ended))));
+
+    drop(sender);
+    drop(receiver);
+    let _ = session.await;
+    pc.send(KernelCommand::Quit);
+    let _ = kernel_handle.await;
+  }
 }

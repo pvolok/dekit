@@ -123,6 +123,16 @@ pub struct ExitInfo {
   pub ready_timeout: bool,
 }
 
+/// How a run ended: its number, its exit, and whether it was asked to
+/// stop (a stop, kill, restart, or quit, or its deps let go) rather than
+/// ending on its own or for not getting ready in time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RunEnd {
+  pub run: u64,
+  pub info: ExitInfo,
+  pub asked: bool,
+}
+
 impl ExitInfo {
   pub fn code(code: i32) -> Self {
     Self {
@@ -351,6 +361,13 @@ pub enum TaskNotify {
   },
   /// The task's OSC 9;4 progress changed (`None` when cleared).
   Progress(Option<crate::term::Progress>),
+  /// Run number `n` started: told as it happens, ahead of the state the
+  /// graph settles in.
+  RunStarted(u64),
+  /// The run got ready (never a job's).
+  RunReady(u64),
+  /// The run ended, as told the moment it did.
+  RunEnded(RunEnd),
 }
 
 impl fmt::Debug for TaskNotify {
@@ -377,6 +394,9 @@ impl fmt::Debug for TaskNotify {
         write!(f, "Notify({:?}, {:?})", title, body)
       }
       TaskNotify::Progress(progress) => write!(f, "Progress({:?})", progress),
+      TaskNotify::RunStarted(run) => write!(f, "RunStarted({run})"),
+      TaskNotify::RunReady(run) => write!(f, "RunReady({run})"),
+      TaskNotify::RunEnded(end) => write!(f, "RunEnded({end:?})"),
     }
   }
 }
@@ -431,6 +451,10 @@ pub struct TaskHandle {
   pub killed: bool,
   pub attempts: u32,
   pub last_start: Option<Instant>,
+  /// Runs started: the current or last one's number.
+  pub runs: u64,
+  /// How the last run that ended did; it outlives restarts.
+  pub last: Option<RunEnd>,
   /// When the timer on the current state (stop grace, kill wait, backoff
   /// delay, ready timeout) runs out; cleared when the state changes or
   /// the timer runs out.

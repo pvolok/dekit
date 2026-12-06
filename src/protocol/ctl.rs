@@ -218,7 +218,7 @@ pub struct CopyEvent {
 
 /// Urgency of a desktop notification on the wire.
 #[derive(
-  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+  Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyUrgency {
