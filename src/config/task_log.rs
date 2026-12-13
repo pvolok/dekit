@@ -138,7 +138,7 @@ fn expand_template(
   template
     .replace(
       "{name}",
-      &default_log_filename(task_name).trim_end_matches(".log"),
+      default_log_filename(task_name).trim_end_matches(".log"),
     )
     .replace("{id}", &task_id.to_string())
     .replace("{pid}", &pid.to_string())

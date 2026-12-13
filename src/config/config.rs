@@ -1255,9 +1255,12 @@ tui: {theme: !js dri}
     assert_eq!(config.runner.as_ref(), Some(&runner));
     assert_eq!(env(&config.tasks[0], "KIND"), "host");
     match &config.on_idle {
-      Some(Hook::Command(crate::command::Command::Start { target })) => {
-        assert_eq!(target.to_string(), "+host")
-      }
+      Some(Hook::Command(command)) => match command.as_ref() {
+        crate::command::Command::Start { target } => {
+          assert_eq!(target.to_string(), "+host")
+        }
+        _ => panic!("on_idle is not a start"),
+      },
       _ => panic!("on_idle is not a start"),
     }
     assert!(

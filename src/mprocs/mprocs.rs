@@ -88,7 +88,7 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
     };
 
     if let Some(server_addr) = matches.get_one::<String>("server") {
-      config.server = Some(ServerConfig::from_str(server_addr)?);
+      config.server = Some(server_addr.parse()?);
     }
 
     if let Some(ctl_arg) = matches.get_one::<String>("ctl") {
@@ -414,6 +414,31 @@ fn read_value(path: &str) -> Result<Value> {
   Ok(value)
 }
 
+/// A connector to the runner of `ctx` that stays in this process. Its
+/// connections are never frozen: a runner without a runner record, as
+/// this one is, cannot be upgraded live.
+pub(crate) fn local_connector(ctx: Arc<ServerCtx>) -> Connector {
+  Arc::new(move || {
+    let ctx = ctx.clone();
+    Box::pin(async move {
+      let (client_reads, server_writes) = tokio::io::simplex(64 * 1024);
+      let (server_reads, client_writes) = tokio::io::simplex(64 * 1024);
+      tokio::spawn(dispatch_connection(
+        ctx.clone(),
+        Connections::register(&ctx),
+        ConnSender::new(server_writes),
+        ConnReceiver::new(server_reads),
+        None,
+        None,
+      ));
+      Ok((
+        ConnSender::new(client_writes),
+        ConnReceiver::new(client_reads),
+      ))
+    })
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -464,7 +489,7 @@ mod tests {
     let procfile_path = temp_dir.join("Procfile");
     let mut file = File::create(&procfile_path).unwrap();
 
-    writeln!(file, "").unwrap(); // Empty line
+    writeln!(file).unwrap(); // Empty line
     writeln!(file, "  # indented comment").unwrap();
     writeln!(file, "clean: echo clean").unwrap();
     writeln!(file, "  indented  :  echo indented  ").unwrap();
@@ -491,29 +516,4 @@ mod tests {
 
     std::fs::remove_dir_all(&temp_dir).unwrap();
   }
-}
-
-/// A connector to the runner of `ctx` that stays in this process. Its
-/// connections are never frozen: a runner without a runner record, as
-/// this one is, cannot be upgraded live.
-pub(crate) fn local_connector(ctx: Arc<ServerCtx>) -> Connector {
-  Arc::new(move || {
-    let ctx = ctx.clone();
-    Box::pin(async move {
-      let (client_reads, server_writes) = tokio::io::simplex(64 * 1024);
-      let (server_reads, client_writes) = tokio::io::simplex(64 * 1024);
-      tokio::spawn(dispatch_connection(
-        ctx.clone(),
-        Connections::register(&ctx),
-        ConnSender::new(server_writes),
-        ConnReceiver::new(server_reads),
-        None,
-        None,
-      ));
-      Ok((
-        ConnSender::new(client_writes),
-        ConnReceiver::new(client_reads),
-      ))
-    })
-  })
 }

@@ -486,7 +486,7 @@ pub fn osc_progress(
   out.extend_from_slice(b"\x1b\\");
 }
 
-/// OSC 1337;RequestAttention=<value> (iTerm2 / WezTerm).
+/// `OSC 1337;RequestAttention=<value>` (iTerm2 / WezTerm).
 pub fn osc_request_attention(out: &mut Vec<u8>, value: &str) {
   out.extend_from_slice(b"\x1b]1337;RequestAttention=");
   push_osc_safe(out, value, false);

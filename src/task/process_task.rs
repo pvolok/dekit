@@ -716,7 +716,7 @@ async fn process_main(
             &instance,
             sd_notify.as_ref(),
           );
-          ctx.send(KernelCommand::TaskFrozen(number, saved));
+          ctx.send(KernelCommand::TaskFrozen(number, Box::new(saved)));
         }
         TaskCmd::Thaw => {
           frozen = false;
@@ -1051,6 +1051,72 @@ fn run_stop_cmd(spec: &ProcessSpec, argv: &[String]) {
   }
 }
 
+fn spawn_native(
+  ctx: &TaskContext,
+  spec: &ProcessSpec,
+  size: Winsize,
+) -> anyhow::Result<(NativeProcess, UnboundedReceiver<ExitInfo>)> {
+  let (exit_sender, exits) = unbounded_channel();
+
+  #[cfg(unix)]
+  {
+    let process = crate::process::unix_process::UnixProcess::spawn(
+      ctx.task_id,
+      spec,
+      size,
+      Box::new(move |info| {
+        let _ = exit_sender.send(info);
+      }),
+    )?;
+    Ok((process, exits))
+  }
+
+  #[cfg(windows)]
+  {
+    use anyhow::Context as _;
+    let process = crate::process::win_process::WinProcess::spawn(
+      ctx.task_id,
+      spec,
+      size,
+      Box::new(move |exit_code| {
+        let info = match exit_code {
+          Some(code) => ExitInfo::code(code as i32),
+          None => ExitInfo::error(),
+        };
+        let _ = exit_sender.send(info);
+      }),
+    )
+    .context("WinProcess::spawn")?;
+    Ok((process, exits))
+  }
+}
+
+#[cfg(unix)]
+fn adopt_native(
+  saved: &snap::Instance,
+  pty: bool,
+) -> std::io::Result<(NativeProcess, Option<UnboundedReceiver<ExitInfo>>)> {
+  let process = crate::process::unix_process::UnixProcess::adopt(
+    saved.pid,
+    saved.master_fd,
+    pty,
+  )?;
+  // The previous image already collected this exit, freeing the pid for
+  // reuse: waiting on it could catch an unrelated child.
+  if saved.exit.is_some() {
+    return Ok((process, None));
+  }
+  let (exit_sender, exits) = unbounded_channel();
+  crate::process::unix_processes_waiter::UnixProcessesWaiter::wait_for(
+    process.pid,
+    0,
+    Box::new(move |info| {
+      let _ = exit_sender.send(info);
+    }),
+  );
+  Ok((process, Some(exits)))
+}
+
 #[cfg(not(windows))]
 #[cfg(test)]
 mod tests {
@@ -1141,10 +1207,10 @@ mod tests {
 
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-      if let Ok(contents) = std::fs::read_to_string(&log_path) {
-        if contents.contains("hello-log") {
-          break;
-        }
+      if let Ok(contents) = std::fs::read_to_string(&log_path)
+        && contents.contains("hello-log")
+      {
+        break;
       }
       assert!(Instant::now() < deadline, "log file never got output");
       tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1616,70 +1682,4 @@ time.sleep(60)
       unsafe { libc::close(fd) };
     }
   }
-}
-
-fn spawn_native(
-  ctx: &TaskContext,
-  spec: &ProcessSpec,
-  size: Winsize,
-) -> anyhow::Result<(NativeProcess, UnboundedReceiver<ExitInfo>)> {
-  let (exit_sender, exits) = unbounded_channel();
-
-  #[cfg(unix)]
-  {
-    let process = crate::process::unix_process::UnixProcess::spawn(
-      ctx.task_id,
-      spec,
-      size,
-      Box::new(move |info| {
-        let _ = exit_sender.send(info);
-      }),
-    )?;
-    Ok((process, exits))
-  }
-
-  #[cfg(windows)]
-  {
-    use anyhow::Context as _;
-    let process = crate::process::win_process::WinProcess::spawn(
-      ctx.task_id,
-      spec,
-      size,
-      Box::new(move |exit_code| {
-        let info = match exit_code {
-          Some(code) => ExitInfo::code(code as i32),
-          None => ExitInfo::error(),
-        };
-        let _ = exit_sender.send(info);
-      }),
-    )
-    .context("WinProcess::spawn")?;
-    Ok((process, exits))
-  }
-}
-
-#[cfg(unix)]
-fn adopt_native(
-  saved: &snap::Instance,
-  pty: bool,
-) -> std::io::Result<(NativeProcess, Option<UnboundedReceiver<ExitInfo>>)> {
-  let process = crate::process::unix_process::UnixProcess::adopt(
-    saved.pid,
-    saved.master_fd,
-    pty,
-  )?;
-  // The previous image already collected this exit, freeing the pid for
-  // reuse: waiting on it could catch an unrelated child.
-  if saved.exit.is_some() {
-    return Ok((process, None));
-  }
-  let (exit_sender, exits) = unbounded_channel();
-  crate::process::unix_processes_waiter::UnixProcessesWaiter::wait_for(
-    process.pid,
-    0,
-    Box::new(move |info| {
-      let _ = exit_sender.send(info);
-    }),
-  );
-  Ok((process, Some(exits)))
 }

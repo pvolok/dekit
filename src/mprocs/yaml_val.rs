@@ -43,14 +43,11 @@ impl<'a> Val<'a> {
   }
 
   fn create(value: &'a Value, trace: Trace) -> anyhow::Result<Self> {
-    match value {
-      Value::Mapping(map) => {
-        if map.into_iter().next().is_some_and(|(k, _)| k.eq("$select")) {
-          let (v, t) = Self::select(map, trace.clone())?;
-          return Self::create(v, t);
-        }
-      }
-      _ => (),
+    if let Value::Mapping(map) = value
+      && map.into_iter().next().is_some_and(|(k, _)| k.eq("$select"))
+    {
+      let (v, t) = Self::select(map, trace.clone())?;
+      return Self::create(v, t);
     }
     Ok(Val(value, trace))
   }

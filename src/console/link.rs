@@ -228,7 +228,7 @@ pub enum RunnerEvent {
   /// The list as it is: in place of whatever was known of it.
   Tasks(WatchTasksEvent),
   /// A task, new or as it is now, and where it is listed.
-  Task(RpcListed),
+  Task(Box<RpcListed>),
   /// A folder, new or listed elsewhere.
   Folder(RpcFolder),
   Removed(TaskId),

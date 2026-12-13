@@ -7,7 +7,8 @@ use tokio::{
 
 use crate::{
   dekit::server::{
-    ConnCtl, ConnReg, ServerCtx, carried, finish, resolve_screen, task_state,
+    ConnCtl, ServerCtx, SessionConn, carried, finish, resolve_screen,
+    task_state,
   },
   kernel::{
     copy_mode::CopyMove,
@@ -63,42 +64,40 @@ impl Attachment {
 
 pub async fn attach_session(
   ctx: &Arc<ServerCtx>,
-  mut reg: ConnReg,
-  fd: Option<i32>,
-  hello: &Hello,
+  mut conn: SessionConn,
   request_id: u64,
   target: Target,
   attach: Attachment,
-  mut sender: ConnSender,
-  receiver: ConnReceiver,
 ) {
   let pc = &ctx.pc;
   let (task, vt) = match resolve_screen(pc, &target).await {
     Ok(found) => found,
     Err(error) => {
-      if sender.queue_ctl(CtlMsg::err(request_id, error)).is_ok() {
+      if conn
+        .sender
+        .queue_ctl(CtlMsg::err(request_id, error))
+        .is_ok()
+      {
         finish(
-          &mut sender,
-          &mut reg.ctl,
-          fd,
-          Some(hello),
-          receiver.buffered(),
+          &mut conn.sender,
+          &mut conn.reg.ctl,
+          conn.fd,
+          Some(&conn.hello),
+          conn.receiver.buffered(),
         )
         .await;
       }
       return;
     }
   };
-  if sender
+  if conn
+    .sender
     .queue_ctl(CtlMsg::ok(request_id, ok_result()))
     .is_err()
   {
     return;
   }
-  run_attached(
-    ctx, reg, fd, hello, task.id, vt, attach, false, sender, receiver,
-  )
-  .await;
+  run_attached(ctx, conn, task.id, vt, attach, false).await;
 }
 
 /// An attach session inherited across an upgrade: the task is re-observed
@@ -106,47 +105,44 @@ pub async fn attach_session(
 /// left on its terminal once the screen has settled.
 pub async fn resume_session(
   ctx: Arc<ServerCtx>,
-  mut reg: ConnReg,
-  fd: Option<i32>,
-  hello: Hello,
+  mut conn: SessionConn,
   task: TaskId,
   attach: Attachment,
-  mut sender: ConnSender,
-  receiver: ConnReceiver,
 ) {
   let Ok((_, vt)) = resolve_screen(&ctx.pc, &Target::Id(task)).await else {
     let bye =
       CtlMsg::Bye(Bye::new(codes::QUIT, "task did not survive the upgrade"));
-    if sender.queue_ctl(bye).is_ok() {
+    if conn.sender.queue_ctl(bye).is_ok() {
       finish(
-        &mut sender,
-        &mut reg.ctl,
-        fd,
-        Some(&hello),
-        receiver.buffered(),
+        &mut conn.sender,
+        &mut conn.reg.ctl,
+        conn.fd,
+        Some(&conn.hello),
+        conn.receiver.buffered(),
       )
       .await;
     }
     return;
   };
-  run_attached(
-    &ctx, reg, fd, &hello, task, vt, attach, true, sender, receiver,
-  )
-  .await;
+  run_attached(&ctx, conn, task, vt, attach, true).await;
 }
 
 async fn run_attached(
   ctx: &Arc<ServerCtx>,
-  mut reg: ConnReg,
-  fd: Option<i32>,
-  hello: &Hello,
+  conn: SessionConn,
   task: TaskId,
   vt: ScreenHandle,
   attach: Attachment,
   resumed: bool,
-  mut sender: ConnSender,
-  mut receiver: ConnReceiver,
 ) {
+  let SessionConn {
+    mut reg,
+    fd,
+    hello,
+    mut sender,
+    mut receiver,
+  } = conn;
+  let hello = &hello;
   let pc = &ctx.pc;
   let caps = attach.caps.unwrap_or_default();
   if resumed {
@@ -1145,17 +1141,19 @@ mod tests {
     let ctx = ServerCtx::local(pc.clone(), config.clone());
     let session = tokio::spawn(super::resume_session(
       ctx.clone(),
-      Connections::register(&ctx),
-      None,
-      crate::protocol::ctl::local_hello(),
+      super::SessionConn {
+        reg: Connections::register(&ctx),
+        fd: None,
+        hello: crate::protocol::ctl::local_hello(),
+        sender: ConnSender::new(server_write),
+        receiver: ConnReceiver::new(server_read),
+      },
       task,
       super::Attachment {
         geometry: Geometry::cells(80, 24),
         until_exit: false,
         caps: None,
       },
-      ConnSender::new(server_write),
-      ConnReceiver::new(server_read),
     ));
     let mut sender = ConnSender::new(client_write);
     let mut receiver = ConnReceiver::new(client_read);

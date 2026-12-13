@@ -267,10 +267,10 @@ impl UnixProcess {
           }
           libc::pthread_sigmask(libc::SIG_SETMASK, &empty_set, null_mut());
 
-          if let Some(cwd) = &cwd_c {
-            if libc::chdir(cwd.as_ptr()) != 0 {
-              libc::_exit(1);
-            }
+          if let Some(cwd) = &cwd_c
+            && libc::chdir(cwd.as_ptr()) != 0
+          {
+            libc::_exit(1);
           }
 
           for (key, value) in &env_c {

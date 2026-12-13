@@ -326,7 +326,7 @@ fn group_status(
     theme.failed
   } else if group.pending > 0 {
     theme.pending
-  } else if group.len() > 0 && group.ready == group.len() {
+  } else if !group.is_empty() && group.ready == group.len() {
     theme.up
   } else {
     theme.down

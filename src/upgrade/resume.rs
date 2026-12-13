@@ -142,7 +142,16 @@ pub async fn resume(args: ResumeArgs) -> anyhow::Result<()> {
         task,
         attach,
       } => Box::pin(resume_session(
-        ctx, reg, fd, hello, task, attach, sender, receiver,
+        ctx,
+        SessionConn {
+          reg,
+          fd,
+          hello,
+          sender,
+          receiver,
+        },
+        task,
+        attach,
       )),
       Carried::Wait { hello, wait } => Box::pin(resume_wait_session(
         ctx,
@@ -234,9 +243,9 @@ fn check_graph(
           Box::new(|_: TaskContext| -> Box<dyn Task> { Box::new(Unstarted) });
         let registration = TaskRegistration {
           factory,
-          ..registration
+          ..*registration
         };
-        (saved, Registration::Task(registration))
+        (saved, Registration::Task(Box::new(registration)))
       }
       folder @ Registration::Folder(_) => (saved, folder),
     })
@@ -311,7 +320,7 @@ fn prepare<'a>(
           let name = task.path.clone().unwrap_or(task.id.to_string());
           format!("saved task {name}")
         })?;
-    tasks.push((Some(task), Registration::Task(registration)));
+    tasks.push((Some(task), Registration::Task(Box::new(registration))));
   }
   let next_task_id = snapshot.next_task_id;
 

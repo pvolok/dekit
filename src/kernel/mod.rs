@@ -1,4 +1,5 @@
 pub mod copy_mode;
+#[allow(clippy::module_inception)]
 pub mod kernel;
 pub mod kernel_message;
 pub mod logs;

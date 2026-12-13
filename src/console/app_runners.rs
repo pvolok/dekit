@@ -314,7 +314,7 @@ impl App {
         self.replace_tasks(id, tasks.tasks, tasks.folders);
         self.touch_status(id);
       }
-      RunnerEvent::Task(listed) => self.upsert_task(id, listed),
+      RunnerEvent::Task(listed) => self.upsert_task(id, *listed),
       RunnerEvent::Removed(remote) => {
         let local = self.runner_mut(id).and_then(|runner| {
           runner.order.unplace(remote);

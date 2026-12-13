@@ -740,7 +740,7 @@ async fn add(
       let task = config_task_registration(config, &cfg, id, false);
       let mut task = task.map_err(|err| format!("{err:#}"))?;
       task.def.place = place;
-      Registration::Task(task)
+      Registration::Task(Box::new(task))
     }
   };
   let results = pc.register_tasks(vec![registration]).await;

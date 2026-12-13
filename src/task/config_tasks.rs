@@ -88,7 +88,7 @@ pub async fn register_saved_tasks(
         };
         let source = registration.def.origin.clone();
         named.push((format!("task {}", name(saved)), source));
-        nodes.push(Registration::Task(registration));
+        nodes.push(Registration::Task(Box::new(registration)));
       }
       snap::Listed::Folder(saved) => {
         let what = format!("folder {}/", saved.path);
@@ -200,7 +200,7 @@ pub fn config_registrations(
     .map(|entry| match entry {
       Entry::Task(cfg) => {
         config_task_registration(config, cfg, pc.alloc_id(), pin_autostart)
-          .map(Registration::Task)
+          .map(Registration::from)
       }
       Entry::Folder(folder) => Ok(Registration::Folder(FolderDef {
         id: pc.alloc_id(),

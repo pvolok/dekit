@@ -55,7 +55,7 @@ impl Config {
     let config = config.as_object()?;
 
     let procs = if let Some(procs) = config.get(&Value::from("procs")) {
-      let procs = procs
+      procs
         .as_object()?
         .into_iter()
         .map(|(name, proc)| {
@@ -70,14 +70,13 @@ impl Config {
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>();
-      procs
+        .collect::<Vec<_>>()
     } else {
       Vec::new()
     };
 
     let server = if let Some(addr) = config.get(&Value::from("server")) {
-      Some(ServerConfig::from_str(addr.as_str()?)?)
+      Some(addr.as_str()?.parse()?)
     } else {
       None
     };
@@ -411,8 +410,10 @@ pub enum ServerConfig {
   Tcp(String),
 }
 
-impl ServerConfig {
-  pub fn from_str(server_addr: &str) -> Result<Self> {
+impl std::str::FromStr for ServerConfig {
+  type Err = anyhow::Error;
+
+  fn from_str(server_addr: &str) -> Result<Self> {
     Ok(Self::Tcp(server_addr.to_string()))
   }
 }

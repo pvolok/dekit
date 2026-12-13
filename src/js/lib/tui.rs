@@ -26,7 +26,7 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for TuiState {
   type Changed<'to> = TuiState;
 }
 
-struct TuiStore(Arc<tokio::sync::Mutex<Option<TuiState>>>);
+struct TuiStore(Rc<tokio::sync::Mutex<Option<TuiState>>>);
 
 unsafe impl<'js> rquickjs::JsLifetime<'js> for TuiStore {
   type Changed<'to> = TuiStore;
@@ -34,14 +34,14 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for TuiStore {
 
 fn get_tui_store(
   ctx: &Ctx<'_>,
-) -> rquickjs::Result<Arc<tokio::sync::Mutex<Option<TuiState>>>> {
+) -> rquickjs::Result<Rc<tokio::sync::Mutex<Option<TuiState>>>> {
   let guard = ctx.userdata::<TuiStore>().ok_or_else(|| {
     Exception::throw_message(
       ctx,
       "tui: storage is not initialized; reload std.tui module",
     )
   })?;
-  Ok(Arc::clone(&guard.0))
+  Ok(Rc::clone(&guard.0))
 }
 
 fn lock_tui_store<'a>(
@@ -475,7 +475,7 @@ fn parse_color(
 
 pub fn init(ctx: Ctx<'_>) -> rquickjs::Result<Object<'_>> {
   if ctx.userdata::<TuiStore>().is_none() {
-    let store = TuiStore(Arc::new(tokio::sync::Mutex::new(None)));
+    let store = TuiStore(Rc::new(tokio::sync::Mutex::new(None)));
     ctx.store_userdata(store).map_err(|_| {
       Exception::throw_message(
         &ctx,

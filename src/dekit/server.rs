@@ -488,7 +488,7 @@ pub async fn serve(
     *accept = Some(accept_tx);
   }
   let accept_ctx = ctx.clone();
-  tokio::spawn(async move {
+  let accept_handle = tokio::spawn(async move {
     log::debug!("Waiting for clients...");
     let mut paused = false;
     // Off for a kernel that can no longer say: one that has ended, or
@@ -496,6 +496,7 @@ pub async fn serve(
     let mut watching = true;
     loop {
       tokio::select! {
+        biased;
         // A client that came now would be dropped as the runner stops.
         // Refused instead, it waits for the runner to go and starts the
         // next one.
@@ -508,6 +509,14 @@ pub async fn serve(
             Err(_) => watching = false,
           }
         }
+        ctl = accept_rx.recv() => match ctl {
+          Some(AcceptCtl::Pause(ack)) => {
+            paused = true;
+            let _ = ack.send(());
+          }
+          Some(AcceptCtl::Resume) => paused = false,
+          None => break,
+        },
         accepted = server_socket.accept(), if !paused => match accepted {
           Ok(accepted) => {
             // Registered before its task runs, so a freeze from here on
@@ -527,14 +536,6 @@ pub async fn serve(
             break;
           }
         },
-        ctl = accept_rx.recv() => match ctl {
-          Some(AcceptCtl::Pause(ack)) => {
-            paused = true;
-            let _ = ack.send(());
-          }
-          Some(AcceptCtl::Resume) => paused = false,
-          None => break,
-        },
       }
     }
   });
@@ -546,7 +547,12 @@ pub async fn serve(
     tokio::spawn(refresh_files(ctx.clone()));
   }
 
-  kernel_handle.await?;
+  let kernel_result = kernel_handle.await;
+  if let Ok(mut accept) = ctx.connections.accept.lock() {
+    accept.take();
+  }
+  let _ = accept_handle.await;
+  kernel_result?;
   // The kernel's last steps may have ended sessions; what they owe their
   // clients is still to be written.
   ctx
@@ -649,7 +655,7 @@ pub async fn dispatch_connection(
               }
               Err(bye) => {
                 log::debug!("Refusing client: {}", bye.message);
-                if sender.queue_ctl(CtlMsg::Bye(bye)).is_err() {
+                if sender.queue_ctl(CtlMsg::Bye(*bye)).is_err() {
                   return;
                 }
                 closing = true;
@@ -688,9 +694,13 @@ pub async fn dispatch_connection(
             };
             attach_session(
               &ctx,
-              reg,
-              fd,
-              &client,
+              SessionConn {
+                reg,
+                fd,
+                hello: client,
+                sender,
+                receiver,
+              },
               request.id,
               target,
               Attachment {
@@ -698,8 +708,6 @@ pub async fn dispatch_connection(
                 until_exit,
                 caps,
               },
-              sender,
-              receiver,
             )
             .await;
             return;

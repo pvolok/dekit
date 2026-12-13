@@ -451,7 +451,7 @@ fn dispatch(
       };
       let selector = target.selector().map_err(invalid_target)?;
       let (reply, rx) = tokio::sync::oneshot::channel();
-      pc.send(KernelCommand::Duplicate(selector, req, reply));
+      pc.send(KernelCommand::Duplicate(selector, Box::new(req), reply));
       pending.push(Pending::Counted(rx));
     }
     Command::Add {

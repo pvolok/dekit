@@ -1,3 +1,4 @@
+#[allow(clippy::module_inception)]
 pub mod process;
 pub mod process_spec;
 #[cfg(unix)]

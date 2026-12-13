@@ -129,12 +129,21 @@ impl LogStore {
     records: impl IntoIterator<Item = RecordKind>,
     open: Option<String>,
   ) {
+    self.push_at(task, SystemTime::now(), records, open);
+  }
+
+  fn push_at(
+    &self,
+    task: TaskId,
+    time: SystemTime,
+    records: impl IntoIterator<Item = RecordKind>,
+    open: Option<String>,
+  ) {
     let mut inner = self.lock();
     let Inner { seq, rings } = &mut *inner;
     let Some(ring) = rings.get_mut(&task) else {
       return;
     };
-    let time = SystemTime::now();
     if ring.open.as_ref().map(|(_, text)| text) != open.as_ref() {
       ring.open = open.map(|text| (time, text));
     }
@@ -392,10 +401,11 @@ mod tests {
   #[test]
   fn tail_since_skips_older_records() {
     let store = store();
-    lines(&store, A, &["old"]);
-    let since = SystemTime::now();
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    lines(&store, A, &["new"]);
+    let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let since = t0 + std::time::Duration::from_secs(1);
+    let t1 = t0 + std::time::Duration::from_secs(2);
+    store.push_at(A, t0, [line("old")], None);
+    store.push_at(A, t1, [line("new")], None);
     let tail = store.tail(&[A], usize::MAX, Some(since));
     assert_eq!(texts(&tail.records), [(A, "new".into())]);
   }
@@ -403,13 +413,14 @@ mod tests {
   #[test]
   fn tail_since_skips_an_open_line_unchanged_since() {
     let store = store();
-    store.push(A, [], Some("old".into()));
-    store.push(B, [], Some("b 1".into()));
-    let since = SystemTime::now();
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let since = t0 + std::time::Duration::from_secs(1);
+    let t1 = t0 + std::time::Duration::from_secs(2);
+    store.push_at(A, t0, [], Some("old".into()));
+    store.push_at(B, t0, [], Some("b 1".into()));
     // The same text again is no change.
-    store.push(A, [], Some("old".into()));
-    store.push(B, [], Some("b 2".into()));
+    store.push_at(A, t1, [], Some("old".into()));
+    store.push_at(B, t1, [], Some("b 2".into()));
     let tail = store.tail(&[A, B], usize::MAX, Some(since));
     assert_eq!(tail.open, [(B, "b 2".into())]);
   }

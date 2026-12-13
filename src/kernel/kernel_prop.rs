@@ -892,7 +892,7 @@ impl Run {
 }
 
 fn tag_name(i: usize) -> &'static str {
-  if i % 2 == 0 { "even" } else { "odd" }
+  if i.is_multiple_of(2) { "even" } else { "odd" }
 }
 
 fn legal_transition(

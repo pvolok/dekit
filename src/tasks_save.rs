@@ -28,6 +28,8 @@ use crate::task::config_tasks::{check_deps, project_dir};
 use crate::tasks_diff::{DiffKind, TaskDiff, relative_entry, tasks_diff};
 use crate::tasks_dump::entry_text;
 
+type TaskSettings = (Vec<(String, Option<Value>)>, Vec<(String, Value)>);
+
 /// The only file that is written.
 const FILE: &str = "dekit.yaml";
 
@@ -331,10 +333,7 @@ impl Cx {
 
   /// What to write for the settings changed on a task of the config: each
   /// with its value, or none to take it out, and the variables.
-  fn settings(
-    &self,
-    item: &SaveItem,
-  ) -> Result<(Vec<(String, Option<Value>)>, Vec<(String, Value)>), String> {
+  fn settings(&self, item: &SaveItem) -> Result<TaskSettings, String> {
     let at = self.placed.get(&item.path);
     let def = at.and_then(|at| self.def(at)).ok_or("it is gone")?;
     let values = self.values(def);

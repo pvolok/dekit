@@ -11,7 +11,7 @@ pub type Actions = tokio::sync::mpsc::UnboundedSender<Action>;
 
 #[derive(Clone)]
 pub enum Hook {
-  Command(Command),
+  Command(Box<Command>),
   LegacyAction(Action),
 }
 
@@ -24,7 +24,7 @@ impl Hook {
     console: Option<&Actions>,
   ) {
     match self {
-      Hook::Command(command) => issue(pc, config, command.clone()),
+      Hook::Command(command) => issue(pc, config, (**command).clone()),
       Hook::LegacyAction(action) => match console {
         Some(console) => {
           let _ = console.send(action.clone());
@@ -65,7 +65,7 @@ pub(crate) fn hook_from_cfg(
   match obj.get(key) {
     Some(node) => {
       let command: Command = serde_yaml::from_value(node.raw().clone())?;
-      Ok(Some(Hook::Command(command)))
+      Ok(Some(Hook::Command(Box::new(command))))
     }
     None => Ok(None),
   }

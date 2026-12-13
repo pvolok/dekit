@@ -109,10 +109,10 @@ impl LazyFileWriter {
   }
 
   fn open(&self) -> std::io::Result<File> {
-    if let Some(parent) = self.path.parent() {
-      if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)?;
-      }
+    if let Some(parent) = self.path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      std::fs::create_dir_all(parent)?;
     }
     OpenOptions::new()
       .create(true)

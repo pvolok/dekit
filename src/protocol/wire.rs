@@ -40,7 +40,7 @@ impl Decoder for FrameCodec {
       return Ok(None);
     };
     let len = u32::from_be_bytes(*header) as usize;
-    if len < 1 || len > MAX_FRAME {
+    if !(1..=MAX_FRAME).contains(&len) {
       return Err(protocol_error(format!("bad frame length: {len}")));
     }
     if src.len() < 4 + len {

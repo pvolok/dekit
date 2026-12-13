@@ -154,7 +154,7 @@ fn exists_is_false_only_for_missing_paths() {
   let dir = TmpDir::new("jsexists");
   let locked = dir.path.join("locked");
   std::fs::create_dir(&locked).unwrap();
-  std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0))
+  std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0))
     .unwrap();
   // Root is not stopped by the permissions.
   let denied = match std::fs::metadata(locked.join("file")) {

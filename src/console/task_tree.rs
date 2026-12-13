@@ -102,7 +102,7 @@ impl Counts {
 
 /// A path holds a task, or is a group or folder, never both.
 pub enum Node {
-  Task(TaskView),
+  Task(Box<TaskView>),
   Group(Group),
 }
 
@@ -147,7 +147,9 @@ impl TaskTree {
     let path = task.path.clone();
     self.list(&path, after, Some(&task));
     self.paths.insert(task.id, path.clone());
-    self.nodes.insert(path.to_string(), Node::Task(task));
+    self
+      .nodes
+      .insert(path.to_string(), Node::Task(Box::new(task)));
     self.rebuild();
   }
 
@@ -372,7 +374,7 @@ impl TaskTree {
     }
     self.prune(path.as_str());
     self.rebuild();
-    Some(task)
+    Some(*task)
   }
 
   /// Changes a task as `f` does, keeping the counts of the groups above
@@ -421,7 +423,7 @@ impl TaskTree {
 
   pub fn iter(&self) -> impl Iterator<Item = &TaskView> {
     self.nodes.values().filter_map(|node| match node {
-      Node::Task(task) => Some(task),
+      Node::Task(task) => Some(task.as_ref()),
       Node::Group(_) => None,
     })
   }
@@ -708,12 +710,10 @@ impl TaskTree {
         Some(node @ Node::Task(task)) => {
           visit(&task.path, node);
         }
-        Some(node @ Node::Group(under)) => {
-          if visit(&under.path, node) {
-            self.walk(child, visit);
-          }
+        Some(node @ Node::Group(under)) if visit(&under.path, node) => {
+          self.walk(child, visit);
         }
-        None => (),
+        Some(Node::Group(_)) | None => (),
       }
     }
   }

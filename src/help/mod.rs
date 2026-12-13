@@ -4,6 +4,7 @@
 mod compile;
 mod error;
 mod generate;
+#[allow(clippy::module_inception)]
 pub mod help;
 mod inline;
 pub mod ir;

@@ -202,15 +202,13 @@ impl ConnReceiver {
   }
 
   pub async fn recv_ctl(&mut self) -> anyhow::Result<CtlMsg> {
-    loop {
-      match self.recv().await {
-        Some(Ok(Msg::Ctl(msg))) => return Ok(msg),
-        Some(Ok(Msg::Out(_))) => {
-          bail!("`recv_ctl` got OUT frame");
-        }
-        Some(Err(err)) => return Err(err),
-        None => bail!("connection closed"),
+    match self.recv().await {
+      Some(Ok(Msg::Ctl(msg))) => Ok(msg),
+      Some(Ok(Msg::Out(_))) => {
+        bail!("`recv_ctl` got OUT frame");
       }
+      Some(Err(err)) => Err(err),
+      None => bail!("connection closed"),
     }
   }
 }
@@ -253,15 +251,15 @@ pub async fn client_handshake_with(
 
 /// The runner's answer to a client's hello: its own hello, or a bye when
 /// they speak different protocols.
-pub fn server_hello(client: &Hello) -> Result<Hello, Bye> {
+pub fn server_hello(client: &Hello) -> Result<Hello, Box<Bye>> {
   if client.protocol != PROTOCOL_VERSION {
-    return Err(Bye::new(
+    return Err(Box::new(Bye::new(
       codes::UNSUPPORTED_PROTOCOL,
       format!(
         "runner speaks protocol {}, client ({}) speaks {}",
         PROTOCOL_VERSION, client.app, client.protocol,
       ),
-    ));
+    )));
   }
   Ok(Hello {
     features: vec![

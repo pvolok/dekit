@@ -18,10 +18,9 @@ pub fn load_npm_procs(settings: &Settings) -> Result<Vec<ProcConfig>> {
   let package: Package = serde_yaml::from_reader(reader)?;
 
   let mut paths = if let Ok(path_var) = std::env::var("PATH") {
-    let paths = std::env::split_paths(&path_var)
+    std::env::split_paths(&path_var)
       .map(|p| p.to_string_lossy().to_string())
-      .collect::<Vec<_>>();
-    paths
+      .collect::<Vec<_>>()
   } else {
     Vec::with_capacity(1)
   };

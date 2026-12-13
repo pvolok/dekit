@@ -73,7 +73,7 @@ pub enum NotifyUrgency {
   Critical,
 }
 
-/// Progress indicator reported by OSC 9;4;state[;value].
+/// Progress indicator reported by `OSC 9;4;state[;value]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
   /// State 1: normal progress (`0..=100`).
@@ -100,7 +100,7 @@ pub enum VtEvent {
     body: String,
     urgency: NotifyUrgency,
   },
-  /// OSC 1337;RequestAttention=<value>.
+  /// `OSC 1337;RequestAttention=<value>`.
   Attention(String),
 }
 

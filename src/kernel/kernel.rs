@@ -3532,7 +3532,7 @@ impl Kernel {
 
       KernelCommand::Freeze(reply) => self.graph.begin_freeze(reply),
       KernelCommand::TaskFrozen(number, snapshot) => {
-        self.graph.on_task_frozen(msg.from, number, snapshot)
+        self.graph.on_task_frozen(msg.from, number, *snapshot)
       }
       KernelCommand::FreezeTimeout(number) => {
         let timed_out = self.graph.freezing_for_quit()

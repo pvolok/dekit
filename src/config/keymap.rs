@@ -343,10 +343,10 @@ fn add_keys(
   warnings: &mut Vec<String>,
 ) -> Result<()> {
   let obj = node.as_obj()?;
-  if let Some(reset) = obj.get("reset") {
-    if reset.as_bool()? {
-      into.clear();
-    }
+  if let Some(reset) = obj.get("reset")
+    && reset.as_bool()?
+  {
+    into.clear();
   }
   let mut added: Vec<(&str, KeySeq)> = Vec::new();
   for (name, event) in obj.iter() {

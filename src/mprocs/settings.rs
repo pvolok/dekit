@@ -98,10 +98,10 @@ impl Settings {
       if let Some(keymap) = val {
         let mut keymap = keymap.as_object()?;
 
-        if let Some(reset) = keymap.shift_remove(&Value::from("reset")) {
-          if reset.as_bool()? {
-            into.clear();
-          }
+        if let Some(reset) = keymap.shift_remove(&Value::from("reset"))
+          && reset.as_bool()?
+        {
+          into.clear();
         }
 
         for (key, event) in keymap {

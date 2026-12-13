@@ -33,13 +33,13 @@ pub struct TaskRegistration {
 
 /// What a batch registers: a task, or a folder.
 pub enum Registration {
-  Task(TaskRegistration),
+  Task(Box<TaskRegistration>),
   Folder(FolderDef),
 }
 
 impl From<TaskRegistration> for Registration {
   fn from(registration: TaskRegistration) -> Self {
-    Registration::Task(registration)
+    Registration::Task(Box::new(registration))
   }
 }
 
@@ -134,7 +134,7 @@ pub enum KernelCommand {
   /// Registration is atomic: deps are resolved, the path claimed, and the
   /// task inserted in one dispatch, or nothing happens.
   RegisterTask(
-    TaskRegistration,
+    Box<TaskRegistration>,
     tokio::sync::oneshot::Sender<Result<(), RegisterError>>,
   ),
 
@@ -167,7 +167,7 @@ pub enum KernelCommand {
   /// replies with how many, or why one could not be.
   Duplicate(
     TaskSelector,
-    DuplicateRequest,
+    Box<DuplicateRequest>,
     tokio::sync::oneshot::Sender<Result<usize, RegisterError>>,
   ),
   /// Changes each matching task in place: it keeps its id, screen, and
@@ -233,7 +233,7 @@ pub enum KernelCommand {
   /// still go through. Frozen until `Thaw`, even after an error.
   Freeze(tokio::sync::oneshot::Sender<Result<KernelSnapshot, String>>),
   /// A task's answer to `TaskCmd::Freeze`, with that freeze's number.
-  TaskFrozen(u64, ProcessSnapshot),
+  TaskFrozen(u64, Box<ProcessSnapshot>),
   /// The freeze a quit began has waited long enough for its tasks; the
   /// runner quits without saving.
   FreezeTimeout(u64),
@@ -801,7 +801,7 @@ impl TaskContext {
     registration: TaskRegistration,
   ) -> tokio::sync::oneshot::Receiver<Result<(), RegisterError>> {
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    self.send(KernelCommand::RegisterTask(registration, ack_tx));
+    self.send(KernelCommand::RegisterTask(Box::new(registration), ack_tx));
     ack_rx
   }
 

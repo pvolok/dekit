@@ -133,16 +133,17 @@ impl Task for RecordingTask {
       TaskCmd::Thaw => (),
       TaskCmd::Freeze(number) => self.ctx.send(KernelCommand::TaskFrozen(
         number,
-        crate::test_util::frozen(),
+        Box::new(crate::test_util::frozen()),
       )),
-      TaskCmd::Msg(m) => match m.downcast::<Report>() {
-        Ok(report) => match *report {
-          Report::Started => fx.started(),
-          Report::Ready => fx.ready(),
-          Report::Stopped(info) => fx.stopped(info),
-        },
-        Err(_) => (),
-      },
+      TaskCmd::Msg(m) => {
+        if let Ok(report) = m.downcast::<Report>() {
+          match *report {
+            Report::Started => fx.started(),
+            Report::Ready => fx.ready(),
+            Report::Stopped(info) => fx.stopped(info),
+          }
+        }
+      }
     }
   }
 }
@@ -206,7 +207,7 @@ impl Task for StubbornTask {
       TaskCmd::Thaw => (),
       TaskCmd::Freeze(number) => self.ctx.send(KernelCommand::TaskFrozen(
         number,
-        crate::test_util::frozen(),
+        Box::new(crate::test_util::frozen()),
       )),
       TaskCmd::Msg(_) => (),
     }
@@ -2168,7 +2169,7 @@ fn commands_on_a_removed_id_leave_no_edges() {
     "edge to a removed id was added"
   );
   kernel.graph.add_edge(a, b);
-  assert!(kernel.graph.edges.get(&a).is_none());
+  assert!(!kernel.graph.edges.contains_key(&a));
 }
 
 #[tokio::test]
@@ -2747,14 +2748,20 @@ async fn a_late_answer_to_an_earlier_freeze_is_ignored() {
 
   let (tx, mut second) = tokio::sync::oneshot::channel();
   fx.pc.send(KernelCommand::Freeze(tx));
-  task_ctx.send(KernelCommand::TaskFrozen(1, crate::test_util::frozen()));
+  task_ctx.send(KernelCommand::TaskFrozen(
+    1,
+    Box::new(crate::test_util::frozen()),
+  ));
   fx.flush().await;
   assert!(
     second.try_recv().is_err(),
     "a stale answer completed freeze 2"
   );
 
-  task_ctx.send(KernelCommand::TaskFrozen(2, crate::test_util::frozen()));
+  task_ctx.send(KernelCommand::TaskFrozen(
+    2,
+    Box::new(crate::test_util::frozen()),
+  ));
   let snapshot = tokio::time::timeout(Duration::from_secs(1), second)
     .await
     .expect("timed out waiting for the freeze")
@@ -2861,13 +2868,13 @@ async fn restore_rebuilds_graph_and_drives_only_what_changed() {
       };
       (
         Some(saved),
-        Registration::Task(TaskRegistration {
+        Registration::Task(Box::new(TaskRegistration {
           task_id: TaskId(saved.id),
           def,
           factory: Box::new(move |ctx| {
             Box::new(RecordingTask { name, tx, ctx })
           }),
-        }),
+        })),
       )
     })
     .collect();
@@ -3281,13 +3288,13 @@ async fn restored_done_job_that_is_now_a_service_is_started() {
       };
       (
         Some(saved),
-        Registration::Task(TaskRegistration {
+        Registration::Task(Box::new(TaskRegistration {
           task_id: TaskId(saved.id),
           def,
           factory: Box::new(move |ctx| {
             Box::new(RecordingTask { name, tx, ctx })
           }),
-        }),
+        })),
       )
     })
     .collect();
@@ -3802,12 +3809,12 @@ async fn a_copy_is_made_from_the_definition() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     fx.pc.send(KernelCommand::Duplicate(
       TaskSelector::Id(api),
-      DuplicateRequest {
+      Box::new(DuplicateRequest {
         label: Some("API 2".into()),
         path: Some(TaskPath::new(path).unwrap()),
         here,
         start: false,
-      },
+      }),
       tx,
     ));
     rx
@@ -3842,12 +3849,12 @@ async fn a_copy_is_made_from_the_definition() {
   let (tx, rx) = tokio::sync::oneshot::channel();
   fx.pc.send(KernelCommand::Duplicate(
     TaskSelector::Id(db),
-    DuplicateRequest {
+    Box::new(DuplicateRequest {
       label: None,
       path: None,
       here: None,
       start: false,
-    },
+    }),
     tx,
   ));
   assert_eq!(rx.await.unwrap(), Err(RegisterError::NoDefinition));
@@ -4337,7 +4344,7 @@ fn folder(id: TaskId, path: &str, collapsed: bool) -> Registration {
 impl Fixture {
   fn task(&self, id: TaskId, path: &str) -> Registration {
     let tx = self.tx.clone();
-    Registration::Task(TaskRegistration {
+    Registration::Task(Box::new(TaskRegistration {
       task_id: id,
       def: path_def(path),
       factory: Box::new(move |ctx| {
@@ -4347,7 +4354,7 @@ impl Fixture {
           ctx,
         })
       }),
-    })
+    }))
   }
 
   async fn folder_paths(&self) -> Vec<String> {
