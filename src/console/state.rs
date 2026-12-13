@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,8 +7,7 @@ use crate::console::{
   task_view::TaskView,
   ui_header::HeaderHits,
 };
-use crate::kernel::{task::TaskId, task_path::TaskPath};
-use crate::term::grid::Rect;
+use crate::kernel::task_path::TaskPath;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -53,9 +51,6 @@ pub struct State {
   pub quitting: bool,
   /// The clickable parts of the header as last drawn.
   pub header: HeaderHits,
-  /// The unsaved changes on the task list's border as last drawn; a
-  /// click opens the write-back dialog.
-  pub unsaved_hit: Option<Rect>,
   /// Where the mouse was last seen, for hover highlights.
   pub hover: Option<(u16, u16)>,
   /// A line at the bottom of the task list for a few seconds.
@@ -90,21 +85,10 @@ pub struct Copied {
 pub struct ConfigStatus {
   /// The config does not load; its changes are unknown then.
   pub broken: bool,
-  /// Changes a reload has to offer.
+  /// Changes in the config for a reload to take.
   pub changes: usize,
-  /// Config tasks and folders changed here: marked in the list.
-  pub edited: HashSet<TaskId>,
-  /// Config tasks and folders removed here, still in the config.
-  pub removed: usize,
-  /// The runner's own tasks, not in the config.
-  pub own: HashSet<TaskId>,
-}
-
-impl ConfigStatus {
-  /// Changes here a write-back has to offer.
-  pub fn unsaved(&self) -> usize {
-    self.edited.len() + self.removed
-  }
+  /// Tasks changed, added, or removed here.
+  pub here: usize,
 }
 
 /// A press on a row that may become a drag.

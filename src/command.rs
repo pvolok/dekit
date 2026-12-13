@@ -5,15 +5,16 @@ use tokio::sync::oneshot::Receiver;
 
 use crate::{
   config::{config::Config, task::AUTOSTART_TAG},
+  kernel::kernel_message::TaskUpdate,
   kernel::kernel_message::{
     Ack, DuplicateRequest, KernelCommand, MoveError, MoveTask, Place,
     RegisterError, TaskContext, TaskSelector, Verb,
   },
-  spec::{Source, TaskSpec},
+  spec::{TaskEntryYaml, TaskLayer},
   target::Target,
   task::{
     config_tasks::{added_task, project_dir},
-    process_task::{RunCx, process_task, process_task_update},
+    process_task::{RunCx, process_task},
   },
 };
 
@@ -53,37 +54,29 @@ pub enum Command {
   },
   /// Register a process task at an exact path and, unless `start` is
   /// false, start it. `spec` is a task entry as dekit.yaml writes one,
-  /// with `defaults` under it but for `autorestart`, unless `defaults`
-  /// is false: then it is the whole entry, as the console's dialog and a
-  /// reload have it. The entry is its own object: a key it gets later
-  /// can never collide with a field of the command.
+  /// with `defaults` under it but for `autorestart`. The entry is its own
+  /// object: a key it gets later can never collide with a field of the
+  /// command.
   Add {
     target: Target,
-    spec: TaskSpec,
+    spec: TaskEntryYaml,
     /// Where it is listed beside the tasks at its path's parent, as for
     /// `move`; last unless it says.
     #[serde(default, skip_serializing_if = "Place::is_keep")]
     place: Place,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     start: bool,
-    #[serde(default = "yes", skip_serializing_if = "is_yes")]
-    defaults: bool,
-    /// The config entry it is written in; without one it is the
-    /// runner's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<Source>,
   },
-  /// Redefine the task at an exact path in place: `spec` is its whole
-  /// entry. It runs the new definition from its next start, or now with
-  /// `restart` if it is running.
+  /// Change the task at an exact path in place: `changes` is all that is
+  /// set here over its config entry, in place of all that was. A key left out
+  /// is the config's again. It runs the new definition from its next
+  /// start, or now with `restart` if it is running.
   Update {
     target: Target,
-    spec: TaskSpec,
-    /// The definition the new one was made from: refused when the task's
-    /// is another by then, or no task is there, so it never undoes a
-    /// change it did not see.
+    changes: TaskEntryYaml,
+    /// What was set before: refused when that is no longer so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    was: Option<TaskSpec>,
+    was: Option<TaskEntryYaml>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restart: bool,
   },
@@ -107,22 +100,19 @@ pub enum Command {
   },
   /// Register a copy of each matching task right after it, next to its
   /// path, and start it unless `start` is false. With `path`, the target
-  /// names one task and the copy goes there.
+  /// names one task and the copy goes there. With `changes`, it names one
+  /// too, and the copy has that set in place of what the task has set,
+  /// its label in it.
   Duplicate {
     target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes: Option<TaskEntryYaml>,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     start: bool,
-  },
-  /// Set the config entry the matching tasks are written in; without
-  /// one they are the runner's own.
-  SetOrigin {
-    target: Target,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<Source>,
   },
 }
 
@@ -146,8 +136,7 @@ impl Command {
       | Command::Move { .. }
       | Command::Remove { .. }
       | Command::Rename { .. }
-      | Command::Duplicate { .. }
-      | Command::SetOrigin { .. } => return None,
+      | Command::Duplicate { .. } => return None,
     };
     Some((verb, target))
   }
@@ -171,8 +160,7 @@ impl Command {
       | Command::Move { .. }
       | Command::Remove { .. }
       | Command::Rename { .. }
-      | Command::Duplicate { .. }
-      | Command::SetOrigin { .. } => false,
+      | Command::Duplicate { .. } => false,
     }
   }
 }
@@ -246,8 +234,7 @@ pub async fn execute(
     | Command::Move { .. }
     | Command::Remove { .. }
     | Command::Rename { .. }
-    | Command::Duplicate { .. }
-    | Command::SetOrigin { .. } => Ok(result),
+    | Command::Duplicate { .. } => Ok(result),
   }
 }
 
@@ -351,15 +338,15 @@ fn invalid_spec(err: anyhow::Error) -> CommandError {
 }
 
 /// The tasks a definition's deps name: each by its exact key.
-fn dep_keys(deps: &[String]) -> Result<Vec<TaskSelector>, CommandError> {
+pub fn dep_keys(deps: &[String]) -> Result<Vec<TaskSelector>, CommandError> {
   deps
     .iter()
     .map(|dep| {
-      let target = dep.parse::<Target>().map_err(invalid_target)?;
-      target.key().map_err(|err| {
-        CommandError::InvalidTarget(format!("dep '{dep}': {err}"))
-      })?;
-      target.selector().map_err(invalid_target)
+      let invalid =
+        |err| CommandError::InvalidTarget(format!("dep '{dep}': {err}"));
+      let target = dep.parse::<Target>().map_err(invalid)?;
+      target.key().map_err(invalid)?;
+      target.selector().map_err(invalid)
     })
     .collect()
 }
@@ -412,20 +399,31 @@ fn dispatch(
       target,
       name,
       path,
+      changes,
       start,
     } => {
+      if name.is_some() && changes.is_some() {
+        return Err(CommandError::InvalidCommand(
+          "a copy takes 'name' or 'changes', not both".to_string(),
+        ));
+      }
       let path = path
         .as_ref()
         .map(|path| path.key().map(|key| key.path))
         .transpose()
         .map_err(invalid_target)?;
-      // Copies of several tasks can't all go at one path.
-      if path.is_some() && !matches!(target, Target::Id(_)) {
+      // Copies of several tasks can't all go at one path, or be one task.
+      let one = path.is_some() || changes.is_some();
+      if one && !matches!(target, Target::Id(_)) {
         target.key().map_err(invalid_target)?;
       }
       let req = DuplicateRequest {
         label: name.clone(),
         path,
+        here: changes
+          .as_ref()
+          .map(|set| set_here(config, set))
+          .transpose()?,
         start: *start,
       };
       let selector = target.selector().map_err(invalid_target)?;
@@ -433,59 +431,35 @@ fn dispatch(
       pc.send(KernelCommand::Duplicate(selector, req, reply));
       pending.push(Pending::Counted(rx));
     }
-    Command::SetOrigin { target, origin } => {
-      let origin = origin.clone();
-      act(
-        pc,
-        target,
-        |selector, ack| KernelCommand::SetOrigin(selector, origin, ack),
-        pending,
-        acks,
-      )?
-    }
     Command::Add {
       target,
       spec,
       place,
       start,
-      defaults,
-      origin,
     } => {
       let key = target.key().map_err(invalid_target)?;
-      let cfg = match defaults {
-        true => added_task(config, &key.path, spec),
-        false => spec.parse(key.path.as_str(), &project_dir(config)),
-      }
-      .map_err(invalid_spec)?;
-      let deps = dep_keys(&cfg.deps)?;
-      let spec = TaskSpec::from_config(&cfg);
+      let def = added_task(config, spec).map_err(invalid_spec)?;
+      let deps = dep_keys(def.flat().deps())?;
       let mut registration =
-        process_task(&RunCx::of(config), pc.alloc_id(), Some(key), spec)
+        process_task(&RunCx::of(config), pc.alloc_id(), Some(key), def)
           .map_err(invalid_spec)?;
       registration.def.deps = deps;
       registration.def.place = place.clone();
       registration.def.pinned = *start;
-      registration.def.origin = origin.clone();
       pending.push(Pending::Registered(pc.register_task(registration)));
     }
     Command::Update {
       target,
-      spec,
+      changes,
       was,
       restart,
     } => {
-      // Its whole entry, `defaults` already in it.
-      let key = target.key().map_err(invalid_target)?;
-      let deps = dep_keys(&spec.deps())?;
-      let update = process_task_update(
-        &RunCx::of(config),
-        &key.path,
-        spec.clone(),
-        deps,
-        was.clone(),
-        *restart,
-      )
-      .map_err(invalid_spec)?;
+      target.key().map_err(invalid_target)?;
+      let update = TaskUpdate {
+        here: set_here(config, changes)?,
+        was: was.as_ref().map(|was| set_here(config, was)).transpose()?,
+        restart_running: *restart,
+      };
       let selector = target.selector().map_err(invalid_target)?;
       let (reply, rx) = tokio::sync::oneshot::channel();
       pc.send(KernelCommand::Update(selector, Box::new(update), reply));
@@ -516,6 +490,18 @@ fn dispatch(
     }
   }
   Ok(())
+}
+
+/// What is to be set here of a task.
+fn set_here(
+  config: &Config,
+  changes: &TaskEntryYaml,
+) -> Result<TaskLayer, CommandError> {
+  let layer = TaskLayer::from_changes(changes, &project_dir(config))
+    .map_err(invalid_spec)?;
+  RunCx::of(config).check(&layer).map_err(invalid_spec)?;
+  dep_keys(layer.deps())?;
+  Ok(layer)
 }
 
 fn invalid_target(err: impl ToString) -> CommandError {
@@ -558,8 +544,6 @@ mod tests {
       spec: spec(yaml),
       place: Default::default(),
       start: true,
-      defaults: true,
-      origin: None,
     }
   }
 
@@ -578,8 +562,6 @@ mod tests {
           spec: spec("{label: web server, cmd: [npm, start], deps: [db]}"),
           place: Place::After(TaskPath::new("db").unwrap()),
           start: false,
-          defaults: true,
-          origin: None,
         },
         Command::Move {
           target: Target::glob("web"),
@@ -588,8 +570,8 @@ mod tests {
         },
         Command::Update {
           target: Target::glob("web"),
-          spec: spec("{cmd: [npm, dev]}"),
-          was: Some(spec("{cmd: [npm, start]}")),
+          changes: spec("{cmd: [npm, dev]}"),
+          was: Some(spec("{cwd: null, env: null}")),
           restart: true,
         },
       ],
@@ -645,14 +627,11 @@ mod tests {
     ) else {
       unreachable!()
     };
-    let cfg = added_task(
-      &Config::make_default(),
-      &TaskPath::new("web").unwrap(),
-      &spec,
-    )
-    .unwrap();
-    let spec = TaskSpec::from_config(&cfg);
-    assert_eq!(spec.argv().unwrap(), ["npm", "run", "my script"]);
+    let def = added_task(&Config::make_default(), &spec).unwrap();
+    let crate::spec::layer::Run::Cmd(argv) = &def.spec().run else {
+      unreachable!()
+    };
+    assert_eq!(argv, &["npm", "run", "my script"]);
   }
 
   #[test]
@@ -708,6 +687,7 @@ mod tests {
       target,
       name: None,
       path: Some(Target::glob("copy")),
+      changes: None,
       start: false,
     };
     let config = Config::make_default();
@@ -768,7 +748,10 @@ mod tests {
   #[test]
   fn added_task_never_takes_autorestart_from_defaults() {
     let mut config = Config::make_default();
-    config.defaults.autorestart = Some(RestartMode::Always);
+    config.defaults = std::sync::Arc::new(crate::spec::TaskLayer {
+      autorestart: crate::spec::field::Field::Set(RestartMode::Always),
+      ..Default::default()
+    });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let pc = TaskContext::new(
       std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
@@ -788,11 +771,10 @@ mod tests {
       Ok(KernelCommand::RegisterTask(registration, _)) => {
         assert_eq!(registration.def.restart, RestartMode::Never);
         assert!(registration.def.tags.is_empty());
-        let spec = registration.def.spec.unwrap();
-        assert_eq!(spec.argv().unwrap(), ["make"]);
-        // Said outright: written into the config, `defaults` would give
-        // it theirs.
-        assert_eq!(spec.get("autorestart"), Some(&"never".into()));
+        let def = registration.def.def.unwrap();
+        assert_eq!(def.flat().entry().argv().unwrap(), ["make"]);
+        // Other than `defaults` say, so it is set here.
+        assert_eq!(def.here().explicit_keys(), ["cmd", "autorestart"]);
       }
       _ => panic!("expected a registration"),
     }
@@ -827,32 +809,33 @@ mod tests {
     handle.await.unwrap();
   }
 
-  /// `defaults` lays the project's under what `add` is given; without,
-  /// the entry is whole, and what it leaves out stays out.
+  /// `defaults` goes under what `add` is given, all of it set here.
   #[tokio::test]
-  async fn add_takes_the_defaults_unless_the_entry_is_whole() {
+  async fn add_takes_the_defaults() {
     let kernel = Kernel::new();
     let pc = kernel.context();
     let handle = tokio::spawn(kernel.run());
     let mut config = Config::make_default();
-    config.defaults.label = Some("from defaults".into());
-    for (path, defaults, label) in [
-      ("partial", true, Some("from defaults")),
-      ("whole", false, None),
-    ] {
-      let add = Command::Add {
-        target: Target::glob(path),
-        spec: spec("{cmd: [x]}"),
-        place: Default::default(),
-        start: false,
-        defaults,
-        origin: None,
-      };
-      execute(&pc, &config, &add).await.unwrap();
-      let tasks = crate::reload::describe(&pc).await;
-      let task = tasks.iter().find(|t| t.info.name() == path).unwrap();
-      assert_eq!(task.info.label.as_deref(), label, "{path}");
-    }
+    config.defaults = std::sync::Arc::new(crate::spec::TaskLayer {
+      user: crate::spec::field::Field::Set("web".into()),
+      pty: crate::spec::field::Field::Set(false),
+      ..Default::default()
+    });
+    let add = Command::Add {
+      target: Target::glob("api"),
+      spec: spec("{cmd: [x], pty: true}"),
+      place: Default::default(),
+      start: false,
+    };
+    execute(&pc, &config, &add).await.unwrap();
+    let tasks = crate::reload::describe(&pc).await;
+    assert_eq!(
+      tasks[0].entry(),
+      Some(spec("{cmd: [x], pty: true, user: web}"))
+    );
+    let def = tasks[0].def.as_ref().unwrap();
+    assert_eq!(def.here().changes(), spec("{cmd: [x], pty: true}"));
+    assert_eq!(def.base(), &config.defaults);
 
     pc.send(KernelCommand::Remove(TaskSelector::all(), None));
     pc.send(KernelCommand::Quit);
@@ -890,8 +873,8 @@ mod tests {
     }
   }
 
-  /// An update is kept in the one form a definition has, and a `was` in
-  /// another form is the same definition still.
+  /// What is set is kept in one form, and a `was` in another form is the
+  /// same still.
   #[tokio::test]
   async fn an_update_is_kept_in_one_form() {
     let kernel = Kernel::new();
@@ -903,22 +886,161 @@ mod tests {
       spec: spec("{cmd: [api]}"),
       place: Default::default(),
       start: false,
-      defaults: false,
-      origin: None,
     };
     execute(&pc, &config, &add).await.unwrap();
     let update = Command::Update {
       target: Target::glob("api"),
-      spec: spec("{cmd: api --v2}"),
+      changes: spec("{cmd: api --v2}"),
       was: Some(spec("{cmd: api}")),
       restart: false,
     };
     execute(&pc, &config, &update).await.unwrap();
+    let script = Command::Update {
+      target: Target::glob("api"),
+      changes: spec("{script: api.js}"),
+      was: None,
+      restart: false,
+    };
+    let err = execute(&pc, &config, &script).await.unwrap_err();
+    assert!(err.to_string().contains("no runner identity"));
     let tasks = crate::reload::describe(&pc).await;
-    let kept = tasks[0].spec.as_ref().unwrap();
-    assert_eq!(*kept, spec("{cmd: [api, --v2]}"));
+    let kept = tasks[0].entry().unwrap();
+    assert_eq!(kept, spec("{cmd: [api, --v2]}"));
 
     pc.send(KernelCommand::Remove(TaskSelector::all(), None));
+    pc.send(KernelCommand::Quit);
+    handle.await.unwrap();
+  }
+
+  /// What is set on a task is the keys given, in place of those set
+  /// before: one left out is its entry's again, deps too. What can't go
+  /// with the rest it has is refused.
+  #[tokio::test]
+  async fn an_update_sets_the_keys_it_has() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let handle = tokio::spawn(kernel.run());
+    let mut config = Config::make_default();
+    config.tasks = vec![
+      crate::test_util::config_task("db", "{cmd: [db]}"),
+      crate::test_util::config_task("api", "{cmd: [api], deps: [db]}"),
+    ];
+    crate::task::config_tasks::register_idle_config_tasks(&config, &pc)
+      .await
+      .unwrap();
+    let update = |here: &str| Command::Update {
+      target: Target::glob("api"),
+      changes: spec(here),
+      was: None,
+      restart: false,
+    };
+    let api = async || crate::reload::describe(&pc).await.remove(1);
+    for (here, has) in [
+      ("{deps: []}", "{cmd: [api]}"),
+      ("{label: A}", "{cmd: [api], deps: [db], label: A}"),
+      ("{type: job}", "{cmd: [api], deps: [db], type: job}"),
+    ] {
+      execute(&pc, &config, &update(here)).await.unwrap();
+      assert_eq!(api().await.entry(), Some(spec(has)), "{here}");
+    }
+    let err = execute(&pc, &config, &update("{type: job, ready: {log: a}}"))
+      .await
+      .unwrap_err();
+    assert!(err.to_string().contains("a job takes no 'ready'"), "{err}");
+    let def = api().await.def.unwrap();
+    assert_eq!(def.here().changes(), spec("{type: job}"));
+    execute(&pc, &config, &update("{}")).await.unwrap();
+    assert!(api().await.changed_here().is_empty());
+    pc.send(KernelCommand::Quit);
+    handle.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn update_preconditions_accept_empty_parts_and_explicit_dep_clears() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let handle = tokio::spawn(kernel.run());
+    let config = Config::make_default();
+    let target = Target::glob("api");
+    execute(
+      &pc,
+      &config,
+      &Command::Add {
+        target: target.clone(),
+        spec: spec("{cmd: [api], stop: {}}"),
+        place: Place::Keep,
+        start: false,
+      },
+    )
+    .await
+    .unwrap();
+    let update = |here: &str, was: &str| Command::Update {
+      target: target.clone(),
+      changes: spec(here),
+      was: Some(spec(was)),
+      restart: false,
+    };
+    execute(
+      &pc,
+      &config,
+      &update("{cmd: [api], deps: null}", "{cmd: [api], stop: {}}"),
+    )
+    .await
+    .unwrap();
+    execute(
+      &pc,
+      &config,
+      &update("{cmd: [api], label: API}", "{cmd: [api], deps: null}"),
+    )
+    .await
+    .unwrap();
+    pc.send(KernelCommand::Quit);
+    handle.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn edited_copies_inherit_log_isolation() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let handle = tokio::spawn(kernel.run());
+    let mut config = Config::make_default();
+    config.tasks = vec![crate::test_util::config_task(
+      "api",
+      "{cmd: [api], log: {file: /original.log, mode: truncate}}",
+    )];
+    crate::task::config_tasks::register_idle_config_tasks(&config, &pc)
+      .await
+      .unwrap();
+    for (path, here) in [
+      ("isolated", "{label: Copy}"),
+      ("explicit", "{log: {file: /copy.log}}"),
+    ] {
+      let copy = Command::Duplicate {
+        target: Target::glob("api"),
+        name: None,
+        path: Some(Target::glob(path)),
+        changes: Some(spec(here)),
+        start: false,
+      };
+      execute(&pc, &config, &copy).await.unwrap();
+    }
+    let tasks = crate::reload::describe(&pc).await;
+    let file = |path| {
+      tasks
+        .iter()
+        .find(|task| task.info.path.as_ref().unwrap().as_str() == path)
+        .unwrap()
+        .def
+        .as_ref()?
+        .spec()
+        .log
+        .as_ref()?
+        .file
+        .as_deref()
+    };
+    assert_eq!(file("api"), Some(std::path::Path::new("/original.log")));
+    assert_eq!(file("isolated"), None);
+    assert_eq!(file("explicit"), Some(std::path::Path::new("/copy.log")));
     pc.send(KernelCommand::Quit);
     handle.await.unwrap();
   }
@@ -935,8 +1057,6 @@ mod tests {
       spec: spec(&format!("{{cmd: [x], deps: {deps}}}")),
       place: Default::default(),
       start: false,
-      defaults: true,
-      origin: None,
     };
     execute(&pc, &config, &add("db", "[]")).await.unwrap();
     execute(&pc, &config, &add("api", "[db]")).await.unwrap();

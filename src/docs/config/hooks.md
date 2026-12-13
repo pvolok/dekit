@@ -41,16 +41,16 @@ written as on the command line: a path, a glob, or a `+tag`
   desc: Like restart, but with a hard kill instead of a normal stop.
 - cmd: "{command: add, target, spec, place, start}"
   desc: "Add a task at the path `target` and, unless `start` is false, start it. `spec` is a task entry as in |config/tasks|, with `defaults` under it but for `autorestart`. `place` lists it: `first`, `last`, or `{after: <path>}`; last unless it says."
-- cmd: "{command: update, target, spec, restart}"
-  desc: "Redefine the task at `target` in place; `spec` is its whole entry. It runs the new definition from its next start, or now with `restart: true` if it is running."
+- cmd: "{command: update, target, here, restart}"
+  desc: "Change the task at `target` in place. `changes` has the keys of a task entry to set over what the config says, in place of any set before; `null` sets one to none. It runs the new definition from its next start, or now with `restart: true` if it is running."
 - cmd: "{command: move, target, to, place}"
   desc: "Move a task or a group to the path `to`, or within the list; `place` is keep, first, last, or `{after: <path>}`."
 - cmd: "{command: remove, target}"
   desc: Remove the tasks, killing running ones.
 - cmd: "{command: rename, target, name}"
   desc: Change the tasks' label.
-- cmd: "{command: duplicate, target, name, path, start}"
-  desc: "Copy each matching task, with its deps and tags, right after it and next to its path; with `path`, the target is one task and the copy goes there."
+- cmd: "{command: duplicate, target, name, path, here, start}"
+  desc: "Copy each matching task, with its deps and tags, right after it and next to its path; with `path`, the target is one task and the copy goes there. `changes`, for one task, is what to set on the copy, as for `update`, in place of what is set on the task."
 - cmd: "{command: down}"
   desc: Save the tasks for the next `up` and stop the runner, as |cli/down| does.
 - cmd: "{command: quit}"

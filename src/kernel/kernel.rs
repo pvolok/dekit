@@ -17,31 +17,26 @@ use super::{
   kernel_message::{
     DepExplain, DuplicateRequest, FolderDef, FolderInfo, FolderSettings, Heard,
     KernelCommand, KernelMessage, KernelQuery, MoveError, MoveTask, Place,
-    RegisterError, Registration, SetTask, SpaceSelector, TaskDescription,
-    TaskExplain, TaskInfo, TaskSelector, TaskUpdate, Verb, WaitCond, WaitEvent,
-    WaitMark, WaitOn, WaitRequest, WaitTask, WaitVerdict, WatchedSet,
-    task_name,
+    Rebase, RegisterError, Registration, SetTask, SpaceSelector,
+    TaskDescription, TaskExplain, TaskInfo, TaskSelector, TaskUpdate, Verb,
+    WaitCond, WaitEvent, WaitMark, WaitOn, WaitRequest, WaitTask, WaitVerdict,
+    WatchedSet, task_name,
   },
   namespace::Namespace,
   path_trie::PathConflict,
   sub_trie::SubMode,
   task::{
-    Effects, ExitInfo, INIT_TASK_ID, NextRun, Run, RunEnd, STOP_TIMEOUT, Task,
-    TaskCmd, TaskDef, TaskEffect, TaskHandle, TaskId, TaskKind, TaskNotify,
-    TaskState,
+    Effects, ExitInfo, INIT_TASK_ID, NextRun, Run, RunEnd, Task, TaskCmd,
+    TaskDef, TaskEffect, TaskHandle, TaskId, TaskKind, TaskNotify, TaskState,
   },
   task_key::{TaskKey, TaskSpaceId},
   task_path::TaskPath,
 };
 
 use crate::config::task::DYNAMIC_TAG;
-use crate::spec::TaskSpec;
-
-/// A definition as the kernel keeps it: its deps are the task's edges.
-fn without_deps(mut spec: TaskSpec) -> TaskSpec {
-  spec.set_deps(Vec::new());
-  spec
-}
+use crate::spec::layer::Deps;
+use crate::spec::{Def, Source, field::Field};
+use crate::target::Target;
 
 /// How long a hard-killed task may take to report stopped before the
 /// kernel gives up waiting.
@@ -93,7 +88,7 @@ struct Frozen {
   /// Taken once answered, with the snapshot or the reason it failed.
   reply: Option<FreezeReply>,
   waiting: HashSet<TaskId>,
-  snapshots: HashMap<TaskId, snap::TaskKind>,
+  snapshots: HashMap<TaskId, snap::ProcessTask>,
   deferred: Vec<KernelMessage>,
 }
 
@@ -238,6 +233,20 @@ impl Graph {
     factory: Box<dyn FnOnce(TaskContext) -> Box<dyn Task>>,
     saved: Option<&snap::Task>,
   ) -> Result<(), RegisterError> {
+    self.insert_task(task_id, def, factory, saved)?;
+    self.relink();
+    Ok(())
+  }
+
+  /// `register_task_with_id`, leaving the edges the definitions say to
+  /// the caller (`relink`).
+  fn insert_task(
+    &mut self,
+    task_id: TaskId,
+    def: TaskDef,
+    factory: Box<dyn FnOnce(TaskContext) -> Box<dyn Task>>,
+    saved: Option<&snap::Task>,
+  ) -> Result<(), RegisterError> {
     if self.tasks.contains_key(&task_id) || self.folders.contains_key(&task_id)
     {
       return Err(RegisterError::IdTaken);
@@ -245,7 +254,7 @@ impl Graph {
     // Deps must exist: refusing here keeps every edge endpoint a
     // registered task, and a new task has no dependents yet, so no edge
     // added here can close a cycle.
-    let deps = self.resolve_deps(&def.deps)?;
+    let deps = self.matching_deps(&def.deps)?;
     // A taken path refuses the whole registration, checked before the
     // factory runs so a refused task spawns nothing.
     let space = def.space.clone();
@@ -292,17 +301,14 @@ impl Graph {
       kind: def.kind,
       ready: def.ready,
       stop_timeout: def.stop_timeout,
-      next: def.next.map(|mut next| {
-        next.spec = next.spec.map(without_deps);
-        next
-      }),
+      next: def.next,
       restart: def.restart,
       space: space.clone(),
       path: path.clone(),
       label: def.label,
       vt: def.vt,
       tags: Vec::new(),
-      spec: def.spec.map(without_deps),
+      def: def.def,
       origin: def.origin,
       make_copy: def.make_copy,
     };
@@ -324,9 +330,6 @@ impl Graph {
       // exit as is dropped: the task has not ended as what it now is.
       handle.state = match state {
         TaskState::Running => handle.started_state(),
-        // A job runs until it ends; an older runner had a running one
-        // ready.
-        TaskState::Ready if handle.kind == TaskKind::Job => TaskState::Running,
         TaskState::Backoff(info)
         | TaskState::Done(info)
         | TaskState::Exited(info) => {
@@ -350,12 +353,7 @@ impl Graph {
         && handle.state == TaskState::Stopping
         && handle.ready.timeout().is_some();
       handle.attempts = saved.attempts;
-      // An older runner counted no runs: one it left going, or ended,
-      // is the first.
-      handle.runs = match handle.state {
-        TaskState::Idle => saved.runs,
-        _ => saved.runs.max(1),
-      };
+      handle.runs = saved.runs;
       handle.last = saved.last.map(Into::into);
       handle.last_start = saved.last_start_secs_ago.map(|secs| {
         self
@@ -421,11 +419,9 @@ impl Graph {
     Ok(())
   }
 
-  /// Registers the tasks and folders, listed in the order given: the
-  /// folders first, then each task after the ones among them it depends
-  /// on. A place is held for
-  /// every path before the first is registered, and dropped again if
-  /// what is at it is refused.
+  /// Registers the tasks and folders, the folders first, all listed in
+  /// the order given: a place is held for every path before the first is
+  /// registered, and dropped again if what is at it is refused.
   fn register_tasks(
     &mut self,
     tasks: Vec<(Option<&snap::Task>, Registration)>,
@@ -452,62 +448,20 @@ impl Graph {
       .map(|place| place.map(|(key, _)| key))
       .collect();
 
-    let slot: HashMap<TaskId, usize> = tasks
-      .iter()
-      .enumerate()
-      .filter_map(|(i, (_, registration))| match registration {
-        Registration::Task(registration) => Some((registration.task_id, i)),
-        Registration::Folder(_) => None,
-      })
-      .collect();
-    let mut missing_deps: Vec<usize> = vec![0; tasks.len()];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
-    for (i, (_, registration)) in tasks.iter().enumerate() {
-      let Registration::Task(registration) = registration else {
-        continue;
-      };
-      for dep in &registration.def.deps {
-        let dep = match dep {
-          TaskSelector::Id(dep) => dep,
-          TaskSelector::Glob(_, _) | TaskSelector::Tag(_, _) => continue,
-        };
-        if let Some(&j) = slot.get(dep) {
-          missing_deps[i] += 1;
-          dependents[j].push(i);
-        }
-      }
-    }
     // The folders first: a task under one finds it there, and is listed
     // in it as it shows.
     let folder = |i: &usize| matches!(tasks[*i].1, Registration::Folder(_));
     let (folders, rest): (Vec<usize>, Vec<usize>) =
       (0..tasks.len()).partition(folder);
-    let mut ready: VecDeque<usize> = folders
-      .into_iter()
-      .chain(rest.into_iter().filter(|i| missing_deps[*i] == 0))
-      .collect();
-    let mut order = Vec::with_capacity(tasks.len());
-    while let Some(i) = ready.pop_front() {
-      order.push(i);
-      for &dependent in &dependents[i] {
-        missing_deps[dependent] -= 1;
-        if missing_deps[dependent] == 0 {
-          ready.push_back(dependent);
-        }
-      }
-    }
-    // The tasks of a dependency cycle: each is refused for the
-    // dependency it lacks.
-    order.extend((0..tasks.len()).filter(|i| missing_deps[*i] > 0));
 
     let mut tasks: Vec<Option<(Option<&snap::Task>, Registration)>> =
       tasks.into_iter().map(Some).collect();
     let mut results: Vec<Result<(), RegisterError>> =
       tasks.iter().map(|_| Ok(())).collect();
-    for i in order {
+    for i in folders.into_iter().chain(rest) {
       let (saved, registration) = tasks[i].take().expect("ordered once");
       results[i] = match registration {
-        Registration::Task(registration) => self.register_task_with_id(
+        Registration::Task(registration) => self.insert_task(
           registration.task_id,
           registration.def,
           registration.factory,
@@ -516,6 +470,7 @@ impl Graph {
         Registration::Folder(def) => self.register_folder(def),
       };
     }
+    self.relink();
     for (key, result) in keys.iter().zip(&results) {
       if let (Some(key), Err(_)) = (key, result) {
         self.ns.prune(key);
@@ -1724,9 +1679,9 @@ impl Graph {
       Some(next) => task.adopt(*next),
       None => false,
     };
-    let run = task.spec.clone().map(|spec| {
+    let run = task.def.as_ref().map(|def| {
       Box::new(Run {
-        spec,
+        spec: def.spec().clone(),
         path: task.path.clone(),
       })
     });
@@ -2113,13 +2068,88 @@ impl Graph {
     if task.label == label {
       return;
     }
-    let next = task.next.as_mut().and_then(|next| next.spec.as_mut());
-    for spec in task.spec.iter_mut().chain(next) {
-      spec.set_label(label.as_deref());
+    let next = task.next.as_mut().and_then(|next| next.def.as_mut());
+    for def in task.def.iter_mut().chain(next) {
+      let here = def.labeled(label.clone());
+      if let Ok(labeled) = Def::new(def.base().clone(), here) {
+        *def = labeled;
+      }
     }
     task.label = label;
     self.state_changed = true;
     self.notify_changed(task_id);
+  }
+
+  /// Brings the edges of the tasks made from definitions in line with the
+  /// deps those say, whatever changed: a dep has its edge while a task is
+  /// at its path. One that would close a cycle is left without.
+  fn relink(&mut self) {
+    let mut declared: Vec<(TaskId, Vec<TaskId>)> = self
+      .tasks
+      .iter()
+      .filter_map(|(id, task)| {
+        let deps = task.def()?.flat().deps();
+        Some((*id, deps.iter().filter_map(|dep| self.dep(dep)).collect()))
+      })
+      .collect();
+    declared.sort_unstable();
+    for (id, deps) in &declared {
+      let edges = self.edges.get(id).into_iter().flatten();
+      let gone: Vec<TaskId> =
+        edges.copied().filter(|dep| !deps.contains(dep)).collect();
+      for dep in gone {
+        self.remove_edge(*id, dep);
+      }
+    }
+    for (id, deps) in declared {
+      for dep in deps {
+        if self
+          .edges
+          .get(&id)
+          .is_some_and(|edges| edges.contains(&dep))
+        {
+          continue;
+        }
+        if self.requires(dep, id) {
+          log::warn!(
+            "{} does not wait for {}, which needs it",
+            self.name(id),
+            self.name(dep)
+          );
+          continue;
+        }
+        self.add_edge(id, dep);
+      }
+    }
+  }
+
+  /// The task a definition's dep names, if it is there.
+  fn dep(&self, dep: &str) -> Option<TaskId> {
+    let key = dep.parse::<Target>().ok()?.selector().ok()?;
+    self.matching_ids(&key).into_iter().next()
+  }
+
+  /// Refuses the deps a definition has that it did not have before (`was`)
+  /// when there is no such task, or it needs the task (`of`) itself.
+  fn check_new_deps(
+    &self,
+    of: Option<TaskId>,
+    was: &[String],
+    now: &[String],
+  ) -> Result<(), RegisterError> {
+    let new: Vec<String> = now
+      .iter()
+      .filter(|dep| !was.contains(dep))
+      .cloned()
+      .collect();
+    let selectors = crate::command::dep_keys(&new)
+      .map_err(|err| RegisterError::Invalid(err.to_string()))?;
+    for dep in self.matching_deps(&selectors)? {
+      if of.is_some_and(|of| self.requires(dep, of)) {
+        return Err(RegisterError::DepCycle(self.name(dep)));
+      }
+    }
+    Ok(())
   }
 
   /// Tells of each task whose state, `wanted`, or `live` changed, as
@@ -2148,7 +2178,7 @@ impl Graph {
     self.notify_subscribers(task_id, space, path, notify);
   }
 
-  /// Whether `from` needs `to`, directly or through other tasks.
+  /// Whether `from` is `to` or needs it, directly or through others.
   fn requires(&self, from: TaskId, to: TaskId) -> bool {
     self.closure(from).contains(&to)
   }
@@ -2171,7 +2201,7 @@ impl Graph {
 
   /// The tasks the selectors match, each once, refused when one matches
   /// nothing.
-  fn resolve_deps(
+  fn matching_deps(
     &self,
     selectors: &[TaskSelector],
   ) -> Result<Vec<TaskId>, RegisterError> {
@@ -2190,88 +2220,77 @@ impl Graph {
     Ok(deps)
   }
 
-  /// The deps a task would have, refused also when one needs the task.
-  fn resolve_new_deps(
+  /// What an update makes of a task's definition, or why it is refused.
+  fn updated(
     &self,
     task_id: TaskId,
-    selectors: &[TaskSelector],
-  ) -> Result<Vec<TaskId>, RegisterError> {
-    let deps = self.resolve_deps(selectors)?;
-    if let Some(&dep) = deps.iter().find(|&&dep| self.requires(dep, task_id)) {
-      let task = &self.tasks[&dep];
-      return Err(RegisterError::DepCycle(task_name(
-        dep,
-        &task.space,
-        task.path.as_ref(),
-      )));
+    update: &TaskUpdate,
+  ) -> Result<Def, RegisterError> {
+    let now = self.tasks.get(&task_id).and_then(TaskHandle::def);
+    // A task with no definition has none to change.
+    let now = now.ok_or(RegisterError::NoDefinition)?;
+    if update.was.as_ref().is_some_and(|was| was != now.here()) {
+      return Err(RegisterError::Changed);
     }
-    Ok(deps)
+    let def = Def::new(now.base().clone(), update.here.clone())
+      .map_err(|err| RegisterError::Invalid(format!("{err:#}")))?;
+    let (was, deps) = (now.flat().deps(), def.flat().deps());
+    self.check_new_deps(Some(task_id), was, deps)?;
+    Ok(def)
   }
 
-  /// Redefines a task, its deps resolved by `resolve_new_deps`.
-  fn update_task(
+  /// Gives a task its config entry as it is now for its base.
+  fn rebase(
     &mut self,
-    task_id: TaskId,
-    deps: Vec<TaskId>,
-    update: &TaskUpdate,
-  ) {
+    sender: TaskId,
+    to: Rebase,
+  ) -> Result<(), RegisterError> {
+    if !self.can_mutate(sender, to.id) {
+      return Err(RegisterError::Changed);
+    }
+    let now = self.tasks.get(&to.id).ok_or(RegisterError::Changed)?.def();
+    let def = now
+      .ok_or(RegisterError::NoDefinition)?
+      .rebase(to.base)
+      .map_err(|err| RegisterError::Invalid(format!("{err:#}")))?;
+    self.set_def(to.id, def, Some(to.origin));
+    Ok(())
+  }
+
+  /// Redefines a task, leaving its edges to the caller (`relink`); with
+  /// `origin`, it comes from there from now on.
+  fn set_def(&mut self, task_id: TaskId, def: Def, origin: Option<Source>) {
     let Some(task) = self.tasks.get_mut(&task_id) else {
       return;
     };
+    if let Some(origin) = origin {
+      task.origin = Some(origin);
+    }
+    let spec = def.spec().clone();
+    let same = task.def().is_some_and(|now| now.spec() == def.spec());
     // A run, under way or ended, goes on as it started: the new
     // definition is the next one's.
-    let next = NextRun {
-      spec: update.next.spec.clone().map(without_deps),
-      ..update.next.clone()
-    };
-    if task.state == TaskState::Idle {
+    let next = NextRun::of(def);
+    if same {
+      // It runs the same, whoever says so now.
+      match &mut task.next {
+        Some(was) => was.def = next.def,
+        None => task.def = next.def,
+      }
+    } else if task.state == TaskState::Idle {
       task.adopt(next);
       task.next = None;
     } else {
       task.next = Some(Box::new(next));
     }
     // What happens around its runs follows at once.
-    task.restart = update.restart;
-    task.label = update.label.clone();
+    task.restart = spec.autorestart;
+    task.label = spec.label.clone();
     // Its restart mode and kind decide whether its run has ended.
     self.state_changed = true;
-    self.set_tags(task_id, update.tags.clone());
-    let old: Vec<TaskId> = self
-      .edges
-      .get(&task_id)
-      .into_iter()
-      .flatten()
-      .copied()
-      .filter(|dep| !deps.contains(dep))
-      .collect();
-    for dep in old {
-      self.remove_edge(task_id, dep);
-    }
-    for dep in deps {
-      self.add_edge(task_id, dep);
-    }
+    self.set_tags(task_id, spec.all_tags());
     self.notify_changed(task_id);
     self.enqueue(task_id);
-    if update.restart_running && self.tasks[&task_id].state.is_active() {
-      self.cmd_restart(task_id);
-    }
-  }
-
-  fn set_origin(
-    &mut self,
-    task_id: TaskId,
-    origin: Option<crate::spec::Source>,
-  ) {
-    let Some(task) = self.tasks.get_mut(&task_id) else {
-      return;
-    };
-    if task.origin == origin {
-      return;
-    }
-    task.origin = origin;
-    let tags = task.tags.clone();
-    self.set_tags(task_id, tags);
-    self.notify_changed(task_id);
   }
 
   /// Gives a task its tags, with `dynamic` when it is the runner's own:
@@ -2281,7 +2300,7 @@ impl Graph {
       return;
     };
     tags.retain(|tag| tag != DYNAMIC_TAG);
-    if task.def_spec().is_some() && task.origin.is_none() {
+    if task.def().is_some() && task.origin.is_none() {
       tags.push(DYNAMIC_TAG.to_string());
     }
     let old = std::mem::replace(&mut task.tags, tags.clone());
@@ -2311,7 +2330,8 @@ impl Graph {
 
   /// Moves the tasks and folders at or under a path, and tells each
   /// one's subscribers: `Moved` to those who see it before and after,
-  /// `Removed` and `Added` to those who see it on one side only.
+  /// `Removed` and `Added` to those who see it on one side only. A dep
+  /// on one that moves follows it.
   fn move_tasks(&mut self, req: &MoveTask) -> Result<usize, MoveError> {
     let moved = self
       .ns
@@ -2323,6 +2343,15 @@ impl Graph {
       } else if let Some(folder) = self.folders.get_mut(&m.id) {
         folder.path = m.to.clone();
       }
+    }
+    if req.from != req.to {
+      let key = |path: &TaskPath| {
+        TaskKey::new(req.space.clone(), path.clone()).to_string()
+      };
+      self.rename_deps(
+        &moved.iter().map(|m| (key(&m.from), key(&m.to))).collect(),
+      );
+      self.relink();
     }
     for m in &moved {
       let mut before = HashSet::new();
@@ -2357,6 +2386,32 @@ impl Graph {
     Ok(moved.len())
   }
 
+  /// Sets the deps that name a moved task to where it is now.
+  fn rename_deps(&mut self, moved: &HashMap<String, String>) {
+    let mut renamed = Vec::new();
+    for (id, task) in &mut self.tasks {
+      let next = task.next.as_mut().and_then(|next| next.def.as_mut());
+      for def in task.def.iter_mut().chain(next) {
+        let deps = def.flat().deps();
+        if !deps.iter().any(|dep| moved.contains_key(dep)) {
+          continue;
+        }
+        let now = deps.iter().map(|dep| moved.get(dep).unwrap_or(dep).clone());
+        let mut here = def.here().clone();
+        here.deps = Field::Set(Deps::new(now.collect()));
+        // Moved back: the base says it.
+        here.settle("deps", def.base());
+        if let Ok(now) = Def::new(def.base().clone(), here) {
+          *def = now;
+          renamed.push(*id);
+        }
+      }
+    }
+    for id in renamed {
+      self.notify_changed(id);
+    }
+  }
+
   fn alloc_id(&self) -> TaskId {
     TaskId(
       self
@@ -2366,20 +2421,34 @@ impl Graph {
   }
 
   /// Registers a copy of a task made from a definition: the copy has its
-  /// definition and deps, and is the runner's own.
+  /// definition and deps, or those asked for, and is the runner's own.
   fn duplicate(
     &mut self,
     task_id: TaskId,
     req: &DuplicateRequest,
   ) -> Result<(), RegisterError> {
     let task = &self.tasks[&task_id];
-    let (Some(make_copy), Some(spec)) =
-      (task.make_copy.clone(), task.def_spec())
+    let (Some(make_copy), Some(def)) = (task.make_copy.clone(), task.def())
     else {
       return Err(RegisterError::NoDefinition);
     };
-    let mut spec = spec.clone();
-    spec.set_label(req.label.as_deref());
+    let deps = def.flat();
+    let here = match &req.here {
+      Some(here) => here.clone(),
+      None => def.labeled(req.label.clone()),
+    };
+    let mut def = Def::new(def.base().clone(), here)
+      .map_err(|err| RegisterError::Invalid(format!("{err:#}")))?;
+    let chooses_log = req
+      .here
+      .as_ref()
+      .and_then(|here| here.log.value())
+      .is_some_and(|log| log.file.value().is_some());
+    if !chooses_log {
+      def = Def::new(def.base().clone(), def.for_copy())
+        .map_err(|err| RegisterError::Invalid(format!("{err:#}")))?;
+    }
+    self.check_new_deps(None, deps.deps(), def.flat().deps())?;
     let new_id = self.alloc_id();
     let key = match (&req.path, &task.path) {
       (Some(path), _) => Some(TaskKey::new(task.space.clone(), path.clone())),
@@ -2390,48 +2459,20 @@ impl Graph {
         .ok()
         .map(TaskKey::default_space),
     };
-    let mut deps: Vec<TaskId> = self
-      .edges
-      .get(&task_id)
-      .into_iter()
-      .flatten()
-      .copied()
-      .collect();
-    deps.sort_unstable();
-    let mut copy = make_copy(new_id, key, spec).map_err(|err| {
+    let mut copy = make_copy(new_id, key, def).map_err(|err| {
       log::warn!("Can't copy task {}: {err:#}", task_id.0);
       RegisterError::NoDefinition
     })?;
-    copy.def.deps = deps.into_iter().map(TaskSelector::Id).collect();
     copy.def.place = task.path.clone().map_or(Place::Last, Place::After);
     copy.def.pinned = req.start;
     self.register_task_with_id(new_id, copy.def, copy.factory, None)
-  }
-
-  /// The definition a task's next run starts from, with its deps: the
-  /// tasks its edges lead to, by key.
-  fn def_spec(&self, task_id: TaskId) -> Option<TaskSpec> {
-    let task = self.tasks.get(&task_id)?;
-    let mut spec = task.def_spec()?.clone();
-    let deps = self
-      .edges
-      .get(&task_id)
-      .into_iter()
-      .flatten()
-      .filter_map(|dep| {
-        let dep = self.tasks.get(dep)?;
-        Some(TaskKey::new(dep.space.clone(), dep.path.clone()?).to_string())
-      })
-      .collect();
-    spec.set_deps(deps);
-    Some(spec)
   }
 
   fn describe(&self, task_id: TaskId) -> Option<TaskDescription> {
     let task = self.tasks.get(&task_id)?;
     Some(TaskDescription {
       info: self.info(task_id)?,
-      spec: self.def_spec(task_id),
+      def: task.def().cloned(),
       origin: task.origin.clone(),
     })
   }
@@ -2696,7 +2737,7 @@ impl Graph {
     &mut self,
     task_id: TaskId,
     number: u64,
-    snapshot: snap::TaskKind,
+    snapshot: snap::ProcessTask,
   ) {
     let Some(frozen) = self.frozen.as_mut() else {
       log::debug!("Ignoring TaskFrozen from {:?} outside a freeze", task_id);
@@ -2716,8 +2757,8 @@ impl Graph {
       return None;
     }
     let reply = frozen.reply.take()?;
-    let kinds = std::mem::take(&mut frozen.snapshots);
-    let snapshot = self.snapshot(kinds);
+    let processes = std::mem::take(&mut frozen.snapshots);
+    let snapshot = self.snapshot(processes);
     match reply {
       FreezeReply::Rpc(reply) => {
         let _ = reply.send(Ok(snapshot));
@@ -2787,15 +2828,16 @@ impl Graph {
     frozen.deferred
   }
 
-  /// Everything in the graph, in the current snapshot schema. Task
-  /// kinds are the tasks' own `TaskFrozen` answers.
+  /// Everything in the graph, in the current snapshot schema. The
+  /// processes are the tasks' own `TaskFrozen` answers.
   fn snapshot(
     &self,
-    mut kinds: HashMap<TaskId, snap::TaskKind>,
+    mut processes: HashMap<TaskId, snap::ProcessTask>,
   ) -> KernelSnapshot {
-    let mut tasks: Vec<snap::Task> = Vec::with_capacity(kinds.len());
+    let mut tasks: Vec<snap::Task> = Vec::with_capacity(processes.len());
     for (id, task) in &self.tasks {
-      let Some(kind) = kinds.remove(id) else {
+      let (Some(process), Some(def)) = (processes.remove(id), task.def())
+      else {
         continue;
       };
       let state = match task.state {
@@ -2808,31 +2850,14 @@ impl Graph {
         TaskState::Done(info) => snap::TaskState::Done(info.into()),
         TaskState::Exited(info) => snap::TaskState::Exited(info.into()),
       };
-      let mut deps: Vec<usize> = self
-        .edges
-        .get(id)
-        .map(|set| set.iter().map(|dep| dep.0).collect())
-        .unwrap_or_default();
-      deps.sort_unstable();
       tasks.push(snap::Task {
         id: id.0,
         space: task.space.as_str().to_string(),
         path: task.path.as_ref().map(|path| path.as_str().to_string()),
-        label: task.label.clone(),
-        tags: task.tags.clone(),
         pinned: self
           .redges
           .get(id)
           .is_some_and(|set| set.contains(&INIT_TASK_ID)),
-        deps,
-        restart: task.restart.into(),
-        job: match task.kind {
-          TaskKind::Service => false,
-          TaskKind::Job => true,
-        },
-        ready_timeout_ms: task.ready.timeout().map(|t| t.as_millis() as u64),
-        stop_timeout_ms: (task.stop_timeout != STOP_TIMEOUT)
-          .then_some(task.stop_timeout.as_millis() as u64),
         state,
         vetoed: task.vetoed,
         killed: task.killed,
@@ -2848,11 +2873,16 @@ impl Graph {
         timer_ms: task.deadline.map(|deadline| {
           deadline.saturating_duration_since(self.now).as_millis() as u64
         }),
-        spec: task.def_spec().cloned(),
+        base: def.base().entry(),
+        changes: def.here().changes(),
         // The run under way when it started from an older definition.
-        run_spec: task.next.is_some().then(|| task.spec.clone()).flatten(),
+        run_spec: task
+          .next
+          .as_ref()
+          .and(task.def.as_ref())
+          .map(|def| def.flat().entry()),
         origin: task.origin.clone(),
-        kind,
+        process,
       });
     }
     // In list order: a resume lists the tasks as it finds them here.
@@ -3103,8 +3133,7 @@ impl Kernel {
   /// Rebuilds the graph from an upgrade snapshot before `run`. Each task
   /// comes with the registration its kind built from the snapshot, and
   /// its saved lifecycle state; a task without one (added from the config
-  /// since the snapshot) starts idle. They are listed in the order given
-  /// and registered dependencies first.
+  /// since the snapshot) starts idle. They are listed in the order given.
   #[cfg_attr(windows, allow(dead_code))]
   pub fn restore(
     &mut self,
@@ -3123,24 +3152,6 @@ impl Kernel {
         Registration::Folder(def) => def.id,
       })
       .collect();
-    let snapshot: HashSet<TaskId> = ids.iter().copied().collect();
-    for (_, registration) in &tasks {
-      let Registration::Task(registration) = registration else {
-        continue;
-      };
-      for dep in &registration.def.deps {
-        let dep = match dep {
-          TaskSelector::Id(dep) => dep,
-          TaskSelector::Glob(_, _) | TaskSelector::Tag(_, _) => continue,
-        };
-        if !snapshot.contains(dep) {
-          anyhow::bail!(
-            "task {} has a dependency that is not in the snapshot",
-            registration.task_id.0
-          );
-        }
-      }
-    }
     let results = self.graph.register_tasks(tasks);
     for (id, result) in ids.into_iter().zip(results) {
       result
@@ -3250,7 +3261,7 @@ impl Kernel {
       | KernelCommand::SetLabel(..)
       | KernelCommand::Duplicate(..)
       | KernelCommand::Update(..)
-      | KernelCommand::SetOrigin(..)
+      | KernelCommand::Rebase(..)
       | KernelCommand::Move(..)
       | KernelCommand::TaskMsg(..)
       | KernelCommand::Listen(..)
@@ -3425,55 +3436,50 @@ impl Kernel {
       }
       KernelCommand::Duplicate(selector, req, reply) => {
         let ids = self.graph.mutable_matching_ids(msg.from, &selector);
-        let result = ids
-          .iter()
-          .try_for_each(|id| self.graph.duplicate(*id, &req))
-          .map(|()| ids.len());
+        let result = if req.here.is_some() && ids.len() != 1 {
+          // Moved or gone: not the task the copy was made from.
+          Err(RegisterError::Changed)
+        } else {
+          ids
+            .iter()
+            .try_for_each(|id| self.graph.duplicate(*id, &req))
+            .map(|()| ids.len())
+        };
         let _ = reply.send(result);
       }
       KernelCommand::Update(selector, update, reply) => {
         let ids = self.graph.mutable_matching_ids(msg.from, &selector);
         // Checked and resolved for every match before any changes, so a
-        // refusal changes nothing. The new edges all lead to the same
-        // deps, so none of them closes a cycle the checks did not see.
+        // refusal changes nothing.
         let resolved: Result<Vec<_>, _> =
           if update.was.is_some() && ids.is_empty() {
             // Moved or gone: not the task it was made from either.
             Err(RegisterError::Changed)
           } else {
-            ids
-              .iter()
-              .map(|id| {
-                // A task with no definition is not one a spec makes.
-                let Some(spec) = self.graph.def_spec(*id) else {
-                  return Err(RegisterError::NoDefinition);
-                };
-                if let Some(was) = &update.was
-                  && !spec.changed_keys(was).is_empty()
-                {
-                  return Err(RegisterError::Changed);
-                }
-                Ok((*id, self.graph.resolve_new_deps(*id, &update.deps)?))
-              })
-              .collect()
+            let updated =
+              |id: &TaskId| Ok((*id, self.graph.updated(*id, &update)?));
+            ids.iter().map(updated).collect()
           };
         let result = resolved.map(|resolved| {
           let count = resolved.len();
-          for (id, deps) in resolved {
-            self.graph.update_task(id, deps, &update);
+          for (id, def) in resolved {
+            self.graph.set_def(id, def, None);
+          }
+          self.graph.relink();
+          for id in ids.into_iter().filter(|_| update.restart_running) {
+            if self.graph.tasks[&id].state.is_active() {
+              self.graph.cmd_restart(id);
+            }
           }
           count
         });
         let _ = reply.send(result);
       }
-      KernelCommand::SetOrigin(selector, origin, ack) => {
-        let ids = self.graph.mutable_matching_ids(msg.from, &selector);
-        for id in &ids {
-          self.graph.set_origin(*id, origin.clone());
-        }
-        if let Some(ack) = ack {
-          let _ = ack.send(ids.len());
-        }
+      KernelCommand::Rebase(tasks, reply) => {
+        let rebase = |task| self.graph.rebase(msg.from, task);
+        let results = tasks.into_iter().map(rebase).collect();
+        self.graph.relink();
+        let _ = reply.send(results);
       }
       KernelCommand::Move(req, reply) => {
         let result = if self.graph.can_register(msg.from, &req.space) {

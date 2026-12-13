@@ -781,7 +781,10 @@ mod tests {
       wanted: false,
       live: false,
       spec: None,
+      changes: None,
+      base: None,
       origin: None,
+      moved: false,
       attention: false,
       progress: None,
     }

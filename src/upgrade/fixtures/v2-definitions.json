@@ -1,0 +1,742 @@
+{
+  "format": "dekit-snapshot",
+  "version": 2,
+  "source_version": "0.12.0",
+  "pid": 5100,
+  "runner": {
+    "kind": "project",
+    "root": "/home/me/shop"
+  },
+  "started_at": 1790000000,
+  "lock_fd": 3,
+  "live_fd": 4,
+  "listener_fd": 9,
+  "next_task_id": 6,
+  "tasks": [
+    {
+      "id": 1,
+      "space": "",
+      "path": "db",
+      "pinned": true,
+      "state": {
+        "state": "stopping"
+      },
+      "vetoed": false,
+      "killed": false,
+      "start_failed": true,
+      "attempts": 1,
+      "last_start_secs_ago": 31,
+      "runs": 1,
+      "timer_ms": 1500,
+      "base": {
+        "cmd": [
+          "postgres",
+          "-D",
+          ".data/db"
+        ],
+        "ready": {
+          "tcp": 5432,
+          "timeout": "30s"
+        },
+        "cwd": "/home/me/shop",
+        "autostart": true,
+        "autorestart": "on-failure",
+        "stop": {
+          "cmd": [
+            "pg_ctl",
+            "stop",
+            "-D",
+            ".data/db"
+          ],
+          "timeout": "2s"
+        }
+      },
+      "process": {
+        "instance": {
+          "pid": 5200,
+          "master_fd": 12,
+          "stdout_eof": false,
+          "ready_sent": false,
+          "stop_sent": true
+        },
+        "screen": {
+          "grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 1000,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "alt_grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 0,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "saved_attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "modes": 0,
+          "mouse_mode": "none",
+          "mouse_encoding": "default",
+          "g0": "ascii",
+          "g1": "ascii",
+          "shift_out": false,
+          "insert": false,
+          "kitty_flags": [],
+          "alt_kitty_flags": [],
+          "title": "",
+          "attrs_table": [
+            {
+              "fg": "default",
+              "bg": "default",
+              "mode": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "space": "",
+      "path": "migrate",
+      "pinned": false,
+      "state": {
+        "state": "done",
+        "code": 0
+      },
+      "vetoed": false,
+      "killed": false,
+      "attempts": 0,
+      "last_start_secs_ago": 90,
+      "runs": 1,
+      "base": {
+        "type": "job",
+        "cmd": [
+          "./migrate.sh"
+        ],
+        "stop": {
+          "signal": "SIGINT"
+        }
+      },
+      "process": {
+        "screen": {
+          "grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 1000,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "alt_grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 0,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "saved_attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "modes": 0,
+          "mouse_mode": "none",
+          "mouse_encoding": "default",
+          "g0": "ascii",
+          "g1": "ascii",
+          "shift_out": false,
+          "insert": false,
+          "kitty_flags": [],
+          "alt_kitty_flags": [],
+          "title": "",
+          "attrs_table": [
+            {
+              "fg": "default",
+              "bg": "default",
+              "mode": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "space": "",
+      "path": "api",
+      "pinned": true,
+      "state": {
+        "state": "backoff",
+        "code": 0,
+        "ready_timeout": true
+      },
+      "vetoed": false,
+      "killed": false,
+      "attempts": 2,
+      "last_start_secs_ago": 6,
+      "runs": 1,
+      "timer_ms": 150,
+      "base": {
+        "cmd": [
+          "cargo",
+          "run",
+          "-p",
+          "api"
+        ],
+        "ready": {
+          "http": "http://localhost:3000/health",
+          "interval": "500ms",
+          "timeout": "5s"
+        },
+        "autostart": true,
+        "autorestart": "on-failure"
+      },
+      "process": {
+        "screen": {
+          "grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 1000,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "alt_grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 0,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "saved_attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "modes": 0,
+          "mouse_mode": "none",
+          "mouse_encoding": "default",
+          "g0": "ascii",
+          "g1": "ascii",
+          "shift_out": false,
+          "insert": false,
+          "kitty_flags": [],
+          "alt_kitty_flags": [],
+          "title": "",
+          "attrs_table": [
+            {
+              "fg": "default",
+              "bg": "default",
+              "mode": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 4,
+      "space": "",
+      "path": "web",
+      "pinned": true,
+      "state": {
+        "state": "exited",
+        "signal": 15,
+        "ready_timeout": true
+      },
+      "vetoed": false,
+      "killed": false,
+      "attempts": 0,
+      "last_start_secs_ago": 20,
+      "runs": 1,
+      "base": {
+        "cmd": [
+          "npm",
+          "start"
+        ],
+        "cwd": "/home/me/shop/web"
+      },
+      "changes": {
+        "label": "Web",
+        "cmd": [
+          "npm",
+          "run",
+          "dev"
+        ]
+      },
+      "run_spec": {
+        "cmd": [
+          "npm",
+          "start"
+        ],
+        "cwd": "/home/me/shop/web"
+      },
+      "origin": {
+        "file": "dekit.yaml",
+        "key": "web"
+      },
+      "process": {
+        "screen": {
+          "grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 1000,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "alt_grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 0,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "saved_attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "modes": 0,
+          "mouse_mode": "none",
+          "mouse_encoding": "default",
+          "g0": "ascii",
+          "g1": "ascii",
+          "shift_out": false,
+          "insert": false,
+          "kitty_flags": [],
+          "alt_kitty_flags": [],
+          "title": "",
+          "attrs_table": [
+            {
+              "fg": "default",
+              "bg": "default",
+              "mode": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 5,
+      "space": "",
+      "path": "worker",
+      "pinned": false,
+      "state": {
+        "state": "idle"
+      },
+      "vetoed": false,
+      "killed": false,
+      "saved_pin": true,
+      "attempts": 0,
+      "runs": 0,
+      "base": {
+        "cmd": [
+          "./worker"
+        ],
+        "ready": {
+          "file": "/tmp/worker.ready",
+          "interval": "250ms"
+        },
+        "autorestart": "always"
+      },
+      "process": {
+        "screen": {
+          "grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 1000,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "alt_grid": {
+            "width": 2,
+            "height": 1,
+            "pos": [
+              0,
+              0
+            ],
+            "saved_pos": [
+              0,
+              0
+            ],
+            "scroll_top": 0,
+            "scroll_bottom": 0,
+            "rows": [
+              {
+                "text": "",
+                "cells": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "attrs": [
+                  [
+                    0,
+                    2
+                  ]
+                ],
+                "wrapped": false,
+                "size": 0
+              }
+            ],
+            "used_rows": 0,
+            "origin_mode": false,
+            "saved_origin_mode": false,
+            "scrollback_len": 0,
+            "scrollback_offset": 0,
+            "cursor_style": 0
+          },
+          "attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "saved_attrs": {
+            "fg": "default",
+            "bg": "default",
+            "mode": 0
+          },
+          "modes": 0,
+          "mouse_mode": "none",
+          "mouse_encoding": "default",
+          "g0": "ascii",
+          "g1": "ascii",
+          "shift_out": false,
+          "insert": false,
+          "kitty_flags": [],
+          "alt_kitty_flags": [],
+          "title": "",
+          "attrs_table": [
+            {
+              "fg": "default",
+              "bg": "default",
+              "mode": 0
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "connections": [],
+  "config_base": [
+    {
+      "file": "dekit.yaml",
+      "key": "db"
+    },
+    {
+      "file": "web/tasks.yaml",
+      "key": "dev",
+      "mount": "web"
+    }
+  ]
+}

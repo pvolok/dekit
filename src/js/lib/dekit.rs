@@ -85,11 +85,9 @@ async fn add(
     &ctx,
     Command::Add {
       target,
-      spec: crate::spec::TaskSpec::with_cmd(cmd),
+      spec: crate::spec::TaskEntryYaml::with_cmd(cmd),
       place: Default::default(),
       start: true,
-      defaults: true,
-      origin: None,
     },
   )
   .await

@@ -29,7 +29,6 @@ use crate::{
     logs::{LogsParams, logs, logs_session},
     wait::{WaitParams, wait_session},
     watch::watch_session,
-    write_back::write_back,
   },
   kernel::{
     kernel::{Kernel, SaveFn},
@@ -45,7 +44,7 @@ use crate::{
     TaskListResult, codes,
     ctl::Hello,
     ok_result,
-    rpc::{RpcExitCause, RpcRunEnd, UpgradeResult},
+    rpc::{DefaultsResult, RpcExitCause, RpcRunEnd, UpgradeResult},
     server_hello,
   },
   runner::{
@@ -54,7 +53,9 @@ use crate::{
     socket::{ServerSocket, bind_server_socket},
   },
   target::Target,
-  task::config_tasks::{register_idle_config_tasks, register_saved_tasks},
+  task::config_tasks::{
+    added_defaults, register_idle_config_tasks, register_saved_tasks,
+  },
   upgrade::snapshot as snap,
 };
 
@@ -79,8 +80,6 @@ pub struct ServerCtx {
   pub runner: Option<RunnerHandle>,
   /// The kernel's `quitting`: true once the runner is on its way down.
   pub quitting: tokio::sync::watch::Receiver<bool>,
-  /// The write-backs prompted for, to check once an agent wrote them.
-  pub prompts: crate::dekit::write_back::Prompts,
 }
 
 impl ServerCtx {
@@ -92,7 +91,6 @@ impl ServerCtx {
       connections: Connections::default(),
       runner: None,
       quitting: tokio::sync::watch::channel(false).1,
-      prompts: Default::default(),
     })
   }
 }
@@ -351,7 +349,6 @@ async fn run_locked(
     connections: Connections::default(),
     runner: Some(runner_handle(runner, lock_guard, &server_socket, log_level)),
     quitting,
-    prompts: Default::default(),
   });
   serve(ctx, server_socket, kernel_handle, Vec::new()).await
 }
@@ -364,11 +361,9 @@ pub fn save_on_quit(runner: &RunnerSpec, project: Arc<Project>) -> SaveFn {
   let runner = runner.clone();
   Box::new(move |kernel: KernelSnapshot| {
     let path = lockfile::saved_path(&runner).map_err(|err| err.to_string())?;
-    let mut snapshot = snap::Snapshot::new(&runner, kernel, project.base());
+    let mut snapshot = snap::Snapshot::new(&runner, kernel, &project.base());
     for task in &mut snapshot.tasks {
-      if let snap::TaskKind::Process(process) = &mut task.kind {
-        process.instance = None;
-      }
+      task.process.instance = None;
     }
     if let Some(dir) = path.parent() {
       std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
@@ -403,7 +398,7 @@ impl Saved {
 
 /// The config tasks, or the tasks the last quit saved, as it saved them,
 /// with the config entries that load had. A saved file that cannot be
-/// read is dropped with a warning rather than keep the runner from
+/// read is put aside with a warning rather than keep the runner from
 /// starting.
 async fn register_tasks(
   config: &Config,
@@ -423,7 +418,15 @@ async fn register_tasks(
     }
     Err(err) => {
       register_idle_config_tasks(config, pc).await?;
-      (vec![format!("ignoring the saved tasks: {err:#}")], None)
+      // What was set here is in it: kept for whoever can read it.
+      let old = path.with_extension("json.old");
+      std::fs::rename(&path, &old)
+        .map_err(|err| anyhow::anyhow!("moving {}: {err}", path.display()))?;
+      let warning = format!(
+        "can't read the saved tasks, now in {}: {err:#}",
+        old.display()
+      );
+      return Ok((vec![warning], None));
     }
   };
   std::fs::remove_file(&path)
@@ -973,6 +976,8 @@ pub(crate) fn rpc_task_info(task: &TaskInfo) -> RpcTaskInfo {
     ),
     state: task_state(task.state, task.reason, task.wanted, task.live),
     spec: None,
+    changes: None,
+    base: None,
     origin: None,
     progress: task
       .vt
@@ -1000,8 +1005,11 @@ pub(crate) fn rpc_run_end(end: RunEnd) -> RpcRunEnd {
 
 /// A task's task-info with its definition.
 pub(crate) fn rpc_task_described(task: &TaskDescription) -> RpcTaskInfo {
+  let changed = task.def.as_ref().filter(|def| !def.here().is_empty());
   RpcTaskInfo {
-    spec: task.spec.clone(),
+    spec: task.def.as_ref().map(|def| def.flat().entry()),
+    changes: changed.map(|def| def.here().changes()),
+    base: changed.map(|def| def.base().entry()),
     origin: task.origin.clone(),
     ..rpc_task_info(&task.info)
   }
@@ -1094,13 +1102,6 @@ async fn handle_rpc(
       Err(RpcError::internal("handled by the connection loop"))
     }
 
-    RpcRequest::WriteBack {
-      include,
-      paths,
-      prompt,
-      plan,
-    } => write_back(ctx, include, paths, prompt, plan).await,
-
     RpcRequest::Logs {
       targets,
       follow: false,
@@ -1125,9 +1126,9 @@ async fn handle_rpc(
           CommandError::Register(RegisterError::MissingDep(_)) => {
             codes::NO_MATCH
           }
-          CommandError::Register(RegisterError::DepCycle(_)) => {
-            codes::INVALID_PARAMS
-          }
+          CommandError::Register(
+            RegisterError::DepCycle(_) | RegisterError::Invalid(_),
+          ) => codes::INVALID_PARAMS,
           CommandError::Move(MoveError::NotFound(_)) => codes::NO_MATCH,
           CommandError::Move(MoveError::Taken(_) | MoveError::UnderTask(_)) => {
             codes::PATH_TAKEN
@@ -1207,6 +1208,23 @@ async fn handle_rpc(
       };
       serde_json::to_value(result).map_err(RpcError::internal)
     }
+
+    RpcRequest::TasksDiff {} => {
+      let _syncing = project.syncing().await;
+      let live = crate::reload::Live::read(pc).await;
+      let diff = crate::tasks_diff::tasks_diff(
+        &project.base(),
+        &config.defaults,
+        &crate::task::config_tasks::project_dir(config),
+        &live,
+      );
+      serde_json::to_value(diff).map_err(RpcError::internal)
+    }
+
+    RpcRequest::Defaults {} => serde_json::to_value(DefaultsResult {
+      defaults: added_defaults(config),
+    })
+    .map_err(RpcError::internal),
 
     RpcRequest::Screen { target } => {
       let (_, vt) = resolve_screen(pc, &target).await?;
@@ -1410,8 +1428,6 @@ mod tests {
       spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
       place: Default::default(),
       start: false,
-      defaults: true,
-      origin: None,
     };
     execute(&pc, &config, &add("api")).await.unwrap();
     execute(&pc, &config, &add("web/admin")).await.unwrap();

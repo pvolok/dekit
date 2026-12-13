@@ -3,12 +3,11 @@
 //! under its path and stays while it is empty.
 
 use anyhow::{Result, bail};
-use serde_yaml::Value;
 
 use crate::cfg::{CfgCx, CfgNode};
 use crate::kernel::kernel_message::FolderSettings;
 use crate::kernel::task_path::TaskPath;
-use crate::spec::{Source, TaskSpec};
+use crate::spec::{FolderSpec, Source};
 
 /// Keys a folder entry takes.
 pub(crate) const FOLDER_KEYS: &[&str] = &["collapsed"];
@@ -27,12 +26,10 @@ pub struct FolderConfig {
 
 impl FolderConfig {
   /// The entry as the base records it and a reload compares it.
-  pub fn spec(&self) -> TaskSpec {
-    let mut spec = TaskSpec::default();
-    if self.collapsed {
-      spec.set("collapsed", Some(Value::Bool(true)));
+  pub fn spec(&self) -> FolderSpec {
+    FolderSpec {
+      collapsed: self.collapsed,
     }
-    spec
   }
 
   /// What a folder from this entry is.
@@ -47,11 +44,6 @@ impl FolderConfig {
 /// The folder an entry key names: the path before the `/` it ends in.
 pub fn folder_key(key: &str) -> Option<&str> {
   key.strip_suffix('/')
-}
-
-/// Whether a folder entry, as `FolderConfig::spec` writes it, collapses.
-pub fn collapsed(spec: &TaskSpec) -> bool {
-  spec.get("collapsed").and_then(Value::as_bool) == Some(true)
 }
 
 pub(crate) fn folder_from_cfg(
@@ -82,7 +74,7 @@ mod tests {
   use std::path::PathBuf;
 
   fn parse(yaml: &str) -> Result<FolderConfig> {
-    let value: Value = serde_yaml::from_str(yaml).unwrap();
+    let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
     let cx = CfgCx::new(PathBuf::from("."));
     let doc = CfgDoc::from_value(value);
     folder_from_cfg("apps".into(), &doc.root(), &cx)
@@ -111,8 +103,10 @@ mod tests {
       collapsed,
       ..FolderConfig::default()
     };
-    assert_eq!(folder(false).spec(), TaskSpec::default());
-    assert!(collapsed(&folder(true).spec()));
-    assert!(!collapsed(&folder(false).spec()));
+    for (collapsed, json) in [(false, "{}"), (true, r#"{"collapsed":true}"#)] {
+      let spec = folder(collapsed).spec();
+      assert_eq!(serde_json::to_string(&spec).unwrap(), json);
+      assert_eq!(serde_json::from_str::<FolderSpec>(json).unwrap(), spec);
+    }
   }
 }

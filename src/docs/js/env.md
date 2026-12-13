@@ -1,7 +1,7 @@
 ---
 title: std.env
 summary: Read environment variables.
-related: [js, js/process]
+related: [js, js/process, config/js]
 order: 40
 ---
 
@@ -11,5 +11,7 @@ order: 40
   desc: The value of an environment variable, or `undefined` when unset.
 :::
 
-A script task also finds `DEKIT_RUNNER_ROOT` and `DEKIT_RUNNER_KIND` in
-its environment (|start/runners|).
+In a `!js` config expression, `std.env.get` reads the runner's
+environment (|config/js|). In a script task, it reads the task's
+environment, which also includes `DEKIT_RUNNER_ROOT` and
+`DEKIT_RUNNER_KIND` (|start/runners|).

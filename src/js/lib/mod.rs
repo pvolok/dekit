@@ -27,14 +27,15 @@ pub fn init(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Ok(())
 }
 
-/// The `std` a `!js` config value sees: what reads nothing and has no
-/// effects, so a config loads the same wherever and whenever it does.
+/// The `std` a `!js` config value sees: path operations and read-only
+/// access to the runner's environment.
 pub fn init_config(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let obj = Object::new(ctx.clone())?;
   let path = path::init(ctx.clone())?;
   // It reads the working directory.
   path.remove("resolve")?;
   obj.set("path", path)?;
+  obj.set("env", env::init(ctx.clone())?)?;
   ctx.globals().set("std", obj)?;
   Ok(())
 }

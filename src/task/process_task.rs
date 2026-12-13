@@ -3,21 +3,16 @@ use std::future::{Future, pending};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::config::config::Config;
-use crate::config::task::{AUTOSTART_TAG, CmdConfig, TaskConfig};
 use crate::error::ResultLogger;
 use crate::kernel::kernel_message::{
-  KernelCommand, TaskContext, TaskRegistration, TaskSelector, TaskUpdate,
+  KernelCommand, TaskContext, TaskRegistration,
 };
 use crate::kernel::logs::RecordKind;
-use crate::kernel::task::{
-  ExitInfo, NextRun, ReadyMode, RestartMode, Run, STOP_TIMEOUT, TaskCmd,
-  TaskDef, TaskId,
-};
+use crate::kernel::task::{ExitInfo, NextRun, Run, TaskCmd, TaskDef, TaskId};
 use crate::kernel::task_key::TaskKey;
 use crate::kernel::task_path::TaskPath;
 use crate::kernel::task_screen::{
@@ -29,8 +24,7 @@ use crate::process::process_spec::ProcessSpec;
 use crate::runner::RunnerSpec;
 #[cfg(unix)]
 use crate::runner::datagram::DatagramSocket;
-use crate::spec::TaskSpec;
-use crate::task::config_tasks::project_dir;
+use crate::spec::{Def, TaskLayer, TaskSpec};
 #[cfg(unix)]
 use crate::task::logger::LogSink;
 use crate::task::logger::{LogSpec, spawn_logger};
@@ -38,9 +32,7 @@ use crate::task::logger::{LogSpec, spawn_logger};
 use crate::task::ready::command;
 #[cfg(unix)]
 use crate::task::ready::wait_sd_notify;
-use crate::task::ready::{
-  Probe, ReadyCheck, ReadyConfig, line_ready, wait_ready,
-};
+use crate::task::ready::{ReadyCheck, ReadyConfig, wait_ready};
 use crate::term::key::Key;
 use crate::term::vt::emit::{self, KeyEncodeModes};
 use crate::term::{Screen, ScreenHandle, Winsize};
@@ -140,40 +132,25 @@ impl Default for StopSignal {
   }
 }
 
-/// What a definition is read with: the project's directory, which
-/// relative paths are from, and the runner, which script tasks talk to.
+/// What a definition runs with: the runner, which script tasks talk to.
 #[derive(Clone, Debug)]
 pub struct RunCx {
-  pub dir: PathBuf,
   pub runner: Option<RunnerSpec>,
 }
 
 impl RunCx {
   pub fn of(config: &Config) -> Arc<RunCx> {
     Arc::new(RunCx {
-      dir: project_dir(config),
       runner: config.runner.clone(),
     })
   }
 
-  /// Reads a definition as the task at `path` runs it, and as the kernel
-  /// keeps it: in one form, so equal definitions compare equal.
-  fn read(
-    &self,
-    path: &str,
-    spec: &TaskSpec,
-  ) -> anyhow::Result<(TaskConfig, TaskSpec)> {
-    let cfg = spec.parse(path, &self.dir)?;
-    match &cfg.cmd {
-      Some(CmdConfig::Script { .. }) if self.runner.is_none() => {
-        anyhow::bail!("script command has no runner identity")
-      }
-      Some(CmdConfig::Cmd { .. } | CmdConfig::Script { .. }) => {
-        let spec = TaskSpec::from_config(&cfg);
-        Ok((cfg, spec))
-      }
-      None => anyhow::bail!("expected 'cmd' or 'script'"),
+  /// Whether a task with `layer` can run.
+  pub(crate) fn check(&self, layer: &TaskLayer) -> anyhow::Result<()> {
+    if layer.script.value().is_some() && self.runner.is_none() {
+      anyhow::bail!("script command has no runner identity")
     }
+    Ok(())
   }
 }
 
@@ -191,143 +168,61 @@ pub struct ProcessRun {
 }
 
 impl ProcessRun {
-  fn of(cx: &RunCx, cfg: &TaskConfig) -> ProcessRun {
+  /// A run of `spec`, for the task at `path`, which names its log.
+  fn of(cx: &RunCx, spec: &TaskSpec, path: &str) -> ProcessRun {
     ProcessRun {
-      spec: crate::config::task::process_spec(cfg, cx.runner.as_ref()),
-      stop: cfg
-        .stop
-        .as_ref()
-        .and_then(|stop| stop.signal.clone())
-        .unwrap_or_default(),
-      log: cfg.log.clone().map(|log| LogSpec {
+      spec: crate::config::task::process_spec(spec, cx.runner.as_ref()),
+      stop: spec.stop.clone(),
+      log: spec.log.clone().map(|log| LogSpec {
         config: log,
-        name: cfg.path.clone(),
+        name: path.to_string(),
       }),
-      ready: cfg.ready.clone(),
-      scrollback_len: cfg.scrollback_len(),
-      mouse_scroll_speed: cfg.mouse_scroll_speed(),
-    }
-  }
-
-  #[cfg(all(test, not(windows)))]
-  pub fn new(spec: ProcessSpec) -> Self {
-    Self {
-      spec,
-      stop: StopSignal::default(),
-      log: None,
-      ready: None,
-      scrollback_len: 1000,
-      mouse_scroll_speed: 5,
+      ready: spec.ready.clone(),
+      scrollback_len: spec.scrollback_len,
+      mouse_scroll_speed: spec.mouse_scroll_speed,
     }
   }
 }
 
-fn ready_mode(cfg: &TaskConfig) -> ReadyMode {
-  match &cfg.ready {
-    Some(ready) => ReadyMode::Reported {
-      timeout: ready.timeout,
-    },
-    None => ReadyMode::Immediate,
-  }
-}
-
-fn stop_timeout(cfg: &TaskConfig) -> Duration {
-  cfg
-    .stop
-    .as_ref()
-    .and_then(|stop| stop.timeout)
-    .unwrap_or(STOP_TIMEOUT)
-}
-
-/// Its own tags, and `autostart` for one that autostarts.
-fn tags(cfg: &TaskConfig) -> Vec<String> {
-  let mut tags = cfg.tags.clone();
-  if cfg.autostart() {
-    tags.push(AUTOSTART_TAG.to_string());
-  }
-  tags
-}
-
-/// A process task made from a definition as written (`defaults`
-/// already in it): what the kernel keeps of it, around a fresh screen.
-/// Its deps, pin, origin and place are the caller's to set.
+/// A process task made from a definition: what the kernel keeps of it,
+/// around a fresh screen. Its origin, deps, pin and place are the
+/// caller's to set.
 pub fn process_task(
   cx: &Arc<RunCx>,
   task_id: TaskId,
   key: Option<TaskKey>,
-  spec: TaskSpec,
+  def: Def,
 ) -> anyhow::Result<TaskRegistration> {
-  let path = key
-    .as_ref()
-    .map_or(String::new(), |key| key.path.to_string());
-  let (cfg, spec) = cx.read(&path, &spec)?;
-  let screen = Screen::new(DEFAULT_SIZE, cfg.scrollback_len());
+  cx.check(def.flat())?;
+  let screen = Screen::new(DEFAULT_SIZE, def.spec().scrollback_len);
   Ok(registration(
-    cx, task_id, key, &cfg, spec, None, screen, None, None,
+    cx, task_id, key, def, None, screen, None, None,
   ))
 }
 
 /// A process task around a saved screen, its sd_notify socket if it has one,
 /// and, if the child is still this runner's, its inherited PTY.
-/// `run_spec` is what the run under way started from, when the task was
+/// `run` is what the run under way started from, when the task was
 /// redefined since.
 #[allow(clippy::too_many_arguments)]
 pub fn process_task_resumed(
   cx: &Arc<RunCx>,
   task_id: TaskId,
   key: Option<TaskKey>,
-  spec: TaskSpec,
-  run_spec: Option<TaskSpec>,
+  def: Def,
+  run: Option<Def>,
   screen: &snap::Screen,
   instance: Option<snap::Instance>,
   sd_notify: Option<snap::SdNotifySocket>,
 ) -> anyhow::Result<TaskRegistration> {
-  let path = key
-    .as_ref()
-    .map_or(String::new(), |key| key.path.to_string());
-  let (cfg, spec) = cx.read(&path, &spec)?;
-  let run = run_spec
-    .map(|run_spec| cx.read(&path, &run_spec))
-    .transpose()?;
+  cx.check(def.flat())?;
+  if let Some(run) = &run {
+    cx.check(run.flat())?;
+  }
   let screen = Screen::from_snapshot(screen)?;
   Ok(registration(
-    cx, task_id, key, &cfg, spec, run, screen, instance, sd_notify,
+    cx, task_id, key, def, run, screen, instance, sd_notify,
   ))
-}
-
-/// What runs of `cfg`, written as `spec`, start from.
-fn next_run(cfg: &TaskConfig, spec: TaskSpec) -> NextRun {
-  NextRun {
-    kind: cfg.kind,
-    ready: ready_mode(cfg),
-    stop_timeout: stop_timeout(cfg),
-    spec: Some(spec),
-  }
-}
-
-/// A task's new definition as `KernelCommand::Update` takes it, unless
-/// it is no longer `was`; restarted now if `restart_running`.
-pub fn process_task_update(
-  cx: &RunCx,
-  path: &TaskPath,
-  spec: TaskSpec,
-  deps: Vec<TaskSelector>,
-  was: Option<TaskSpec>,
-  restart_running: bool,
-) -> anyhow::Result<TaskUpdate> {
-  let (cfg, spec) = cx.read(path.as_str(), &spec)?;
-  // A `was` in another form is the same definition still.
-  let was =
-    was.map(|was| cx.read(path.as_str(), &was).map_or(was, |(_, was)| was));
-  Ok(TaskUpdate {
-    restart: cfg.autorestart.unwrap_or(RestartMode::Never),
-    deps,
-    tags: tags(&cfg),
-    label: cfg.label.clone(),
-    next: next_run(&cfg, spec),
-    was,
-    restart_running,
-  })
 }
 
 /// The saved child as its task resumes it. The kernel waits for a ready
@@ -335,11 +230,8 @@ pub fn process_task_update(
 /// it has (a `Ready` task stays ready when the new config adds a check),
 /// so no check runs.
 #[cfg(unix)]
-pub fn resumed_instance(
-  saved: &snap::Task,
-  process: &snap::ProcessTask,
-) -> Option<snap::Instance> {
-  let mut instance = process.instance.clone()?;
+pub fn resumed_instance(saved: &snap::Task) -> Option<snap::Instance> {
+  let mut instance = saved.process.instance.clone()?;
   match saved.state {
     snap::TaskState::Running {} => (),
     snap::TaskState::Idle {}
@@ -353,16 +245,15 @@ pub fn resumed_instance(
   Some(instance)
 }
 
-/// `cfg` and `spec` are the task's definition; `run`, what the run
-/// under way started from when that is older.
+/// `def` is the task's definition; `run`, what the run under way
+/// started from when that is older.
 #[allow(clippy::too_many_arguments)]
 fn registration(
   cx: &Arc<RunCx>,
   task_id: TaskId,
   key: Option<TaskKey>,
-  cfg: &TaskConfig,
-  spec: TaskSpec,
-  run: Option<(TaskConfig, TaskSpec)>,
+  def: Def,
+  run: Option<Def>,
   screen: Screen,
   instance: Option<snap::Instance>,
   sd_notify: Option<snap::SdNotifySocket>,
@@ -373,38 +264,37 @@ fn registration(
     Some(key) => (key.space, Some(key.path)),
     None => (Default::default(), None),
   };
+  let spec = def.spec().clone();
   // The kernel's run fields are the run's; the next run is the task's.
-  let (run_cfg, run_spec, next) = match run {
-    Some((run_cfg, run_spec)) => {
-      (run_cfg, run_spec, Some(Box::new(next_run(cfg, spec))))
-    }
-    None => (cfg.clone(), spec, None),
+  let (run, next) = match run {
+    Some(run) => (run, Some(Box::new(NextRun::of(def)))),
+    None => (def, None),
   };
-  let process_run = ProcessRun::of(cx, &run_cfg);
+  let name = path.as_ref().map_or("", TaskPath::as_str);
+  let process_run = ProcessRun::of(cx, run.spec(), name);
+  let run = NextRun::of(run);
   let copier = cx.clone();
   TaskRegistration::async_task(
     task_id,
     TaskDef {
-      kind: run_cfg.kind,
-      ready: ready_mode(&run_cfg),
-      restart: cfg.autorestart.unwrap_or(RestartMode::Never),
-      stop_timeout: stop_timeout(&run_cfg),
+      kind: run.kind,
+      ready: run.ready,
+      restart: spec.autorestart,
+      stop_timeout: run.stop_timeout,
       deps: Vec::new(),
       space,
       path,
-      label: cfg.label.clone(),
+      label: spec.label.clone(),
       place: Default::default(),
       vt: Some(handle),
-      tags: tags(cfg),
+      tags: spec.all_tags(),
       pinned: false,
       saved_pin: false,
-      spec: Some(run_spec),
-      origin: None,
+      def: run.def,
+      origin: Default::default(),
       next,
-      make_copy: Some(Arc::new(move |task_id, key, spec| {
-        let path = key.as_ref().map_or(String::new(), |k| k.path.to_string());
-        let spec = spec.for_copy(&path, &copier.dir);
-        process_task(&copier, task_id, key, spec)
+      make_copy: Some(Arc::new(move |task_id, key, def| {
+        process_task(&copier, task_id, key, def)
       })),
     },
     {
@@ -458,10 +348,9 @@ impl Instance {
   }
 
   /// True when this makes the instance ready: the screen saw the log ready
-  /// check's text, or `seen` says it was seen before.
-  fn log_ready(&mut self, screen: &mut Screen, seen: bool) -> bool {
-    let found = screen.take_found() || seen;
-    if !found || self.ready_sent {
+  /// check's text.
+  fn log_ready(&mut self, screen: &mut Screen) -> bool {
+    if !screen.take_found() || self.ready_sent {
       return false;
     }
     screen.look_for(None);
@@ -557,43 +446,11 @@ fn sd_notify_spec<'a>(
 }
 
 fn snapshot(
-  config: &ProcessRun,
   process: Option<&NativeProcess>,
   task_screen: &TaskScreen,
   instance: &Instance,
   sd_notify: Option<&DatagramSocket>,
 ) -> snap::ProcessTask {
-  let stop = match &config.stop {
-    StopSignal::Signal { sig, group } => snap::StopSignal::Signal {
-      sig: sig.name().to_string(),
-      group: *group,
-    },
-    StopSignal::Keys(keys) => snap::StopSignal::SendKeys { keys: keys.clone() },
-    StopSignal::Cmd(argv) => snap::StopSignal::Program { argv: argv.clone() },
-  };
-  let (ready_log, ready_probe) = match config.ready.as_ref().map(|r| &r.check) {
-    Some(ReadyCheck::Log(text)) => (Some(text.clone()), None),
-    Some(ReadyCheck::Probe { probe, interval }) => (
-      None,
-      Some(snap::ReadyProbe {
-        check: match probe {
-          Probe::Tcp { host, port } => snap::ReadyCheck::Tcp {
-            host: host.clone(),
-            port: *port,
-          },
-          Probe::Http(url) => snap::ReadyCheck::Http {
-            url: url.url.clone(),
-          },
-          Probe::Cmd { argv } => snap::ReadyCheck::Cmd { argv: argv.clone() },
-          Probe::File { path } => snap::ReadyCheck::File {
-            path: path.to_string_lossy().into_owned(),
-          },
-        },
-        interval_ms: interval.as_millis() as u64,
-      }),
-    ),
-    Some(ReadyCheck::SdNotify) | None => (None, None),
-  };
   #[cfg(unix)]
   let instance = process.map(|p| snap::Instance {
     pid: p.pid(),
@@ -601,13 +458,7 @@ fn snapshot(
     exit: instance.exit_info.map(Into::into),
     stdout_eof: instance.stdout_eof,
     ready_sent: instance.ready_sent,
-    // Only a polled or sd_notify check still waiting reads it; written only
-    // then, so an older binary can take back any other snapshot.
-    stop_sent: instance.stop_sent
-      && (ready_probe.is_some() || has_sd_notify_check(config))
-      && !instance.ready_sent
-      && instance.exit_info.is_none(),
-    ready_line: String::new(),
+    stop_sent: instance.stop_sent,
     log_path: instance
       .current_log
       .as_ref()
@@ -619,38 +470,7 @@ fn snapshot(
     None
   };
   snap::ProcessTask {
-    spec: snap::ProcessSpec {
-      prog: config.spec.prog.clone(),
-      args: config.spec.args.clone(),
-      cwd: config.spec.cwd.clone(),
-      env: config
-        .spec
-        .env
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect(),
-    },
-    stop,
-    log: config.log.as_ref().map(|log| snap::LogSpec {
-      name: log.name.clone(),
-      enabled: log.config.enabled,
-      dir: log
-        .config
-        .dir
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned()),
-      file: log
-        .config
-        .file
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned()),
-      truncate: log.config.mode() == crate::config::task_log::LogMode::Truncate,
-    }),
-    ready_log,
-    ready_probe,
     sd_notify: sd_notify_snapshot(sd_notify),
-    scrollback_len: config.scrollback_len,
-    mouse_scroll_speed: config.mouse_scroll_speed,
     instance,
     screen: task_screen.screen().snapshot(),
   }
@@ -729,13 +549,7 @@ async fn process_main(
         instance.stop_sent = saved.stop_sent;
         let screen = task_screen.screen_mut();
         instance.look_for_ready(&config.ready, screen);
-        // An older binary saved the line it had not searched yet; the
-        // screen itself carries the rest.
-        let line = snap::from_base64(&saved.ready_line).unwrap_or_default();
-        let line = String::from_utf8_lossy(&line);
-        let seen = log_needle(&config.ready)
-          .is_some_and(|needle| line_ready(needle, &line));
-        if instance.log_ready(screen, seen) {
+        if instance.log_ready(screen) {
           ctx.send(KernelCommand::TaskReady);
         }
         probe = start_probe(&config, &instance, sd_notify.as_ref());
@@ -827,18 +641,7 @@ async fn process_main(
         TaskCmd::Start(run) if process.is_none() => {
           if let Some(Run { spec, path }) = run.map(|run| *run) {
             let path = path.as_ref().map_or("", TaskPath::as_str);
-            match cx.read(path, &spec) {
-              Ok((cfg, _)) => config = ProcessRun::of(&cx, &cfg),
-              Err(err) => {
-                let message = format!("\r\n[dekit: can't run it: {err:#}]\r\n");
-                task_screen
-                  .process(message.as_bytes(), &mut screen_effects)
-                  .await;
-                screen_effects.clear();
-                stopped(&ctx, &mut task_screen, ExitInfo::error());
-                continue;
-              }
-            }
+            config = ProcessRun::of(&cx, &spec, path);
           }
           let spec = match sd_notify_spec(&ctx, &cx, &config, &mut sd_notify) {
             Ok(spec) => spec,
@@ -908,16 +711,12 @@ async fn process_main(
           frozen = true;
           probe = None;
           let saved = snapshot(
-            &config,
             process.as_ref(),
             &task_screen,
             &instance,
             sd_notify.as_ref(),
           );
-          ctx.send(KernelCommand::TaskFrozen(
-            number,
-            snap::TaskKind::Process(saved),
-          ));
+          ctx.send(KernelCommand::TaskFrozen(number, saved));
         }
         TaskCmd::Thaw => {
           frozen = false;
@@ -963,7 +762,7 @@ async fn process_main(
         task_screen
           .process(&read_buf[..n], &mut screen_effects)
           .await;
-        if instance.log_ready(task_screen.screen_mut(), false) {
+        if instance.log_ready(task_screen.screen_mut()) {
           ctx.send(KernelCommand::TaskReady);
         }
         task_screen.take_log_lines(&mut log_lines);
@@ -1258,40 +1057,25 @@ mod tests {
   /// A saved task as a runner resumes it, around its child.
   #[cfg(unix)]
   fn resumed(saved: &snap::Task) -> TaskRegistration {
-    let snap::TaskKind::Process(process) = &saved.kind else {
-      unreachable!()
-    };
-    let deps = saved
-      .deps
-      .iter()
-      .map(|id| TaskSelector::Id(TaskId(*id)))
-      .collect();
     crate::task::config_tasks::saved_task_registration(
       &crate::config::config::Config::make_default(),
       TaskId(saved.id),
       saved,
-      process,
-      deps,
-      resumed_instance(saved, process),
+      resumed_instance(saved),
     )
     .unwrap()
   }
 
-  fn test_screen(wheel: usize) -> TaskScreen {
-    let screen = Screen::new(DEFAULT_SIZE, 0);
-    let handle = ScreenHandle::new(screen.frame());
-    TaskScreen::new(TaskId(1), screen, handle, wheel)
-  }
-
   use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-  use crate::config::task_log::TaskLogConfig;
   use crate::kernel::kernel::Kernel;
   use crate::kernel::kernel_message::{
-    KernelCommand, SpaceSelector, TaskContext, Verb,
+    KernelCommand, SpaceSelector, TaskContext, TaskSelector, Verb,
   };
-  use crate::kernel::task::{TaskId, TaskKind, TaskState};
+  use crate::kernel::task::{RestartMode, TaskId, TaskKind, TaskState};
   use crate::kernel::task_path::TaskPath;
+  use crate::spec::TaskEntryYaml;
+  use crate::test_util::{saved_task, spec};
 
   use super::*;
 
@@ -1301,14 +1085,13 @@ mod tests {
     path: &str,
     yaml: &str,
   ) -> TaskId {
-    let cx = Arc::new(RunCx {
-      dir: std::env::temp_dir(),
-      runner: None,
-    });
+    let cx = Arc::new(RunCx { runner: None });
     let key = TaskKey::default_space(TaskPath::new(path).unwrap());
-    let spec: TaskSpec = serde_yaml::from_str(yaml).unwrap();
+    let spec: TaskEntryYaml = serde_yaml::from_str(yaml).unwrap();
+    let flat = TaskLayer::from_entry(&spec, &std::env::temp_dir()).unwrap();
+    let def = Def::of(flat).unwrap();
     let task_id = parent.alloc_id();
-    let registration = process_task(&cx, task_id, Some(key), spec).unwrap();
+    let registration = process_task(&cx, task_id, Some(key), def).unwrap();
     drop(parent.register_task(registration));
     task_id
   }
@@ -1497,294 +1280,65 @@ mod tests {
     let _ = std::fs::remove_dir_all(&dir);
   }
 
-  /// A saved task comes back as its spec says, whatever was saved beside
-  /// it: an older runner saved a label that was the path, which would
-  /// stay behind when the task moves.
+  /// A saved task comes back as its spec says, and goes on with the run
+  /// it was in.
   #[test]
   fn a_saved_task_comes_back_as_its_spec_says() {
-    let run = ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()]));
-    let screen = test_screen(run.mouse_scroll_speed);
-    let process = snapshot(&run, None, &screen, &Instance::default(), None);
-    let mut saved = snap::Task {
-      id: 1,
-      space: String::new(),
-      path: Some("ember-forge".to_string()),
-      label: Some("tui/ember-forge".to_string()),
-      tags: Vec::new(),
-      pinned: false,
-      deps: Vec::new(),
-      restart: snap::Restart::Never,
-      job: false,
-      ready_timeout_ms: None,
-      stop_timeout_ms: None,
-      state: snap::TaskState::Idle {},
-      vetoed: false,
-      killed: false,
-      start_failed: false,
-      stop_timed_out: false,
-      saved_pin: false,
-      attempts: 0,
-      last_start_secs_ago: None,
-      runs: 0,
-      last: None,
-      timer_ms: None,
-      spec: Some(serde_yaml::from_str("{cmd: [forge]}").unwrap()),
-      run_spec: None,
-      origin: None,
-      kind: snap::TaskKind::Process(process.clone()),
-    };
+    let idle = snap::TaskState::Idle {};
+    let mut saved = saved_task("ember-forge", "{cmd: [forge]}", idle);
     let def = |saved: &snap::Task| {
       crate::task::config_tasks::saved_task_registration(
         &crate::config::config::Config::make_default(),
         TaskId(1),
         saved,
-        &process,
-        Vec::new(),
         None,
       )
       .unwrap()
       .def
     };
     assert_eq!(def(&saved).label, None);
-    saved.spec = Some(
-      serde_yaml::from_str(
-        "{label: Forge, type: job, cmd: [forge], autorestart: on-failure}",
-      )
-      .unwrap(),
-    );
+    saved.base =
+      spec("{label: Forge, type: job, cmd: [forge], autorestart: on-failure}");
     let restored = def(&saved);
     assert_eq!(restored.label.as_deref(), Some("Forge"));
     assert_eq!(restored.kind, TaskKind::Job);
     assert_eq!(restored.restart, RestartMode::OnFailure);
     // Saved mid-run since an edit: the run goes on as it started, and
     // the edit is the next run's.
-    saved.spec =
-      Some(serde_yaml::from_str("{label: v2, cmd: [forge, --v2]}").unwrap());
-    saved.run_spec = Some(
-      serde_yaml::from_str("{type: job, cmd: [forge], stop: {timeout: 9s}}")
-        .unwrap(),
-    );
+    saved.base = spec("{cmd: [forge]}");
+    saved.changes = spec("{label: v2, cmd: [forge, --v2]}");
+    saved.run_spec =
+      Some(spec("{type: job, cmd: [forge], stop: {timeout: 9s}}"));
     let restored = def(&saved);
-    let argv = |spec: Option<&TaskSpec>| spec.and_then(TaskSpec::argv);
-    assert_eq!(argv(restored.spec.as_ref()), Some(vec!["forge".into()]));
+    let argv = |def: Option<&Def>| def?.flat().entry().argv();
+    assert_eq!(argv(restored.def.as_ref()), Some(vec!["forge".into()]));
     assert_eq!(restored.kind, TaskKind::Job);
     assert_eq!(restored.stop_timeout, Duration::from_secs(9));
     assert_eq!(restored.label.as_deref(), Some("v2"));
     let next = restored.next.expect("the edit is the next run's");
     assert_eq!(next.kind, TaskKind::Service);
     assert_eq!(
-      argv(next.spec.as_ref()),
+      argv(next.def.as_ref()),
       Some(vec!["forge".into(), "--v2".into()])
     );
-    saved.run_spec = None;
-    // Without a spec, what was saved is all there is.
-    saved.spec = None;
-    assert_eq!(def(&saved).label.as_deref(), Some("tui/ember-forge"));
-  }
-
-  /// An older runner saved no definition: one is read back from what it
-  /// saved beside its child, as that child runs.
-  #[test]
-  fn a_task_saved_without_a_definition_reads_back_as_it_ran() {
-    let run = ProcessRun {
-      ready: Some(ReadyConfig {
-        check: ReadyCheck::Probe {
-          probe: Probe::Tcp {
-            host: None,
-            port: 5432,
-          },
-          interval: Duration::from_millis(250),
-        },
-        timeout: Some(Duration::from_secs(30)),
-      }),
-      ..ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()]))
-    };
-    let screen = test_screen(run.mouse_scroll_speed);
-    let process = snapshot(&run, None, &screen, &Instance::default(), None);
-    assert_eq!(process.ready_log, None);
-    let saved = snap::Task {
-      id: 1,
-      space: String::new(),
-      path: Some("db".to_string()),
-      label: None,
-      tags: Vec::new(),
-      pinned: true,
-      deps: Vec::new(),
-      restart: snap::Restart::Never,
-      job: false,
-      ready_timeout_ms: Some(30_000),
-      stop_timeout_ms: Some(3_000),
-      state: snap::TaskState::Idle {},
-      vetoed: false,
-      killed: false,
-      start_failed: false,
-      stop_timed_out: false,
-      saved_pin: false,
-      attempts: 0,
-      last_start_secs_ago: None,
-      runs: 0,
-      last: None,
-      timer_ms: None,
-      spec: None,
-      run_spec: None,
-      origin: None,
-      kind: snap::TaskKind::Process(process.clone()),
-    };
-    let read = |process: &snap::ProcessTask| {
-      crate::task::config_tasks::saved_task_registration(
-        &crate::config::config::Config::make_default(),
-        TaskId(1),
-        &saved,
-        process,
-        Vec::new(),
-        None,
-      )
-      .unwrap()
-      .def
-    };
-    let def = read(&process);
-    assert_eq!(def.stop_timeout, Duration::from_secs(3));
-    assert_eq!(
-      def.ready,
-      ReadyMode::Reported {
-        timeout: Some(Duration::from_secs(30))
-      }
-    );
-    let said = |def: &TaskDef, key: &str| {
-      crate::spec::show_value(def.spec.as_ref().unwrap().value_at(key))
-    };
-    assert_eq!(
-      said(&def, "ready"),
-      "{tcp: 5432, interval: 250ms, timeout: 30s}"
-    );
-
-    // An older snapshot's `ready_log` is the log check.
-    let mut old = process.clone();
-    old.ready_probe = None;
-    old.ready_log = Some("listening".to_string());
-    assert_eq!(said(&read(&old), "ready"), "{log: listening, timeout: 30s}");
-
-    for (stop, said_stop) in [
-      (
-        StopSignal::Signal {
-          sig: Sig::Int,
-          group: false,
-        },
-        "{signal: SIGINT, group: false, timeout: 3s}",
-      ),
-      (
-        StopSignal::Keys(vec![Key::parse("<C-c>").unwrap()]),
-        "{keys: [<C-c>], timeout: 3s}",
-      ),
-      (
-        StopSignal::Cmd(vec!["podman".to_string(), "stop".to_string()]),
-        "{cmd: [podman, stop], timeout: 3s}",
-      ),
-    ] {
-      let run = ProcessRun {
-        stop,
-        ..ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()]))
-      };
-      let process = snapshot(&run, None, &screen, &Instance::default(), None);
-      assert_eq!(said(&read(&process), "stop"), said_stop);
-    }
-
-    // An older binary's `cmd` line was meant for the system shell and
-    // keeps running there; its `shutdown` and `kill` are SIGTERM and
-    // SIGKILL to the group.
-    let mut old = process.clone();
-    old.stop = snap::StopSignal::Cmd {
-      cmd: "kill $(cat pid)".to_string(),
-    };
-    let argv = crate::parse_shell::system_argv("kill $(cat pid)");
-    let stop = said(&read(&old), "stop");
-    assert!(stop.contains(&argv[0]) && stop.contains("kill"), "{stop}");
-    old.stop = snap::StopSignal::Shutdown {};
-    assert_eq!(said(&read(&old), "stop"), "{timeout: 3s}");
-    old.stop = snap::StopSignal::Kill {};
-    assert_eq!(said(&read(&old), "stop"), "{signal: SIGKILL, timeout: 3s}");
-
-    // How it logs and how much it keeps, so an edit or a write-back keeps
-    // them too; what it has anyway is left out.
-    let run = ProcessRun {
-      log: Some(LogSpec {
-        config: TaskLogConfig {
-          enabled: Some(true),
-          dir: Some("/var/log/forge".into()),
-          file: None,
-          mode: None,
-        },
-        name: "forge".into(),
-      }),
-      scrollback_len: 50,
-      ..ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()]))
-    };
-    let def = read(&snapshot(&run, None, &screen, &Instance::default(), None));
-    assert_eq!(
-      said(&def, "log"),
-      "{enabled: true, dir: /var/log/forge, mode: append}"
-    );
-    assert_eq!(said(&def, "scrollback_len"), "50");
-    assert_eq!(said(&def, "autorestart"), "never");
-    let plain = read(&snapshot(
-      &ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()])),
-      None,
-      &screen,
-      &Instance::default(),
-      None,
-    ));
-    for key in ["log", "scrollback_len", "mouse_scroll_speed"] {
-      assert!(plain.spec.as_ref().unwrap().get(key).is_none(), "{key}");
-    }
   }
 
   #[cfg(unix)]
   #[tokio::test]
   async fn failed_adopt_reports_the_task_stopped() {
-    let config =
-      ProcessRun::new(ProcessSpec::from_argv(vec!["true".to_string()]));
-    let screen = test_screen(config.mouse_scroll_speed);
-    let mut process =
-      snapshot(&config, None, &screen, &Instance::default(), None);
+    let running = snap::TaskState::Running {};
+    let mut saved = saved_task("adopted", "{cmd: ['true']}", running);
+    saved.pinned = true;
     // Pid 0 cannot be adopted.
-    process.instance = Some(snap::Instance {
+    saved.process.instance = Some(snap::Instance {
       pid: 0,
       master_fd: -1,
       exit: None,
       stdout_eof: false,
       ready_sent: false,
       stop_sent: false,
-      ready_line: String::new(),
       log_path: None,
     });
-    let saved = snap::Task {
-      id: 1,
-      space: String::new(),
-      path: Some("adopted".to_string()),
-      label: None,
-      tags: Vec::new(),
-      pinned: true,
-      deps: Vec::new(),
-      restart: snap::Restart::Never,
-      job: false,
-      ready_timeout_ms: None,
-      stop_timeout_ms: None,
-      state: snap::TaskState::Running {},
-      vetoed: false,
-      killed: false,
-      start_failed: false,
-      stop_timed_out: false,
-      saved_pin: false,
-      attempts: 1,
-      last_start_secs_ago: None,
-      runs: 0,
-      last: None,
-      timer_ms: None,
-      spec: None,
-      run_spec: None,
-      origin: None,
-      kind: snap::TaskKind::Process(process.clone()),
-    };
     let registration = resumed(&saved);
 
     let mut kernel = Kernel::new();
@@ -1996,38 +1550,20 @@ time.sleep(60)
 
   #[tokio::test]
   async fn a_resumed_task_checks_ready_only_while_running() {
-    let screen = test_screen(5);
     let listeners: Vec<std::net::TcpListener> = (0..2)
       .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
       .collect();
-    let probe = |i: usize| ReadyCheck::Probe {
-      probe: Probe::Tcp {
-        host: Some("127.0.0.1".to_string()),
-        port: listeners[i].local_addr().unwrap().port(),
-      },
-      interval: Duration::from_millis(10),
+    let probe = |i: usize| {
+      let addr = listeners[i].local_addr().unwrap();
+      format!("{{cmd: ['true'], ready: {{tcp: '{addr}', interval: 10ms}}}}")
     };
-
     let cases = [
       ("was_ready", snap::TaskState::Ready {}, probe(0)),
       ("running", snap::TaskState::Running {}, probe(1)),
-      // Old binaries ended lines only at `\n`.
-      (
-        "logged",
-        snap::TaskState::Running {},
-        ReadyCheck::Log("listening".to_string()),
-      ),
     ];
     let mut children = Vec::new();
     let mut tasks = Vec::new();
-    for (i, (name, state, check)) in cases.into_iter().enumerate() {
-      let config = ProcessRun {
-        ready: Some(ReadyConfig {
-          check,
-          timeout: None,
-        }),
-        ..ProcessRun::new(ProcessSpec::from_argv(vec!["true".into()]))
-      };
+    for (i, (name, state, yaml)) in cases.into_iter().enumerate() {
       // A live child, and a pipe standing in for its PTY.
       let child = std::process::Command::new("sleep")
         .arg("60")
@@ -2038,47 +1574,20 @@ time.sleep(60)
         assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
         libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK);
       }
-      let mut process =
-        snapshot(&config, None, &screen, &Instance::default(), None);
-      process.instance = Some(snap::Instance {
+      let mut saved = saved_task(name, &yaml, state);
+      saved.id = i + 1;
+      saved.pinned = true;
+      saved.process.instance = Some(snap::Instance {
         pid: child.id(),
         master_fd: fds[0],
         exit: None,
         stdout_eof: false,
         ready_sent: false,
         stop_sent: false,
-        ready_line: snap::to_base64(b"listening\r"),
         log_path: None,
       });
       children.push((child, fds[1]));
-      tasks.push(snap::Task {
-        id: i + 1,
-        space: String::new(),
-        path: Some(name.to_string()),
-        label: None,
-        tags: Vec::new(),
-        pinned: true,
-        deps: Vec::new(),
-        restart: snap::Restart::Never,
-        job: false,
-        ready_timeout_ms: None,
-        stop_timeout_ms: None,
-        state,
-        vetoed: false,
-        killed: false,
-        start_failed: false,
-        stop_timed_out: false,
-        saved_pin: false,
-        attempts: 1,
-        last_start_secs_ago: None,
-        runs: 0,
-        last: None,
-        timer_ms: None,
-        spec: None,
-        run_spec: None,
-        origin: None,
-        kind: snap::TaskKind::Process(process),
-      });
+      tasks.push(saved);
     }
     let restored = tasks
       .iter()
@@ -2090,11 +1599,9 @@ time.sleep(60)
     let kernel_task = tokio::spawn(kernel.run());
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    for id in [TaskId(2), TaskId(3)] {
-      while state_of(&pc, id).await != TaskState::Ready {
-        assert!(Instant::now() < deadline, "task {id:?} never got ready");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-      }
+    while state_of(&pc, TaskId(2)).await != TaskState::Ready {
+      assert!(Instant::now() < deadline, "the task never got ready");
+      tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // Many intervals, and still no check for the task that was ready.
     tokio::time::sleep(Duration::from_millis(200)).await;

@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::process::{Command, Output};
 
 mod common;
-use common::{DEKIT, TmpDir, stderr_of};
+use common::{DEKIT, TestRunner, TmpDir, stderr_of};
 
 fn run(dir: &TmpDir, src: &str) -> Output {
   run_with(dir, src, &[])
@@ -32,6 +32,39 @@ fn a_script_without_main_exits_zero() {
   assert!(out.status.success(), "{}", stderr_of(&out));
   assert_eq!(stderr_of(&out), "hi\n");
   assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn config_reads_the_runner_environment_to_set_cwd() {
+  let runner = TestRunner::new("jscwd");
+  let cwd = runner.work.path.join("with spaces");
+  std::fs::create_dir(&cwd).unwrap();
+  std::fs::write(cwd.join("marker"), "").unwrap();
+  std::fs::write(
+    runner.work.path.join("check.js"),
+    "if (!await std.fs.exists('marker')) throw new Error('wrong cwd');\n\
+     if (std.env.get('DK_CONFIG_CWD') !== 'child') throw new Error('wrong task env');\n",
+  )
+  .unwrap();
+  runner.yaml(
+    r#"tasks:
+  check:
+    type: job
+    script: check.js
+    cwd: !js |
+      std.path.join(std.env.get("DK_CONFIG_CWD"),
+                    std.env.get("DK_CONFIG_SUBDIR") ?? "with spaces")
+    env: {DK_CONFIG_CWD: child}
+"#,
+  );
+  let out = runner
+    .cmd(&["start", "check", "--wait", "--wait-timeout", "10s"])
+    .env("DK_CONFIG_CWD", &runner.work.path)
+    .env_remove("DK_CONFIG_SUBDIR")
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", stderr_of(&out));
+  runner.stop();
 }
 
 #[test]

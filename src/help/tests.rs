@@ -516,6 +516,34 @@ fn every_command_has_a_topic() {
 }
 
 #[test]
+fn task_settings_can_be_cleared_in_the_parser_and_schema() {
+  use crate::config::task::TASK_SETTING_KEYS;
+  use crate::spec::{TaskEntryYaml, TaskLayer};
+
+  let schema: serde_json::Value =
+    serde_json::from_str(include_str!("../../schemas/dekit.json")).unwrap();
+  let mut task = TaskEntryYaml::with_cmd(vec!["api".into()]);
+  for key in TASK_SETTING_KEYS {
+    let setting = &schema["$defs"]["taskSettings"]["properties"][key];
+    let nullable = setting["type"]
+      .as_array()
+      .is_some_and(|types| types.iter().any(|ty| ty == "null"))
+      || setting["enum"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|v| v.is_null()))
+      || ["oneOf", "anyOf"].iter().any(|form| {
+        setting[form]
+          .as_array()
+          .is_some_and(|options| options.iter().any(|o| o["type"] == "null"))
+      });
+    assert!(nullable, "schema must accept {key}: null");
+    task.set(key, Some(serde_yaml::Value::Null));
+  }
+  let layer = TaskLayer::from_entry(&task, std::path::Path::new("/")).unwrap();
+  assert_eq!(layer.entry(), TaskEntryYaml::with_cmd(vec!["api".into()]));
+}
+
+#[test]
 fn config_keys_match_code_schema_and_docs() {
   use std::collections::BTreeSet;
 
@@ -523,7 +551,8 @@ fn config_keys_match_code_schema_and_docs() {
   use crate::config::folder::FOLDER_KEYS;
   use crate::config::ready::{READY_CHECKS, READY_SETTINGS};
   use crate::config::stop_signal::STOP_KEYS;
-  use crate::config::task::{TASK_KEYS, TASK_SETTING_KEYS};
+  use crate::config::task::TASK_SETTING_KEYS;
+  use crate::spec::TaskLayer;
 
   let docs =
     load().unwrap_or_else(|errors| panic!("{}", super::error::join(&errors)));
@@ -566,7 +595,7 @@ fn config_keys_match_code_schema_and_docs() {
     .map(|key| key.to_string())
     .collect();
   assert_eq!(docs_root, code_root, "project keys: docs vs code");
-  assert_eq!(docs_task, set(TASK_KEYS), "task keys: docs vs code");
+  assert_eq!(docs_task, set(TaskLayer::KEYS), "task keys: docs vs code");
   let code_ready = set(&[READY_CHECKS, READY_SETTINGS].concat());
   assert_eq!(docs_ready, code_ready, "ready keys: docs vs code");
   assert_eq!(docs_stop, set(STOP_KEYS), "stop keys: docs vs code");
@@ -590,7 +619,11 @@ fn config_keys_match_code_schema_and_docs() {
   );
   let mut schema_task = settings;
   schema_task.extend(keys(&schema["$defs"]["task"]["allOf"][1]["properties"]));
-  assert_eq!(schema_task, set(TASK_KEYS), "task keys: schema vs code");
+  assert_eq!(
+    schema_task,
+    set(TaskLayer::KEYS),
+    "task keys: schema vs code"
+  );
   let mut schema_ready = BTreeSet::new();
   for check in schema["$defs"]["ready"]["oneOf"].as_array().unwrap() {
     schema_ready.extend(keys(&check["properties"]));

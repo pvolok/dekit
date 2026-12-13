@@ -10,14 +10,14 @@ use crate::process::process_spec::ProcessSpec;
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReadyConfig {
   pub check: ReadyCheck,
   /// Not ready this long after starting fails the start (kernel side).
   pub timeout: Option<Duration>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReadyCheck {
   /// A line of output contains this text.
   Log(String),
@@ -28,7 +28,7 @@ pub enum ReadyCheck {
   SdNotify,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Probe {
   Tcp { host: Option<String>, port: u16 },
   Http(HttpUrl),
@@ -67,7 +67,7 @@ fn split_host_port(text: &str) -> Option<(&str, &str)> {
   Some((host, port))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HttpUrl {
   /// The whole url as written.
   pub url: String,
@@ -125,11 +125,6 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl, String> {
     port,
     path,
   })
-}
-
-/// Whether a finished line, or the line so far, says the task is ready.
-pub fn line_ready(needle: &str, line: &str) -> bool {
-  !needle.is_empty() && line.contains(needle)
 }
 
 /// Whether an sd_notify datagram says the program is ready: one of its
@@ -363,14 +358,6 @@ mod tests {
     assert!(!sd_notify_ready(b"STATUS=READY=1"));
     assert!(!sd_notify_ready(b"RELOADING=1"));
     assert!(!sd_notify_ready(b""));
-  }
-
-  #[test]
-  fn log_lines_match_plain_text() {
-    assert!(line_ready("listening on :3000", "listening on :3000"));
-    assert!(line_ready("ready", "server ready now"));
-    assert!(!line_ready("", "anything"));
-    assert!(!line_ready("ready", "read"));
   }
 
   #[test]

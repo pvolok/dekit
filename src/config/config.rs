@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
@@ -9,11 +10,13 @@ use crate::config::hook::{Hook, hook_from_cfg};
 use crate::config::js;
 use crate::config::keymap::KeymapConfig;
 use crate::config::log::LogConfig;
-use crate::config::task::{TaskConfig, parse_task_settings, task_from_cfg};
+use crate::config::task::ConfigTask;
 use crate::config::tui::TuiConfig;
-use crate::kernel::task::{RestartMode, TaskKind};
 use crate::kernel::task_path::{TaskPath, join};
 use crate::runner::{RunnerSpec, user_config_file};
+use crate::spec::field::Field;
+use crate::spec::layer::Deps;
+use crate::spec::{Source, TaskLayer};
 
 pub(crate) const ROOT_KEYS: &[&str] = &[
   "kernel", "load", "log", "defaults", "vars", "on_init", "on_idle", "tasks",
@@ -22,7 +25,7 @@ pub(crate) const ROOT_KEYS: &[&str] = &[
 const FRAGMENT_KEYS: &[&str] = &["load", "tasks"];
 /// Root keys that moved to the user config.
 pub(crate) const PRESENTATION_KEYS: &[&str] = &["tui", "keymap"];
-const USER_KEYS: &[&str] = &["tui", "keymap", "agent", "projects"];
+const USER_KEYS: &[&str] = &["tui", "keymap", "projects"];
 
 /// Where a change can change a config: a directory, whether what is
 /// deeper under it counts too, and what a changed path there must match.
@@ -106,10 +109,11 @@ pub enum KernelConfig {
 pub struct Config {
   pub runner: Option<crate::runner::RunnerSpec>,
   pub log: LogConfig,
-  pub tasks: Vec<TaskConfig>,
+  pub tasks: Vec<ConfigTask>,
   /// In the config's order; `at` places each among the tasks.
   pub folders: Vec<FolderConfig>,
-  pub defaults: TaskConfig,
+  /// What every task runs with, under its entry.
+  pub defaults: Arc<crate::spec::TaskLayer>,
   pub tui: TuiConfig,
   pub keymap: KeymapConfig,
   pub on_init: Option<Hook>,
@@ -122,9 +126,6 @@ pub struct Config {
   /// Where a change can change this config: dekit.yaml, its fragments,
   /// and where its `load` patterns look.
   pub watched: Vec<Watched>,
-  /// The coding agent the console hands work to, as an argv the prompt
-  /// is appended to (user config `agent: {cmd: [...]}`).
-  pub agent: Option<Vec<String>>,
 }
 
 /// What one load carries from file to file.
@@ -140,7 +141,7 @@ struct Load {
 /// An entry under `tasks:`.
 #[derive(Clone, Copy)]
 pub enum Entry<'a> {
-  Task(&'a TaskConfig),
+  Task(&'a ConfigTask),
   Folder(&'a FolderConfig),
 }
 
@@ -152,10 +153,11 @@ impl Entry<'_> {
     }
   }
 
-  pub fn path(&self) -> &str {
+  /// The path, a folder's ending in `/`.
+  pub fn path(&self) -> String {
     match self {
-      Entry::Task(task) => &task.path,
-      Entry::Folder(folder) => &folder.path,
+      Entry::Task(task) => task.path.clone(),
+      Entry::Folder(folder) => format!("{}/", folder.path),
     }
   }
 }
@@ -175,22 +177,13 @@ impl Config {
     entries
   }
 
-  /// Where the task and folder entries are, in the config's order.
-  pub fn sources(&self) -> Vec<crate::spec::Source> {
-    self
-      .entries()
-      .iter()
-      .filter_map(|entry| entry.source().cloned())
-      .collect()
-  }
-
   pub fn make_default() -> Self {
     Self {
       runner: None,
       log: LogConfig::default(),
       tasks: Vec::new(),
       folders: Vec::new(),
-      defaults: TaskConfig::default(),
+      defaults: Default::default(),
       tui: TuiConfig::builtin(),
       keymap: KeymapConfig::default(),
       on_init: None,
@@ -198,7 +191,6 @@ impl Config {
       system_shell: false,
       warnings: Vec::new(),
       watched: Vec::new(),
-      agent: None,
     }
   }
 
@@ -305,16 +297,12 @@ impl Config {
         );
       }
     }
-    if self.defaults.autorestart == Some(RestartMode::Always)
-      && let Some(job) = self.tasks.iter().find(|task| match task.kind {
-        TaskKind::Service => false,
-        TaskKind::Job => task.autorestart.is_none(),
-      })
-    {
-      bail!(
-        "task '{}' is a job and can't use 'autorestart: always' from defaults",
-        job.path
-      );
+    // What an entry and `defaults` only say together: a job `defaults`
+    // restarts always, say.
+    for task in &self.tasks {
+      if let Err(err) = crate::spec::Def::of(task.flat(&self.defaults)) {
+        bail!("task '{}': {err:#}", task.path);
+      }
     }
     Ok(())
   }
@@ -389,21 +377,6 @@ impl Config {
       Err(err) => self
         .warnings
         .push(format!("ignoring 'keymap' in {}: {err:#}", path.display())),
-    }
-    if let Some(agent) = obj.get("agent") {
-      let cmd = agent.as_obj().and_then(|agent| {
-        agent.known_keys(&["cmd"])?;
-        match agent.get("cmd") {
-          Some(cmd) => crate::config::task::argv_from_cfg(&cmd).map(Some),
-          None => Ok(None),
-        }
-      });
-      match cmd {
-        Ok(cmd) => self.agent = cmd,
-        Err(err) => self
-          .warnings
-          .push(format!("ignoring 'agent' in {}: {err:#}", path.display())),
-      }
     }
     Ok(())
   }
@@ -502,11 +475,8 @@ impl Config {
       let _ = parse_kernel(&obj, &cx)?;
       self.apply_root(&obj, &cx)?;
     }
-    let file = path
-      .strip_prefix(&load.root)
-      .unwrap_or(path)
-      .to_string_lossy()
-      .replace('\\', "/");
+    let file = path.strip_prefix(&load.root).unwrap_or(path);
+    let file = file.to_string_lossy().replace('\\', "/");
     self.load_tasks(&obj, &cx, &file, mount, &mut load.task_paths)?;
 
     let mut children = Vec::new();
@@ -555,6 +525,8 @@ impl Config {
     }
   }
 
+  /// The tasks and folders of `file`, from the project root, whose tasks
+  /// are under `mount`.
   fn load_tasks(
     &mut self,
     obj: &CfgObj<'_>,
@@ -567,17 +539,18 @@ impl Config {
       return Ok(());
     };
     let tasks = tasks.as_obj()?;
+    let source = |key: &str| Source {
+      file: file.to_string(),
+      key: key.to_string(),
+      mount: mount.to_string(),
+    };
     for (name, task) in tasks.iter() {
       if let Some(folder) = folder_key(name) {
         if folder.is_empty() {
           bail!(task.error("a folder needs a name before its '/'"));
         }
         let mut config = folder_from_cfg(join(mount, folder), &task, cx)?;
-        config.source = Some(crate::spec::Source {
-          file: file.to_string(),
-          key: name.to_string(),
-          mount: mount.to_string(),
-        });
+        config.source = Some(source(name));
         config.at = self.tasks.len();
         self.folders.push(config);
         continue;
@@ -586,34 +559,43 @@ impl Config {
       if !task_paths.insert(path.clone()) {
         bail!("duplicate task path '{}'", path);
       }
-      let mut config = task_from_cfg(path, &task, cx)?;
-      config.source = Some(crate::spec::Source {
-        file: file.to_string(),
-        key: name.to_string(),
-        mount: mount.to_string(),
-      });
-      for dep in &mut config.deps {
-        if let Some(root_dep) = dep.strip_prefix('/') {
-          *dep = root_dep.to_string();
-        } else if !mount.is_empty() {
-          *dep = join(mount, dep);
-        }
+      if let Err(err) = TaskPath::new(&path) {
+        bail!("task '{}': {}", path, err);
       }
-      self.tasks.push(config);
+      let layer = read_task(&task, cx, mount)?;
+      self.tasks.push(ConfigTask {
+        path,
+        source: Some(source(name)),
+        layer: Arc::new(layer),
+      });
     }
     Ok(())
   }
 
   fn apply_root(&mut self, obj: &CfgObj<'_>, cx: &CfgCx) -> Result<()> {
     self.log.merge(obj, cx)?;
-    if let Some(pd) = obj.get("defaults") {
-      let over = parse_task_settings(&pd.as_obj()?, cx)?;
-      self.defaults = std::mem::take(&mut self.defaults).overlay(over);
+    if let Some(defaults) = obj.get("defaults") {
+      let over = TaskLayer::read_defaults(&defaults, cx)?;
+      self.defaults = Arc::new(over.on(&self.defaults));
     }
     self.on_init = hook_from_cfg(obj, "on_init")?;
     self.on_idle = hook_from_cfg(obj, "on_idle")?;
     Ok(())
   }
+}
+
+/// A task entry of a file whose tasks are under `mount`, its deps by path
+/// from the root.
+fn read_task(task: &CfgNode<'_>, cx: &CfgCx, mount: &str) -> Result<TaskLayer> {
+  let mut layer = TaskLayer::read_entry(task, cx)?;
+  if let Field::Set(deps) = &mut layer.deps {
+    let paths = deps.0.drain(..).map(|dep| match dep.strip_prefix('/') {
+      Some(root_dep) => root_dep.to_string(),
+      None => join(mount, &dep),
+    });
+    *deps = Deps::new(paths.collect());
+  }
+  Ok(layer)
 }
 
 fn parse_kernel(obj: &CfgObj<'_>, cx: &CfgCx) -> Result<Option<KernelConfig>> {
@@ -689,7 +671,7 @@ mod tests {
     ).unwrap();
     let config = Config::load_dir(&root).unwrap();
     assert_eq!(config.tasks[0].path, "packages/web/db");
-    assert_eq!(config.tasks[1].deps, ["packages/web/db"]);
+    assert_eq!(config.tasks[1].deps(), ["packages/web/db"]);
     let _ = std::fs::remove_dir_all(root);
   }
 
@@ -712,7 +694,7 @@ mod tests {
       .iter()
       .find(|task| task.path == "web/app")
       .unwrap();
-    assert_eq!(app.deps, ["db"]);
+    assert_eq!(app.deps(), ["db"]);
     let _ = std::fs::remove_dir_all(root);
   }
 
@@ -737,7 +719,7 @@ mod tests {
       .iter()
       .find(|task| task.path == "web/app")
       .unwrap();
-    assert_eq!(app.deps, ["web/db"]);
+    assert_eq!(app.deps(), ["web/db"]);
     let _ = std::fs::remove_dir_all(root);
   }
 
@@ -761,15 +743,14 @@ mod tests {
     let config = Config::load_dir(&root).unwrap();
     let task = &config.tasks[0];
     assert_eq!(
-      dunce::canonicalize(task.cwd.as_ref().unwrap()).unwrap(),
+      dunce::canonicalize(task.layer.cwd.value().unwrap()).unwrap(),
       dunce::canonicalize(&fragment_dir).unwrap()
     );
     assert_eq!(
-      dunce::canonicalize(&task.add_path.as_ref().unwrap()[0]).unwrap(),
+      dunce::canonicalize(&task.layer.add_path.value().unwrap()[0]).unwrap(),
       dunce::canonicalize(fragment_dir.join("bin")).unwrap()
     );
-    let Some(crate::config::task::CmdConfig::Script { script, .. }) = &task.cmd
-    else {
+    let Some(script) = task.layer.script.value() else {
       panic!("expected script command")
     };
     assert_eq!(
@@ -913,10 +894,12 @@ mod tests {
       config.warnings
     );
     // Never a project key: unknown there, not moved.
-    std::fs::write(root.join("dekit.yaml"), "agent: {cmd: [claude]}\n")
-      .unwrap();
+    std::fs::write(root.join("dekit.yaml"), "projects: [a]\n").unwrap();
     let err = Config::load_dir(&root).err().map(|err| format!("{err:#}"));
-    assert!(err.as_ref().is_some_and(|e| e.contains("agent")), "{err:?}");
+    assert!(
+      err.as_ref().is_some_and(|e| e.contains("projects")),
+      "{err:?}"
+    );
     let _ = std::fs::remove_dir_all(root);
   }
 
@@ -934,9 +917,7 @@ mod tests {
       "defaults: {autorestart: always}\ntasks:\n  migrate: {cmd: ['true'], type: job}\n",
     );
     assert!(
-      err.contains(
-        "task 'migrate' is a job and can't use 'autorestart: always'"
-      ),
+      err.contains("task 'migrate': a job can't use 'autorestart: always'"),
       "{err}"
     );
     let err = load_err("defaults: {restart: on-failure}\n");
@@ -948,6 +929,26 @@ mod tests {
     )
     .unwrap();
     Config::load_dir(&root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+  }
+
+  /// A task's `env` combines with `defaults`' variable by variable, and
+  /// its null removes one they set.
+  #[test]
+  fn env_combines_with_defaults() {
+    let root = temp_project("env-defaults");
+    std::fs::write(
+      root.join("dekit.yaml"),
+      "defaults:\n  env: {A: '1', B: '2'}\ntasks:\n  api: {cmd: [api], env: {B: '3', A: null, C: '4'}}\n",
+    )
+    .unwrap();
+    let config = Config::load_dir(&root).unwrap();
+    let spec = config.tasks[0].flat(&config.defaults).entry();
+    assert_eq!(
+      spec.get("env").unwrap(),
+      &serde_yaml::from_str::<serde_yaml::Value>("{A: null, B: '3', C: '4'}")
+        .unwrap()
+    );
     let _ = std::fs::remove_dir_all(root);
   }
 
@@ -1019,14 +1020,8 @@ mod tests {
     )
     .unwrap();
     let config = Config::load_dir(&root).unwrap();
-    let entries: Vec<String> = config
-      .entries()
-      .iter()
-      .map(|entry| match entry {
-        Entry::Task(task) => task.path.clone(),
-        Entry::Folder(folder) => format!("{}/", folder.path),
-      })
-      .collect();
+    let entries: Vec<String> =
+      config.entries().iter().map(|entry| entry.path()).collect();
     assert_eq!(
       entries,
       ["db", "apps/", "apps/api", "tools/", "web/ui/", "web/ui/dev"]
@@ -1038,7 +1033,6 @@ mod tests {
       (ui.file.as_str(), ui.key.as_str(), ui.mount.as_str()),
       ("web.yaml", "ui/", "web")
     );
-    assert_eq!(config.sources().len(), 6);
 
     let load_err = |yaml: &str| {
       std::fs::write(root.join("dekit.yaml"), yaml).unwrap();
@@ -1070,8 +1064,9 @@ mod tests {
     let _ = std::fs::remove_dir_all(root);
   }
 
-  fn env<'a>(task: &'a TaskConfig, name: &str) -> &'a str {
-    task.env.as_ref().unwrap()[name].as_deref().unwrap()
+  fn env<'a>(task: &'a ConfigTask, name: &str) -> &'a str {
+    let env = task.layer.env.value().unwrap();
+    env.get(name).unwrap().value().unwrap()
   }
 
   /// A `!js` value is computed where it is written, from `ctx`: the
@@ -1116,18 +1111,16 @@ tasks:
     let config = Config::load_dir(&root).unwrap();
     let root = dunce::canonicalize(&root).unwrap();
     let data = root.join(".data").to_string_lossy().into_owned();
-    assert_eq!(
-      config.defaults.env.as_ref().unwrap()["DATA"],
-      Some(data.clone())
-    );
+    let defaults = config.defaults.env.value().unwrap();
+    assert_eq!(defaults.get("DATA").unwrap().value(), Some(&data));
     let api = &config.tasks[0];
-    assert!(matches!(
-      &api.cmd,
-      Some(crate::config::task::CmdConfig::Cmd { cmd }) if cmd == &["serve", "--port", "3001"]
-    ));
+    assert_eq!(
+      api.layer.cmd.value().map(|cmd| cmd.0.clone()),
+      Some(vec!["serve".into(), "--port".into(), "3001".into()])
+    );
     assert_eq!(env(api, "FOO_DIR"), root.join("foo/bar").to_string_lossy());
-    assert_eq!(api.scrollback_len, Some(1000));
-    assert_eq!(api.autostart, Some(false));
+    assert_eq!(api.layer.scrollback_len.value(), Some(&1000));
+    assert_eq!(api.layer.autostart.value(), Some(&false));
     let dev = &config.tasks[1];
     assert_eq!(dev.path, "web/dev");
     assert_eq!(env(dev, "HERE"), root.join("web").to_string_lossy());

@@ -23,7 +23,9 @@ where it was put, across restarts too, and when `dekit.yaml` reorders its
 tasks, |cli/reload| offers the new order.
 
 With `--json` the result is `{"tasks": [...]}`; each task has `id`, `path`,
-an optional `label`, `kind` (`service` or `job`), and `state`. A task that
+an optional `label`, `kind` (`service` or `job`), and `state`. Its
+definition is in `spec`, with the values of environment variables hidden
+(`"••••"`) unless you give `--env`. A task that
 is `done`, `exited`, or in `backoff` also has `exit_code` or `signal` from
 its last run, and `reason: "ready_timeout"` if it was stopped for not
 being ready in time, as a `stopping` one has while that stop is under way;

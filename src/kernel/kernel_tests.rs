@@ -6,11 +6,10 @@ use tokio::sync::mpsc::{
 
 use super::*;
 use crate::kernel::kernel_message::{
-  Ack, FolderDef, FolderSettings, KernelSnapshot, Place, Registration,
-  TaskRegistration,
+  Ack, FolderDef, FolderSettings, KernelSnapshot, Place, Rebase, Registration,
+  TaskRegistration, TaskUpdate,
 };
-use crate::kernel::task::{ReadyMode, RestartMode, StateReason};
-use crate::upgrade::snapshot::TaskKind as TaskKindSnapshot;
+use crate::kernel::task::{ReadyMode, RestartMode, STOP_TIMEOUT, StateReason};
 
 /// Records commands like `RecordingTask`; reports success the moment
 /// any message arrives.
@@ -134,9 +133,7 @@ impl Task for RecordingTask {
       TaskCmd::Thaw => (),
       TaskCmd::Freeze(number) => self.ctx.send(KernelCommand::TaskFrozen(
         number,
-        TaskKindSnapshot::Console {
-          groups: Default::default(),
-        },
+        crate::test_util::frozen(),
       )),
       TaskCmd::Msg(m) => match m.downcast::<Report>() {
         Ok(report) => match *report {
@@ -209,9 +206,7 @@ impl Task for StubbornTask {
       TaskCmd::Thaw => (),
       TaskCmd::Freeze(number) => self.ctx.send(KernelCommand::TaskFrozen(
         number,
-        TaskKindSnapshot::Console {
-          groups: Default::default(),
-        },
+        crate::test_util::frozen(),
       )),
       TaskCmd::Msg(_) => (),
     }
@@ -238,12 +233,25 @@ impl Fixture {
     }
   }
 
-  fn add(&mut self, name: &'static str, def: TaskDef) -> TaskId {
+  fn add(&mut self, name: &'static str, mut def: TaskDef) -> TaskId {
     let tx = self.tx.clone();
-    self
-      .kernel
-      .as_mut()
-      .unwrap()
+    let kernel = self.kernel.as_mut().unwrap();
+    // A task made from a definition waits for the deps that says.
+    if let Some(made_from) = &mut def.def {
+      let names = def.deps.iter().map(|dep| match dep {
+        TaskSelector::Id(id) => kernel.graph.name(*id),
+        dep => panic!("a dep in a definition is a path, not {dep:?}"),
+      });
+      let deps = crate::spec::TaskLayer {
+        deps: crate::spec::field::Field::Set(crate::spec::layer::Deps::new(
+          names.chain(made_from.flat().deps().to_vec()).collect(),
+        )),
+        ..Default::default()
+      };
+      let flat = deps.on(made_from.flat());
+      *made_from = crate::spec::Def::of(flat).unwrap();
+    }
+    kernel
       .register_task(def, move |ctx| Box::new(RecordingTask { name, tx, ctx }))
   }
 
@@ -289,9 +297,19 @@ impl Fixture {
   }
 }
 
+/// A task at `path` whose definition says it waits for `deps`.
+fn needs(path: &str, deps: &str) -> TaskDef {
+  let def = crate::test_util::def(&format!("{{cmd: [x], deps: [{deps}]}}"));
+  TaskDef {
+    def: Some(def),
+    ..path_def(path)
+  }
+}
+
 fn path_def(path: &str) -> TaskDef {
   TaskDef {
     path: Some(TaskPath::new(path).unwrap()),
+    def: Some(crate::test_util::def("{cmd: [x]}")),
     ..Default::default()
   }
 }
@@ -887,34 +905,9 @@ fn only_a_ready_run_resets_the_backoff() {
 #[test]
 fn restored_running_task_follows_the_new_ready_check() {
   let saved = snap::Task {
-    id: 1,
-    space: String::new(),
-    path: Some("a".to_string()),
-    label: None,
-    tags: Vec::new(),
-    pinned: false,
-    deps: Vec::new(),
-    restart: snap::Restart::Never,
-    job: false,
-    ready_timeout_ms: None,
-    stop_timeout_ms: None,
-    state: snap::TaskState::Running {},
-    vetoed: false,
-    killed: false,
-    start_failed: false,
-    stop_timed_out: false,
-    saved_pin: false,
-    attempts: 0,
     last_start_secs_ago: Some(40),
-    runs: 0,
-    last: None,
     timer_ms: Some(5000),
-    spec: None,
-    run_spec: None,
-    origin: None,
-    kind: TaskKindSnapshot::Console {
-      groups: Default::default(),
-    },
+    ..saved_task(snap::TaskState::Running {})
   };
   let secs = Duration::from_secs;
   for (ready, state, timer) in [
@@ -965,11 +958,11 @@ fn stop_within_is_the_heaviest_active_chain() {
   let mut kernel = Kernel::new();
   let secs = Duration::from_secs;
   for (id, deps, stop_timeout, state) in [
-    (1, vec![], secs(5), TaskState::Ready),
-    (2, vec![1], secs(30), TaskState::Running),
+    (1, "", secs(5), TaskState::Ready),
+    (2, "t1", secs(30), TaskState::Running),
     // Not running: nothing to stop.
-    (3, vec![2], secs(60), TaskState::Idle),
-    (4, vec![], secs(20), TaskState::Ready),
+    (3, "t2", secs(60), TaskState::Idle),
+    (4, "", secs(20), TaskState::Ready),
   ] {
     kernel
       .graph
@@ -977,12 +970,8 @@ fn stop_within_is_the_heaviest_active_chain() {
         TaskId(id),
         TaskDef {
           stop_timeout,
-          deps: deps
-            .into_iter()
-            .map(|d| TaskSelector::Id(TaskId(d)))
-            .collect(),
           pinned: true,
-          ..path_def(&format!("t{id}"))
+          ..needs(&format!("t{id}"), deps)
         },
         Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
         None,
@@ -1208,10 +1197,7 @@ fn registration_with_missing_dep_is_refused() {
       .graph
       .register_task_with_id(
         app_id,
-        TaskDef {
-          deps: vec![TaskSelector::Id(dep_id)],
-          ..path_def("app")
-        },
+        needs("app", "dep"),
         Box::new(move |ctx| Box::new(RecordingTask {
           name: "app",
           tx,
@@ -1256,8 +1242,8 @@ fn add_edge_to_unregistered_id_is_refused() {
   assert!(fx.rx.try_recv().is_err(), "task was disturbed");
 }
 
-/// A batch is listed in the order given, whatever order its dependencies
-/// register it in. A refused task leaves no place behind, and a task
+/// A batch is listed in the order given, and a task in it can wait for
+/// one that comes later. A refused task leaves no place behind, and a task
 /// that names another is listed right after it.
 #[tokio::test]
 async fn lists_a_batch_in_the_order_given() {
@@ -1293,15 +1279,15 @@ async fn lists_a_batch_in_the_order_given() {
   let [refused, web, api_a, db, api_b] = ids[..] else {
     unreachable!()
   };
-  let needs = |path: &str, dep: TaskId| TaskDef {
-    deps: vec![TaskSelector::Id(dep)],
-    ..path_def(path)
+  let refused_def = TaskDef {
+    deps: vec![TaskSelector::Id(TaskId(usize::MAX))],
+    ..path_def("gone/x")
   };
   let results = pc
     .register_tasks(vec![
-      registration(refused, needs("gone/x", TaskId(usize::MAX))).into(),
-      registration(web, needs("web", db)).into(),
-      registration(api_a, needs("api/a", db)).into(),
+      registration(refused, refused_def).into(),
+      registration(web, needs("web", "db")).into(),
+      registration(api_a, needs("api/a", "db")).into(),
       registration(db, path_def("db")).into(),
       registration(api_b, path_def("api/b")).into(),
     ])
@@ -1317,7 +1303,12 @@ async fn lists_a_batch_in_the_order_given() {
   }
   assert_eq!(
     announced,
-    [(db, None), (api_b, None), (web, None), (api_a, Some(web))]
+    [
+      (web, None),
+      (api_a, Some(web)),
+      (db, Some(api_a)),
+      (api_b, Some(api_a)),
+    ]
   );
 
   let copy = pc.alloc_id();
@@ -1907,8 +1898,7 @@ async fn job_success_beats_stop_decided_in_same_step() {
   let j = kernel.register_task(
     TaskDef {
       kind: TaskKind::Job,
-      deps: vec![TaskSelector::Id(d)],
-      ..path_def("j")
+      ..needs("j", "d")
     },
     recording("j"),
   );
@@ -2427,7 +2417,7 @@ async fn a_set_watch_follows_its_selectors() {
   let mut fx = Fixture::new();
   let a = fx.add("a", path_def("web/a"));
   let api = TaskDef {
-    spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+    def: Some(crate::test_util::def("{cmd: [api]}")),
     ..tagged_def("api", "backend")
   };
   fx.add("api", api);
@@ -2467,8 +2457,7 @@ async fn a_set_watch_follows_its_selectors() {
 
   // Retagged: out of the tag.
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut retag = update(Vec::new(), "api");
-  retag.tags = Vec::new();
+  let retag = update_to("{label: api, type: job, cmd: [x]}");
   fx.pc.send(KernelCommand::Update(
     TaskSelector::Glob(SpaceSelector::default_space(), "api".into()),
     retag,
@@ -2758,24 +2747,14 @@ async fn a_late_answer_to_an_earlier_freeze_is_ignored() {
 
   let (tx, mut second) = tokio::sync::oneshot::channel();
   fx.pc.send(KernelCommand::Freeze(tx));
-  task_ctx.send(KernelCommand::TaskFrozen(
-    1,
-    TaskKindSnapshot::Console {
-      groups: Default::default(),
-    },
-  ));
+  task_ctx.send(KernelCommand::TaskFrozen(1, crate::test_util::frozen()));
   fx.flush().await;
   assert!(
     second.try_recv().is_err(),
     "a stale answer completed freeze 2"
   );
 
-  task_ctx.send(KernelCommand::TaskFrozen(
-    2,
-    TaskKindSnapshot::Console {
-      groups: Default::default(),
-    },
-  ));
+  task_ctx.send(KernelCommand::TaskFrozen(2, crate::test_util::frozen()));
   let snapshot = tokio::time::timeout(Duration::from_secs(1), second)
     .await
     .expect("timed out waiting for the freeze")
@@ -2839,6 +2818,12 @@ async fn stopping_task_keeps_its_deadline_in_the_snapshot() {
   fx.quit(handle).await;
 }
 
+/// The definition a task was saved with.
+fn saved_def(saved: &snap::Task) -> crate::spec::Def {
+  let base = crate::spec::TaskLayer::from_flat(&saved.base).unwrap();
+  crate::spec::Def::of(base).unwrap()
+}
+
 #[tokio::test]
 async fn restore_rebuilds_graph_and_drives_only_what_changed() {
   let mut fx = Fixture::new();
@@ -2870,11 +2855,7 @@ async fn restore_rebuilds_graph_and_drives_only_what_changed() {
       let tx = restored.tx.clone();
       let def = TaskDef {
         path: saved.path.as_deref().map(|p| TaskPath::new(p).unwrap()),
-        deps: saved
-          .deps
-          .iter()
-          .map(|id| TaskSelector::Id(TaskId(*id)))
-          .collect(),
+        def: Some(saved_def(saved)),
         pinned: saved.pinned,
         ..Default::default()
       };
@@ -3132,12 +3113,9 @@ async fn snapshot_carries_the_ready_timeout_and_a_failed_start() {
   let snapshot = freeze(&fx).await;
   let task = &snapshot.tasks[0];
   assert_eq!(task.state, snap::TaskState::Running {});
-  assert_eq!(task.ready_timeout_ms, Some(5000));
-  assert_eq!(task.stop_timeout_ms, Some(3000));
   assert!(task.timer_ms.is_some_and(|ms| ms > 0 && ms <= 5000));
   assert!(!task.start_failed);
   assert_eq!(snapshot.tasks[1].id, job.0);
-  assert!(snapshot.tasks[1].job);
   fx.pc.send(KernelCommand::Thaw);
 
   tokio::time::advance(Duration::from_secs(5)).await;
@@ -3156,34 +3134,9 @@ async fn snapshot_carries_the_ready_timeout_and_a_failed_start() {
 
 fn saved_task(state: snap::TaskState) -> snap::Task {
   snap::Task {
-    id: 1,
-    space: String::new(),
-    path: Some("a".to_string()),
-    label: None,
-    tags: Vec::new(),
-    pinned: false,
-    deps: Vec::new(),
-    restart: snap::Restart::Never,
-    job: false,
-    ready_timeout_ms: None,
-    stop_timeout_ms: None,
-    state,
-    vetoed: false,
-    killed: false,
-    start_failed: false,
-    stop_timed_out: false,
-    saved_pin: false,
-    attempts: 0,
     last_start_secs_ago: Some(40),
-    runs: 0,
-    last: None,
     timer_ms: Some(4000),
-    spec: None,
-    run_spec: None,
-    origin: None,
-    kind: TaskKindSnapshot::Console {
-      groups: Default::default(),
-    },
+    ..crate::test_util::saved_task("a", "{cmd: [a]}", state)
   }
 }
 
@@ -3229,7 +3182,7 @@ fn restore_keeps_only_states_the_config_can_be_in() {
   };
   let left = Some(Duration::from_secs(4));
   use RestartMode::{Always, Never, OnFailure};
-  use TaskState::{Backoff, Done, Exited, Idle, Ready, Running, Stopping};
+  use TaskState::{Backoff, Done, Exited, Idle, Running, Stopping};
   for (saved_state, start_failed, def, state, failed_after, timer) in [
     (Done(ok), false, job(Never), Done(ok), false, None),
     // The reported case: a done job that is now a service.
@@ -3274,9 +3227,7 @@ fn restore_keeps_only_states_the_config_can_be_in() {
     (Backoff(late), false, service(OnFailure), Idle, false, None),
     (Stopping, true, timed(Never), Stopping, true, left),
     (Stopping, true, service(Never), Stopping, false, left),
-    // A live job process runs until it exits; an older runner had it
-    // ready.
-    (Ready, false, job(Never), Running, false, None),
+    // A live job process runs until it exits.
     (Running, false, job(Never), Running, false, None),
     // Only states with a timer arm one.
     (Idle, false, service(Never), Idle, false, None),
@@ -3305,7 +3256,6 @@ fn restore_keeps_only_states_the_config_can_be_in() {
 #[tokio::test]
 async fn restored_done_job_that_is_now_a_service_is_started() {
   let migrate = snap::Task {
-    job: true,
     path: Some("migrate".to_string()),
     ..saved_task(snap::TaskState::Done(ExitInfo::code(0).into()))
   };
@@ -3313,7 +3263,7 @@ async fn restored_done_job_that_is_now_a_service_is_started() {
     id: 2,
     path: Some("api".to_string()),
     pinned: true,
-    deps: vec![1],
+    base: crate::test_util::spec("{cmd: [api], deps: [migrate]}"),
     ..saved_task(snap::TaskState::Ready {})
   };
   let mut fx = Fixture::new();
@@ -3325,11 +3275,7 @@ async fn restored_done_job_that_is_now_a_service_is_started() {
       // `type: job` removed from migrate.
       let def = TaskDef {
         path: saved.path.as_deref().map(|p| TaskPath::new(p).unwrap()),
-        deps: saved
-          .deps
-          .iter()
-          .map(|id| TaskSelector::Id(TaskId(*id)))
-          .collect(),
+        def: Some(saved_def(saved)),
         pinned: saved.pinned,
         ..Default::default()
       };
@@ -3706,12 +3652,9 @@ fn saved_pin_is_carried_through_a_snapshot() {
     )
     .unwrap();
   assert!(kernel.graph.tasks[&TaskId(1)].saved_pin);
-  let snapshot = kernel.graph.snapshot(HashMap::from([(
-    TaskId(1),
-    TaskKindSnapshot::Console {
-      groups: Default::default(),
-    },
-  )]));
+  let snapshot = kernel
+    .graph
+    .snapshot(HashMap::from([(TaskId(1), crate::test_util::frozen())]));
   assert!(snapshot.tasks[0].saved_pin);
 }
 
@@ -3719,20 +3662,17 @@ async fn described(pc: &TaskContext) -> Vec<TaskDescription> {
   pc.describe(TaskSelector::all()).await
 }
 
-fn update(deps: Vec<TaskSelector>, label: &str) -> Box<TaskUpdate> {
-  let mut spec = crate::spec::TaskSpec::with_cmd(vec!["x".to_string()]);
-  spec.set_label(Some(label));
+/// An update to a job labeled `label`, tagged `t`, with these deps.
+fn update(deps: &str, label: &str) -> Box<TaskUpdate> {
+  update_to(&format!(
+    "{{label: {label}, type: job, cmd: [x], tags: [t], deps: {deps}}}"
+  ))
+}
+
+/// An update that sets all that `yaml` says.
+fn update_to(yaml: &str) -> Box<TaskUpdate> {
   Box::new(TaskUpdate {
-    next: NextRun {
-      kind: TaskKind::Job,
-      ready: ReadyMode::Immediate,
-      stop_timeout: STOP_TIMEOUT,
-      spec: Some(spec),
-    },
-    restart: RestartMode::Never,
-    deps,
-    tags: vec!["t".to_string()],
-    label: Some(label.to_string()),
+    here: crate::test_util::layer(yaml),
     was: None,
     restart_running: false,
   })
@@ -3746,7 +3686,7 @@ async fn an_update_while_getting_ready_applies_from_the_next_start() {
   let tx = fx.tx.clone();
   let api = fx.kernel.as_mut().unwrap().register_task(
     TaskDef {
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+      def: Some(crate::test_util::def("{cmd: [api]}")),
       ..path_def("api")
     },
     move |_| Box::new(SilentTask { name: "api", tx }),
@@ -3757,9 +3697,7 @@ async fn an_update_while_getting_ready_applies_from_the_next_start() {
   assert_eq!(fx.recv().await, ("api", RecordedCmd::Start));
 
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut reported = update(Vec::new(), "api");
-  reported.next.kind = TaskKind::Service;
-  reported.next.ready = ReadyMode::Reported { timeout: None };
+  let reported = update_to("{label: api, cmd: [x], ready: {log: up}}");
   fx.pc
     .send(KernelCommand::Update(TaskSelector::Id(api), reported, tx));
   assert_eq!(rx.await.unwrap(), Ok(1));
@@ -3782,14 +3720,14 @@ async fn an_update_while_getting_ready_applies_from_the_next_start() {
 }
 
 /// A run keeps what it started from: an update during it is the next
-/// run's, its stop timeout too, and a snapshot carries both definitions.
+/// run's, and a snapshot carries both definitions.
 #[tokio::test]
 async fn a_run_keeps_its_definition_through_an_update() {
   let mut fx = Fixture::new();
   let api = fx.add(
     "api",
     TaskDef {
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+      def: Some(crate::test_util::def("{cmd: [api]}")),
       ..path_def("api")
     },
   );
@@ -3800,22 +3738,17 @@ async fn a_run_keeps_its_definition_through_an_update() {
   fx.flush().await;
 
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut slow = update(Vec::new(), "v2");
-  slow.next.kind = TaskKind::Service;
-  slow.next.stop_timeout = Duration::from_secs(60);
+  let slow = update_to("{label: v2, cmd: [x], stop: {timeout: 60s}}");
   fx.pc
     .send(KernelCommand::Update(TaskSelector::Id(api), slow, tx));
   assert_eq!(rx.await.unwrap(), Ok(1));
   fx.flush().await;
   let snapshot = freeze(&fx).await;
   let task = &snapshot.tasks[0];
-  assert_eq!(task.stop_timeout_ms, None, "the run's own");
-  let said = |spec: &Option<crate::spec::TaskSpec>| {
-    spec.as_ref().and_then(|s| s.label().map(String::from))
-  };
-  assert_eq!(said(&task.spec).as_deref(), Some("v2"));
+  assert_eq!(task.changes.label(), Some("v2"));
+  assert_eq!(task.base.argv(), Some(vec!["api".into()]));
   assert_eq!(
-    task.run_spec.as_ref().and_then(|s| s.argv()),
+    task.run_spec.as_ref().unwrap().argv(),
     Some(vec!["api".into()])
   );
   fx.pc.send(KernelCommand::Thaw);
@@ -3830,7 +3763,6 @@ async fn a_run_keeps_its_definition_through_an_update() {
   fx.flush().await;
   let snapshot = freeze(&fx).await;
   let task = &snapshot.tasks[0];
-  assert_eq!(task.stop_timeout_ms, Some(60_000));
   assert_eq!(task.run_spec, None, "the run is the definition now");
   fx.pc.send(KernelCommand::Thaw);
 
@@ -3838,19 +3770,19 @@ async fn a_run_keeps_its_definition_through_an_update() {
 }
 
 /// A copy is made from the original's definition, after it, with its
-/// deps; one that can't be registered is refused, not reported done.
+/// deps, and is the runner's own; one that can't be registered is refused, not reported done.
 #[tokio::test]
 async fn a_copy_is_made_from_the_definition() {
   let mut fx = Fixture::new();
   let db = fx.add("db", path_def("db"));
   let make_copy: crate::kernel::kernel_message::MakeCopy =
-    std::sync::Arc::new(|task_id, key, spec| {
+    std::sync::Arc::new(|task_id, key, def: crate::spec::Def| {
       Ok(TaskRegistration {
         task_id,
         def: TaskDef {
           path: key.map(|key| key.path),
-          label: spec.label().map(String::from),
-          spec: Some(spec),
+          label: def.spec().label.clone(),
+          def: Some(def),
           ..TaskDef::default()
         },
         factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
@@ -3859,36 +3791,51 @@ async fn a_copy_is_made_from_the_definition() {
   let api = fx.add(
     "api",
     TaskDef {
-      deps: vec![TaskSelector::Id(db)],
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+      def: Some(crate::test_util::def("{cmd: [api], deps: [db]}")),
+      origin: Some(crate::test_util::source("api")),
       make_copy: Some(make_copy),
       ..path_def("api")
     },
   );
   let handle = fx.run();
-  let copy = |path: &str| {
+  let copy = |path: &str, here| {
     let (tx, rx) = tokio::sync::oneshot::channel();
     fx.pc.send(KernelCommand::Duplicate(
       TaskSelector::Id(api),
       DuplicateRequest {
         label: Some("API 2".into()),
         path: Some(TaskPath::new(path).unwrap()),
+        here,
         start: false,
       },
       tx,
     ));
     rx
   };
-  assert_eq!(copy("api2").await.unwrap(), Ok(1));
+  assert_eq!(copy("api2", None).await.unwrap(), Ok(1));
   let tasks = described(&fx.pc).await;
   let names: Vec<String> = tasks.iter().map(|t| t.info.name()).collect();
   assert_eq!(names, ["db", "api", "api2"]);
   assert_eq!(tasks[2].info.label.as_deref(), Some("API 2"));
-  let copied = tasks[2].spec.as_ref().unwrap();
+  let copied = tasks[2].entry().unwrap();
   assert_eq!(copied.argv(), Some(vec!["api".into()]));
-  assert_eq!(copied.deps(), ["db"]);
+  assert_eq!(copied.strings("deps"), ["db"]);
+  assert_eq!(tasks[2].origin, None);
+  assert_eq!(tasks[2].changed_here(), ["label"]);
+  // A copy of it that has something else set, in one step.
+  let other = crate::test_util::layer("{cmd: [other], label: O}");
+  assert_eq!(copy("api3", Some(other)).await.unwrap(), Ok(1));
+  let tasks = described(&fx.pc).await;
+  let api3 = tasks.iter().find(|t| t.info.name() == "api3").unwrap();
+  assert_eq!(
+    api3.entry(),
+    Some(crate::test_util::spec(
+      "{label: O, cmd: [other], deps: [db]}"
+    ))
+  );
+  assert_eq!(api3.origin, None);
   assert!(matches!(
-    copy("db").await.unwrap(),
+    copy("db", None).await.unwrap(),
     Err(RegisterError::PathTaken(_))
   ));
   // A task with no definition has none to copy.
@@ -3898,6 +3845,7 @@ async fn a_copy_is_made_from_the_definition() {
     DuplicateRequest {
       label: None,
       path: None,
+      here: None,
       start: false,
     },
     tx,
@@ -3917,7 +3865,7 @@ async fn a_running_job_edited_into_a_service_ends_as_a_job() {
     "migrate",
     TaskDef {
       kind: TaskKind::Job,
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["migrate".into()])),
+      def: Some(crate::test_util::def("{cmd: [migrate]}")),
       ..path_def("migrate")
     },
   );
@@ -3930,8 +3878,7 @@ async fn a_running_job_edited_into_a_service_ends_as_a_job() {
   assert_eq!(fx.recv().await, ("migrate", RecordedCmd::Start));
 
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut service = update(Vec::new(), "migrate");
-  service.next.kind = TaskKind::Service;
+  let service = update_to("{label: migrate, cmd: [x]}");
   fx.pc.send(KernelCommand::Update(
     TaskSelector::Id(migrate),
     service,
@@ -3963,11 +3910,12 @@ async fn a_running_job_edited_into_a_service_ends_as_a_job() {
 #[tokio::test]
 async fn an_update_from_another_definition_is_refused() {
   let mut fx = Fixture::new();
-  let was = crate::spec::TaskSpec::with_cmd(vec!["api".into()]);
+  // Nothing is set on it.
+  let was = crate::spec::TaskLayer::default();
   let api = fx.add(
     "api",
     TaskDef {
-      spec: Some(was.clone()),
+      def: Some(crate::test_util::def("{cmd: [api]}")),
       ..path_def("api")
     },
   );
@@ -3975,7 +3923,7 @@ async fn an_update_from_another_definition_is_refused() {
 
   for (label, result) in [("A", Ok(1)), ("B", Err(RegisterError::Changed))] {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut redefined = update(Vec::new(), label);
+    let mut redefined = update("[]", label);
     redefined.was = Some(was.clone());
     fx.pc
       .send(KernelCommand::Update(TaskSelector::Id(api), redefined, tx));
@@ -3985,7 +3933,7 @@ async fn an_update_from_another_definition_is_refused() {
   assert_eq!(tasks[0].info.label.as_deref(), Some("A"));
   // Nor one that is gone.
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut redefined = update(Vec::new(), "C");
+  let mut redefined = update("[]", "C");
   redefined.was = Some(was);
   fx.pc.send(KernelCommand::Update(
     TaskSelector::Id(TaskId(999)),
@@ -4003,28 +3951,31 @@ async fn an_update_from_another_definition_is_refused() {
 #[tokio::test]
 async fn update_redefines_in_place_and_refuses_a_cycle() {
   let mut fx = Fixture::new();
-  let db = fx.add("db", path_def("db"));
+  let db = fx.add(
+    "db",
+    TaskDef {
+      def: None,
+      ..path_def("db")
+    },
+  );
   let cache = fx.add(
     "cache",
     TaskDef {
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["cache".into()])),
+      def: Some(crate::test_util::def("{cmd: [cache]}")),
       ..path_def("cache")
     },
   );
   let api = fx.add(
     "api",
     TaskDef {
-      deps: vec![TaskSelector::Id(db)],
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+      def: Some(crate::test_util::def("{cmd: [api], deps: [db]}")),
       ..path_def("api")
     },
   );
   let handle = fx.run();
 
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let mut redefined = update(vec![TaskSelector::Id(cache)], "API");
-  let spec = redefined.next.spec.as_mut().unwrap();
-  spec.set_deps(vec!["cache".to_string()]);
+  let redefined = update("[cache]", "API");
   fx.pc
     .send(KernelCommand::Update(TaskSelector::Id(api), redefined, tx));
   assert_eq!(rx.await.unwrap(), Ok(1));
@@ -4032,8 +3983,8 @@ async fn update_redefines_in_place_and_refuses_a_cycle() {
   let api_now = tasks.iter().find(|t| t.info.id == api).unwrap();
   assert_eq!(api_now.info.kind, TaskKind::Job);
   assert_eq!(api_now.info.label.as_deref(), Some("API"));
-  let spec = api_now.spec.as_ref().unwrap();
-  assert_eq!(spec.deps(), ["cache"]);
+  let spec = api_now.entry().unwrap();
+  assert_eq!(spec.strings("deps"), ["cache"]);
   assert_eq!(spec.label(), Some("API"));
   // A spec and no origin: the runner's own.
   let dynamic = fx
@@ -4049,7 +4000,7 @@ async fn update_redefines_in_place_and_refuses_a_cycle() {
   let (tx, rx) = tokio::sync::oneshot::channel();
   fx.pc.send(KernelCommand::Update(
     TaskSelector::Id(cache),
-    update(vec![TaskSelector::Id(api)], "C"),
+    update("[api]", "C"),
     tx,
   ));
   assert!(matches!(rx.await.unwrap(), Err(RegisterError::DepCycle(_))));
@@ -4062,58 +4013,147 @@ async fn update_redefines_in_place_and_refuses_a_cycle() {
   let (tx, rx) = tokio::sync::oneshot::channel();
   fx.pc.send(KernelCommand::Update(
     TaskSelector::Id(db),
-    update(Vec::new(), "D"),
+    update("[]", "D"),
     tx,
   ));
   assert_eq!(rx.await.unwrap(), Err(RegisterError::NoDefinition));
   let tasks = described(&fx.pc).await;
-  assert!(tasks[0].spec.is_none(), "nothing changed");
+  assert!(tasks[0].def.is_none(), "nothing changed");
 
   fx.quit(handle).await;
 }
 
-/// A task's deps are its edges: its definition names each by where it
-/// is, after a move too, and not once it is gone.
+/// The names of the tasks `path` waits for, as the kernel has it.
+async fn edges(pc: &TaskContext, path: &str) -> Vec<String> {
+  let glob = TaskSelector::Glob(SpaceSelector::default_space(), path.into());
+  let explained = pc.explain(glob).await.remove(0);
+  let mut deps: Vec<String> =
+    explained.deps.into_iter().map(|dep| dep.name).collect();
+  deps.sort();
+  deps
+}
+
+fn move_to(from: &str, to: &str) -> MoveTask {
+  MoveTask {
+    space: TaskSpaceId::default_space(),
+    from: TaskPath::new(from).unwrap(),
+    to: TaskPath::new(to).unwrap(),
+    place: Place::Last,
+  }
+}
+
+async fn moved(
+  pc: &TaskContext,
+  from: &str,
+  to: &str,
+) -> Result<usize, MoveError> {
+  let (reply, rx) = tokio::sync::oneshot::channel();
+  pc.send(KernelCommand::Move(move_to(from, to), reply));
+  rx.await.unwrap()
+}
+
+/// A task waits for the deps its definition says, while there are tasks
+/// at their paths: the definition stays as it is when one goes, and a
+/// task that comes to the path is waited for. A dep that moves is renamed.
 #[tokio::test]
-async fn deps_are_the_tasks_edges() {
+async fn edges_follow_the_definitions() {
   let mut fx = Fixture::new();
   let db = fx.add("db", path_def("db"));
-  let cache = fx.add("cache", path_def("cache"));
-  let mut spec = crate::spec::TaskSpec::with_cmd(vec!["api".into()]);
-  // What the definition said is not kept: the edges are.
-  spec.set_deps(vec!["db".to_string(), "gone".to_string()]);
+  fx.add("cache", path_def("cache"));
+  let def = crate::test_util::def("{cmd: [api], deps: [db, cache, later]}");
   let api = fx.add(
     "api",
     TaskDef {
-      deps: vec![TaskSelector::Id(db), TaskSelector::Id(cache)],
-      spec: Some(spec),
+      def: Some(def),
       ..path_def("api")
     },
   );
   let handle = fx.run();
-  let deps = |tasks: Vec<TaskDescription>| {
-    let api = tasks.into_iter().find(|t| t.info.id == api).unwrap();
-    api.spec.unwrap().deps()
+  let pc = fx.pc.clone();
+  let deps = async || {
+    let mut tasks = described(&fx.pc).await.into_iter();
+    let api = tasks.find(|t| t.info.id == api).unwrap();
+    api.def.unwrap().flat().deps().to_vec()
   };
-  assert_eq!(deps(described(&fx.pc).await), ["cache", "db"]);
+  assert_eq!(edges(&pc, "api").await, ["cache", "db"]);
 
-  let (reply, rx) = tokio::sync::oneshot::channel();
-  fx.pc.send(KernelCommand::Move(
-    MoveTask {
-      space: TaskSpaceId::default_space(),
-      from: TaskPath::new("db").unwrap(),
-      to: TaskPath::new("data/db").unwrap(),
-      place: Place::Last,
+  let later = pc.alloc_id();
+  let ack = pc.register_task(TaskRegistration {
+    task_id: later,
+    def: path_def("later"),
+    factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
+  });
+  assert!(ack.await.unwrap().is_ok());
+  assert_eq!(edges(&pc, "api").await, ["cache", "db", "later"]);
+
+  assert_eq!(moved(&pc, "db", "data/db").await, Ok(1));
+  assert_eq!(deps().await, ["cache", "data/db", "later"]);
+  assert_eq!(edges(&pc, "api").await, ["cache", "data/db", "later"]);
+
+  pc.send(KernelCommand::Remove(TaskSelector::Id(db), None));
+  assert_eq!(edges(&pc, "api").await, ["cache", "later"]);
+  assert_eq!(deps().await, ["cache", "data/db", "later"]);
+
+  pc.send(KernelCommand::Remove(TaskSelector::all(), None));
+  fx.quit(handle).await;
+}
+
+/// A task given its entry anew has what that says, and over it what is
+/// set here, but for what the entry says too.
+#[tokio::test]
+async fn a_rebase_keeps_what_is_set_here() {
+  let mut fx = Fixture::new();
+  let api = fx.add(
+    "api",
+    TaskDef {
+      def: Some(crate::test_util::def("{cmd: [api], cwd: /a}")),
+      ..path_def("api")
     },
-    reply,
-  ));
-  assert_eq!(rx.await.unwrap(), Ok(1));
-  assert_eq!(deps(described(&fx.pc).await), ["cache", "data/db"]);
-
+  );
+  let bare = fx.add(
+    "bare",
+    TaskDef {
+      def: None,
+      ..path_def("bare")
+    },
+  );
+  let handle = fx.run();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let set = Box::new(TaskUpdate {
+    here: crate::spec::TaskLayer::from_changes(
+      &crate::test_util::spec("{cwd: /mine, label: L}"),
+      "/".as_ref(),
+    )
+    .unwrap(),
+    was: None,
+    restart_running: false,
+  });
   fx.pc
-    .send(KernelCommand::Remove(TaskSelector::Id(db), None));
-  assert_eq!(deps(described(&fx.pc).await), ["cache"]);
-
+    .send(KernelCommand::Update(TaskSelector::Id(api), set, tx));
+  assert_eq!(rx.await.unwrap(), Ok(1));
+  let rebase = |id| Rebase {
+    id,
+    origin: crate::test_util::source("api"),
+    base: crate::test_util::layer("{cmd: [v2], cwd: /b, label: L}").into(),
+  };
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let tasks = vec![rebase(api), rebase(bare), rebase(TaskId(999))];
+  fx.pc.send(KernelCommand::Rebase(tasks, tx));
+  assert_eq!(
+    rx.await.unwrap(),
+    [
+      Ok(()),
+      Err(RegisterError::NoDefinition),
+      Err(RegisterError::Changed)
+    ]
+  );
+  let task = described(&fx.pc).await.remove(0);
+  assert_eq!(task.origin, Some(crate::test_util::source("api")));
+  assert_eq!(task.changed_here(), ["cwd"]);
+  assert_eq!(
+    task.entry(),
+    Some(crate::test_util::spec("{label: L, cmd: [v2], cwd: /mine}"))
+  );
   fx.pc.send(KernelCommand::Remove(TaskSelector::all(), None));
   fx.quit(handle).await;
 }
@@ -4212,7 +4252,7 @@ async fn a_run_starts_where_the_task_is() {
   let kernel = fx.kernel.as_mut().unwrap();
   let api = kernel.register_task(
     TaskDef {
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["api".into()])),
+      def: Some(crate::test_util::def("{cmd: [api]}")),
       ..path_def("web/api")
     },
     move |_| Box::new(Told(tx)),
@@ -4232,56 +4272,6 @@ async fn a_run_starts_where_the_task_is() {
   fx.pc
     .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(api), None));
   assert_eq!(told.recv().await.unwrap().as_deref(), Some("apps/web/api"));
-  fx.quit(handle).await;
-}
-
-/// A task given another origin tells the console, which marks the
-/// runner's own; the same one again tells nothing.
-#[tokio::test]
-async fn a_new_origin_is_told() {
-  let mut fx = Fixture::new();
-  let handle = fx.run();
-  let pc = fx.pc.clone();
-  let (tx, mut told) = unbounded_channel();
-  let mut heard = notices(&pc);
-  tokio::spawn(async move {
-    while let Some((_, notify)) = heard.recv().await {
-      let _ = match notify {
-        TaskNotify::Changed { .. } => tx.send("changed"),
-        TaskNotify::Removed => tx.send("removed"),
-        _ => Ok(()),
-      };
-    }
-  });
-  let id = pc.alloc_id();
-  let ack = pc.register_task(TaskRegistration {
-    task_id: id,
-    def: path_def("api"),
-    factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
-  });
-  assert!(ack.await.unwrap().is_ok());
-  let origin = crate::spec::Source {
-    file: "dekit.yaml".into(),
-    key: "api".into(),
-    mount: String::new(),
-  };
-  for origin in [Some(origin.clone()), Some(origin), None] {
-    let (ack, rx) = tokio::sync::oneshot::channel();
-    pc.send(KernelCommand::SetOrigin(
-      TaskSelector::Id(id),
-      origin,
-      Some(ack),
-    ));
-    assert_eq!(rx.await.unwrap(), 1);
-  }
-  pc.send(KernelCommand::Remove(TaskSelector::Id(id), None));
-  let mut seen = Vec::new();
-  while seen.last() != Some(&"removed") {
-    seen.push(told.recv().await.unwrap());
-  }
-  assert_eq!(seen, ["changed", "changed", "removed"]);
-
-  pc.send(KernelCommand::Remove(TaskSelector::all(), None));
   fx.quit(handle).await;
 }
 
@@ -5196,8 +5186,7 @@ async fn ready_wait_fails_when_an_edit_leaves_it_behind_a_failed_dep() {
   let app = fx.add(
     "app",
     TaskDef {
-      deps: vec![TaskSelector::Id(db)],
-      spec: Some(crate::spec::TaskSpec::with_cmd(vec!["app".into()])),
+      def: Some(crate::test_util::def("{cmd: [app], deps: [db]}")),
       ..path_def("app")
     },
   );
@@ -5223,10 +5212,8 @@ async fn ready_wait_fails_when_an_edit_leaves_it_behind_a_failed_dep() {
   fx.flush().await;
   assert_waiting(&mut events);
 
-  let mut edit = update(vec![TaskSelector::Id(seed)], "app");
-  edit.next.kind = TaskKind::Service;
   // Only the deps change.
-  edit.tags = Vec::new();
+  let edit = update_to("{label: app, cmd: [x], deps: [seed]}");
   let (tx, rx) = tokio::sync::oneshot::channel();
   fx.pc
     .send(KernelCommand::Update(TaskSelector::Id(app), edit, tx));
@@ -5462,25 +5449,4 @@ fn runs_and_the_last_end_are_restored() {
     .unwrap();
   let task = &kernel.graph.tasks[&TaskId(1)];
   assert_eq!((task.runs, task.last), (5, Some(last)));
-}
-
-/// A task an older runner left going, which counted no runs, is on its
-/// first; an idle one has run none.
-#[test]
-fn a_run_an_older_runner_left_going_is_the_first() {
-  let restored = |state| {
-    let mut kernel = Kernel::new();
-    kernel
-      .graph
-      .register_task_with_id(
-        TaskId(1),
-        path_def("a"),
-        Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
-        Some(&saved_task(state)),
-      )
-      .unwrap();
-    kernel.graph.tasks[&TaskId(1)].runs
-  };
-  assert_eq!(restored(snap::TaskState::Ready {}), 1);
-  assert_eq!(restored(snap::TaskState::Idle {}), 0);
 }

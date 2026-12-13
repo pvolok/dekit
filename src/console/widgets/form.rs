@@ -17,6 +17,7 @@ use crate::console::widgets::{
   split_path,
   text_input::{paste_line, render_text_field, to_input_request},
 };
+use crate::spec::HIDDEN_VALUE;
 use crate::term::{
   Grid,
   grid::{Pos, Rect},
@@ -49,6 +50,14 @@ pub struct Field {
   pub inline: bool,
   /// Why the value is refused; drawn in place of the hint.
   pub error: Option<String>,
+  /// The value comes from elsewhere, and is drawn dim: until the user
+  /// gives the field one of its own.
+  pub inherited: bool,
+  /// The user gave it a value, be it the one it had.
+  pub touched: bool,
+  /// Of a text `NAME=value`, only the name is drawn, and the text takes no
+  /// keys, until Space or a click shows the value.
+  pub masked: bool,
 }
 
 pub enum FieldKind {
@@ -127,6 +136,9 @@ impl Field {
       hidden: false,
       inline: false,
       error: None,
+      inherited: false,
+      touched: false,
+      masked: false,
     }
   }
 
@@ -181,6 +193,39 @@ impl Field {
     self
   }
 
+  /// Takes a value the user gave.
+  pub fn touch(&mut self) {
+    self.touched = true;
+    self.inherited = false;
+    self.error = None;
+  }
+
+  pub fn set_text(&mut self, text: &str) {
+    if let FieldKind::Text { input, .. } = &mut self.kind {
+      *input = Input::new(text.to_string());
+    }
+  }
+
+  pub fn set_on(&mut self, value: bool) {
+    if let FieldKind::Toggle(on) = &mut self.kind {
+      *on = value;
+    }
+  }
+
+  /// Chooses an option, one more when it is not among them.
+  pub fn select_option(&mut self, option: &str) {
+    if let FieldKind::Choice {
+      options, selected, ..
+    } = &mut self.kind
+    {
+      let at = options.iter().position(|o| o == option);
+      *selected = at.unwrap_or_else(|| {
+        options.push(option.to_string());
+        options.len() - 1
+      });
+    }
+  }
+
   pub fn set_suggestion(&mut self, text: Option<String>) {
     if let FieldKind::Text { suggestion, .. } = &mut self.kind {
       *suggestion = text;
@@ -218,6 +263,12 @@ impl Field {
       } => &options[*selected],
       FieldKind::Toggle(_) | FieldKind::Section { .. } => "",
     }
+  }
+
+  /// What is drawn in place of a text whose value is not shown.
+  pub fn mask(&self) -> Option<String> {
+    let (name, _) = self.value().split_once('=').filter(|_| self.masked)?;
+    Some(format!("{name}={HIDDEN_VALUE}"))
   }
 
   /// The option chosen, of a choice.
@@ -334,9 +385,26 @@ impl Form {
       .rposition(|f| f.id == after || f.id.starts_with(&format!("{after}.")))
       .map_or(self.fields.len(), |i| i + 1);
     self.fields.insert(index, field);
-    if index <= self.focus {
-      self.focus += 1;
+    let popup = self.popup.as_mut().map(|popup| &mut popup.field);
+    let list = self.list.as_mut().map(|(field, _)| field);
+    let held = [Some(&mut self.focus), popup, list];
+    for at in held.into_iter().flatten().filter(|at| index <= **at) {
+      *at += 1;
     }
+  }
+
+  /// Takes the fields away that `gone` names, the focus to the one after.
+  pub fn remove_fields(&mut self, gone: impl Fn(&Field) -> bool) {
+    let before = self.fields[..self.focus].iter();
+    self.focus -= before.filter(|field| gone(field)).count();
+    self.fields.retain(|field| !gone(field));
+    self.close_lists();
+  }
+
+  /// Closes the completions and an open list.
+  pub fn close_lists(&mut self) {
+    self.popup = None;
+    self.list = None;
   }
 
   /// The rows the visible fields take.
@@ -405,6 +473,11 @@ impl Form {
     let Some(field) = self.fields.get_mut(focus) else {
       return FormEvent::Keep;
     };
+    if field.mask().is_some() {
+      field.masked =
+        (key.code, key.mods) != (KeyCode::Char(' '), KeyMods::NONE);
+      return FormEvent::Keep;
+    }
     match (&mut field.kind, key.code, key.mods) {
       (
         FieldKind::Text { .. },
@@ -415,13 +488,19 @@ impl Form {
       }
       (FieldKind::Text { input, .. }, ..) => {
         if let Some(req) = to_input_request(key) {
-          input.handle(req);
+          let changed = input.handle(req).is_some_and(|change| change.value);
           field.error = None;
+          if changed {
+            field.touch();
+          }
         }
       }
-      (FieldKind::Toggle(on), KeyCode::Char(' '), KeyMods::NONE)
-      | (FieldKind::Section { open: on }, KeyCode::Char(' '), KeyMods::NONE) => {
+      (FieldKind::Toggle(on), KeyCode::Char(' '), KeyMods::NONE) => {
         *on = !*on;
+        field.touch();
+      }
+      (FieldKind::Section { open }, KeyCode::Char(' '), KeyMods::NONE) => {
+        *open = !*open;
       }
       (
         FieldKind::Choice {
@@ -439,11 +518,11 @@ impl Form {
           }
           KeyCode::Left | KeyCode::Char('h') => {
             *selected = (*selected + len - 1) % len;
-            field.error = None;
+            field.touch();
           }
           KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
             *selected = (*selected + 1) % len;
-            field.error = None;
+            field.touch();
           }
           _ => (),
         }
@@ -475,10 +554,12 @@ impl Form {
 
   /// Takes an option of a choice, if any.
   fn choose(&mut self, field: usize, option: Option<usize>) {
+    let field = &mut self.fields[field];
     if let (Some(option), FieldKind::Choice { selected, .. }) =
-      (option, &mut self.fields[field].kind)
+      (option, &mut field.kind)
     {
       *selected = option;
+      field.touch();
     }
   }
 
@@ -572,11 +653,10 @@ impl Form {
   /// Puts the current candidate in place of the word being completed, as
   /// far as the cursor: what follows it stays, as in vim.
   fn put_candidate(&mut self, popup: &Popup) {
-    let Some(Field {
-      kind: FieldKind::Text { input, .. },
-      ..
-    }) = self.fields.get_mut(popup.field)
-    else {
+    let Some(field) = self.fields.get_mut(popup.field) else {
+      return;
+    };
+    let FieldKind::Text { input, .. } = &mut field.kind else {
       return;
     };
     let value: Vec<char> = input.value().chars().collect();
@@ -587,21 +667,22 @@ impl Form {
     let new = format!("{before}{candidate}{after}");
     let cursor = before.chars().count() + candidate.chars().count();
     *input = Input::new(new).with_cursor(cursor);
+    field.touch();
   }
 
   /// Text pasted into the focused text field, on one line.
   pub fn paste(&mut self, text: &str) {
     self.settle_focus();
-    let Some(Field {
-      kind: FieldKind::Text { input, .. },
-      error,
-      ..
-    }) = self.fields.get_mut(self.focus)
-    else {
+    let Some(field) = self.fields.get_mut(self.focus) else {
       return;
     };
-    if paste_line(input, text) {
-      *error = None;
+    if field.mask().is_some() {
+      return;
+    }
+    if let FieldKind::Text { input, .. } = &mut field.kind
+      && paste_line(input, text)
+    {
+      field.touch();
     }
   }
 
@@ -633,11 +714,19 @@ impl Form {
     };
     self.focus = index;
     let field = &mut self.fields[index];
+    if field.mask().is_some() && matches!(spot, Spot::Text(_)) {
+      field.masked = false;
+      return;
+    }
     match (&mut field.kind, spot) {
-      (FieldKind::Toggle(on), _) => *on = !*on,
+      (FieldKind::Toggle(on), _) => {
+        *on = !*on;
+        field.touch();
+      }
       (FieldKind::Section { open }, _) => *open = !*open,
       (FieldKind::Choice { selected, .. }, Spot::Option(_, option)) => {
         *selected = option;
+        field.touch();
       }
       (
         FieldKind::Choice {
@@ -722,6 +811,10 @@ impl Form {
       } else {
         theme.block.field_line
       };
+      let value_style = match field.inherited {
+        true => style.dim,
+        false => style.text,
+      };
       match &field.kind {
         FieldKind::Text {
           input,
@@ -736,17 +829,21 @@ impl Form {
             .map_or(0, |hint| hint.width() as u16 + 2)
             .min(rest.width / 2);
           let value_area = rest.take_left(rest.width.saturating_sub(hint_w));
+          let mask = field.mask().map(Input::new);
           let pos = render_text_field(
-            input,
+            mask.as_ref().unwrap_or(input),
             value_area,
             grid,
             placeholder,
             suggestion.as_deref(),
-            style,
+            &BlockStyle {
+              text: value_style,
+              ..*style
+            },
             line,
           );
           self.hits.push((value_area, Spot::Text(index)));
-          if focused {
+          if focused && mask.is_none() {
             cursor = Some(pos);
           }
           if self.popup.as_ref().is_some_and(|p| p.field == index) {
@@ -758,7 +855,7 @@ impl Form {
         }
         FieldKind::Toggle(on) => {
           let text = if *on { "[x]" } else { "[ ]" };
-          let at = grid.draw_text(rest, text, style.text.set_bold(focused));
+          let at = grid.draw_text(rest, text, value_style.set_bold(focused));
           rest.take_left(at.width + 2);
         }
         FieldKind::Choice {
@@ -769,7 +866,7 @@ impl Form {
           for (i, option) in options.iter().enumerate() {
             let chosen = i == *selected;
             let (mark, attrs) = if chosen {
-              ("(\u{2022}) ", style.text)
+              ("(\u{2022}) ", value_style)
             } else {
               ("( ) ", style.dim)
             };
@@ -790,8 +887,8 @@ impl Form {
           let at = rest.take_left(width as u16 + 2);
           let under =
             |attrs: Style| attrs.set_underlined(true).ul_color(line.into());
-          grid.fill_area(at, ' ', under(style.text));
-          grid.draw_text(at, &options[*selected], under(style.text));
+          grid.fill_area(at, ' ', under(value_style));
+          grid.draw_text(at, &options[*selected], under(value_style));
           let arrow = Rect {
             x: at.right() - 1,
             width: 1,

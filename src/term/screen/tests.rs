@@ -922,55 +922,6 @@ mod snapshot_tests {
 }
 
 #[test]
-fn a_fresh_screen_snapshot_has_only_the_keys_an_older_runner_knows() {
-  // A screen in the state an older runner had writes no field it would
-  // refuse; new fields appear only when their state is in use.
-  let fixture: serde_json::Value =
-    serde_json::from_slice(include_bytes!("../../upgrade/fixtures/v1.json"))
-      .unwrap();
-  fn find_screen(v: &serde_json::Value) -> Option<&serde_json::Value> {
-    match v {
-      serde_json::Value::Object(map) => {
-        if map.contains_key("grid") && map.contains_key("alt_grid") {
-          return Some(v);
-        }
-        map.values().find_map(find_screen)
-      }
-      serde_json::Value::Array(items) => items.iter().find_map(find_screen),
-      _ => None,
-    }
-  }
-  fn check(path: &str, written: &serde_json::Value, known: &serde_json::Value) {
-    match (written, known) {
-      (serde_json::Value::Object(w), serde_json::Value::Object(k)) => {
-        for (key, value) in w {
-          let Some(template) = k.get(key) else {
-            panic!("new key {key} at {path}");
-          };
-          check(&format!("{path}.{key}"), value, template);
-        }
-      }
-      (serde_json::Value::Array(w), serde_json::Value::Array(k)) => {
-        if let Some(template) = k.first() {
-          for item in w {
-            check(&format!("{path}[]"), item, template);
-          }
-        }
-      }
-      _ => (),
-    }
-  }
-  let known = find_screen(&fixture).expect("a screen in the fixture");
-  let mut s = screen(10, 4);
-  feed(
-    &mut s,
-    b"hello\r\n\x1b[1;31mred\x1b[m\r\nmore lines than rows\r\n\r\n\r\n",
-  );
-  let written = serde_json::to_value(s.snapshot()).unwrap();
-  check("screen", &written, known);
-}
-
-#[test]
 fn ris_keeps_the_replies_already_owed() {
   let mut s = screen(10, 2);
   let events = feed(&mut s, b"\x1b[6n\x1bc");

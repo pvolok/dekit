@@ -1,9 +1,9 @@
-//! A reload: the config on disk merged into the runner's tasks. The base
-//! is the config as the runner last took it in, so the merge is
-//! three-way: what changed only in the config comes in, what changed only
-//! here stays, and what changed on both sides is the user's to pick (here,
-//! unless they say otherwise). A plan only reads; carrying it out is what
-//! changes the tasks and the base.
+//! A reload: the config on disk taken into the runner. A config task is
+//! known by its path. One the config changed takes its entry as it is now
+//! for its base, with what is set here kept over it; one new in the config
+//! is added, and one gone from it removed. A change not taken leaves the
+//! task as it is, and is offered again. A plan only reads; carrying it out
+//! is what changes the tasks and the base.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,10 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use crate::command::{Command, CommandError, execute};
-use crate::config::config::Config;
-use crate::config::folder::collapsed;
+use crate::config::config::{Config, Entry};
 use crate::kernel::kernel_message::{
-  FolderDef, FolderInfo, FolderSettings, KernelCommand, Place, RegisterError,
+  FolderDef, FolderInfo, KernelCommand, Place, Rebase, RegisterError,
   Registration, TaskContext, TaskDescription, TaskSelector,
 };
 use crate::kernel::path_trie::PathTrie;
@@ -23,9 +22,11 @@ use crate::kernel::task::TaskId;
 use crate::kernel::task_key::TaskSpaceId;
 use crate::kernel::task_path::{TaskPath, is_at_or_under, overlaps};
 use crate::project::Project;
-use crate::spec::{Base, Source, TaskSpec};
+use crate::spec::{Base, BaseEntry, Def, Source, TaskLayer};
 use crate::target::Target;
-use crate::task::config_tasks::{config_base, config_specs};
+use crate::task::config_tasks::{
+  check_deps, config_base, config_task_registration,
+};
 
 /// Result of `reload`: what the config on disk would change, whether it
 /// was carried out, and what failed then.
@@ -38,8 +39,8 @@ pub struct ReloadResult {
 }
 
 /// The runner's tasks and folders in the default space, in list order,
-/// the tasks with their definitions: what a reload and a write-back
-/// compare the config with.
+/// the tasks with their definitions: what a reload compares the config
+/// with.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
   pub tasks: Vec<TaskDescription>,
@@ -52,6 +53,56 @@ impl Live {
     let (tasks, folders) = tokio::join!(describe(pc), folders);
     Live { tasks, folders }
   }
+
+  /// The tasks that have a path, by it.
+  fn by_path(&self) -> HashMap<&str, &TaskDescription> {
+    let tasks = self.tasks.iter();
+    tasks
+      .filter_map(|task| Some((task.info.path.as_ref()?.as_str(), task)))
+      .collect()
+  }
+
+  /// Where the entries of a config are here, by their paths, a folder's
+  /// ending in `/`: an entry is the task at its path or, with none there,
+  /// the one made from it that was moved. One moved to where the config
+  /// `has` another entry is that one's.
+  pub fn placed(&self, has: impl Fn(&str) -> bool) -> HashMap<String, String> {
+    let tasks = self.tasks.iter().filter_map(|task| {
+      Some((task.origin.as_ref()?, task.info.path.as_ref()?.to_string()))
+    });
+    let folders = self.folders.iter().filter_map(|folder| {
+      let origin = folder.settings.origin.as_ref()?;
+      Some((origin, format!("{}/", folder.path)))
+    });
+    let mut placed: HashMap<String, String> = tasks
+      .chain(folders)
+      .filter(|(_, path)| !has(path))
+      .map(|(origin, path)| (origin.entry_path(), path))
+      .collect();
+    placed.extend(self.paths().into_iter().map(|path| (path.clone(), path)));
+    placed
+  }
+
+  /// The paths of the tasks and folders, in list order, a folder's ending
+  /// in `/`.
+  pub fn paths(&self) -> Vec<String> {
+    let mut listed: Vec<(TaskId, Option<String>)> = self
+      .tasks
+      .iter()
+      .map(|task| {
+        (task.info.id, task.info.path.as_ref().map(|p| p.to_string()))
+      })
+      .collect();
+    // In list order, so what each is after is in already.
+    for folder in &self.folders {
+      let at = folder.after.map_or(0, |after| {
+        let at = listed.iter().position(|(id, _)| *id == after);
+        at.map_or(listed.len(), |at| at + 1)
+      });
+      listed.insert(at, (folder.id, Some(format!("{}/", folder.path))));
+    }
+    listed.into_iter().filter_map(|(_, path)| path).collect()
+  }
 }
 
 /// What a reload would change. Sent as `reload` replies with it; what
@@ -62,21 +113,15 @@ pub struct Plan {
   /// The config reordered its tasks.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub order: Option<OrderChange>,
-  /// Config tasks changed here only: kept, and the config is behind.
-  #[serde(default)]
-  pub edited_here: Vec<String>,
   #[serde(skip, default = "no_config")]
   pub config: Arc<Config>,
-  /// Config tasks whose entry is at their path under a new key or in
-  /// another file: they take it as theirs.
+  /// The base planned from.
   #[serde(skip)]
-  adopt: Vec<(TaskId, Source)>,
-  /// Each task here and its path, for what is in the way of a new one.
+  base: Base,
+  /// What is here, for what is in the way of a new task: the paths of the
+  /// tasks and folders, a folder's ending in `/`.
   #[serde(skip)]
-  paths: Vec<(TaskId, String)>,
-  /// Each folder here and its path, the same way.
-  #[serde(skip)]
-  folders: Vec<(TaskId, String)>,
+  here: Vec<String>,
 }
 
 fn no_config() -> Arc<Config> {
@@ -86,13 +131,13 @@ fn no_config() -> Arc<Config> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Change {
   pub kind: ChangeKind,
-  /// Where the task is listed here, or will be; a folder's ends in `/`.
+  /// The task's path, here and in the config; a folder's ends in `/`.
   pub path: String,
-  /// For a changed task: what changed in the config.
+  /// For a changed task, what changed in the config; for one of the
+  /// runner's own now in the config, what stays otherwise here.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub fields: Vec<Field>,
-  /// Whether the change is taken. A changed task takes its fields one by
-  /// one; this is whether any is taken.
+  /// Whether the change is taken.
   pub apply: bool,
   /// Why it is not taken unless asked.
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,16 +145,6 @@ pub struct Change {
   /// Taken, and carrying it out failed: a reload offers it again.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub failed: bool,
-  #[serde(skip)]
-  pub task: Option<TaskId>,
-  #[serde(skip)]
-  pub source: Source,
-  #[serde(skip)]
-  config: Option<TaskSpec>,
-  /// What the entry said as last taken in, if anything: what it keeps
-  /// saying in the base when the change fails.
-  #[serde(skip)]
-  base: Option<TaskSpec>,
   /// For a new task: the task in its way, as the changes taken stand,
   /// and whether it was taken before that.
   #[serde(skip)]
@@ -126,8 +161,8 @@ pub enum ChangeKind {
   Removed,
   /// Removed here, and still in the config.
   RemovedHere,
-  /// The runner's own, in the config now as it has it: taken, it is a
-  /// config task.
+  /// The runner's own, and the config has an entry at its path now:
+  /// taken, it is a config task, with what was set here kept.
   Written,
 }
 
@@ -150,8 +185,6 @@ impl ChangeKind {
 pub enum Reason {
   /// Removed here, and still in the config.
   RemovedHere,
-  /// Changed here too, to something else.
-  Conflict,
   /// Gone from the config, and changed here.
   ChangedHere,
   /// Gone from the config, and running.
@@ -165,7 +198,6 @@ impl Reason {
   pub fn text(&self) -> String {
     match self {
       Reason::RemovedHere => "removed here".to_string(),
-      Reason::Conflict => "changed here too".to_string(),
       Reason::ChangedHere => "changed here".to_string(),
       Reason::Running => "running".to_string(),
       Reason::InTheWay(path) => format!("{path} is in the way"),
@@ -177,13 +209,12 @@ impl Reason {
 pub struct Field {
   /// A spec key, or `env.NAME`.
   pub key: String,
-  pub base: Option<Value>,
-  pub here: Option<Value>,
+  /// What the config said before, and says now.
+  pub was: Option<Value>,
   pub config: Option<Value>,
-  /// Changed here too, to something else.
-  pub conflict: bool,
-  /// Take the config's value; otherwise keep the one here.
-  pub take: bool,
+  /// The task has something else set here, which stays.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub kept: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -194,23 +225,33 @@ pub struct OrderChange {
 }
 
 impl Change {
+  fn new(kind: ChangeKind, path: String) -> Change {
+    Change {
+      kind,
+      path,
+      fields: Vec::new(),
+      apply: true,
+      reason: None,
+      failed: false,
+      in_the_way: None,
+    }
+  }
+
+  /// Not taken unless asked, if there is a reason.
+  fn unless(mut self, reason: Option<Reason>) -> Change {
+    self.apply = reason.is_none();
+    self.reason = reason;
+    self
+  }
+
   /// Whether it is a folder's entry that changed.
   pub fn is_folder(&self) -> bool {
     self.path.ends_with('/')
   }
 
-  /// Takes or leaves the whole change.
-  pub fn set_apply(&mut self, apply: bool) {
-    self.apply = apply;
-    for field in &mut self.fields {
-      field.take = apply;
-    }
-  }
-
-  /// Whether some fields are taken and some are not.
-  pub fn mixed(&self) -> bool {
-    let taken = self.fields.iter().filter(|f| f.take).count();
-    taken > 0 && taken < self.fields.len()
+  /// Whether it adds what is not here.
+  fn adds(&self) -> bool {
+    matches!(self.kind, ChangeKind::Added | ChangeKind::RemovedHere)
   }
 }
 
@@ -220,11 +261,11 @@ impl Plan {
     self.changes.len() + usize::from(self.order.is_some())
   }
 
-  /// Takes or leaves a change whole, and what is in the way of a new
-  /// task with it.
+  /// Takes or leaves a change, and what is in the way of a new task with
+  /// it.
   pub fn set_apply(&mut self, index: usize, apply: bool) {
     if let Some(change) = self.changes.get_mut(index) {
-      change.set_apply(apply);
+      change.apply = apply;
       self.check_the_way();
     }
   }
@@ -232,46 +273,30 @@ impl Plan {
   /// Takes every change and the order but the new tasks a task here is
   /// in the way of; or, when those are what is taken, leaves them all.
   pub fn toggle_all(&mut self) {
-    let all = self.changes.iter().all(|change| {
-      (change.apply && !change.mixed()) || change.in_the_way.is_some()
-    }) && self.order.as_ref().is_none_or(|order| order.apply);
+    let mut changes = self.changes.iter();
+    let all = changes.all(|c| c.apply || c.in_the_way.is_some())
+      && self.order.as_ref().is_none_or(|order| order.apply);
     for change in &mut self.changes {
-      change.set_apply(!all);
+      change.apply = !all;
     }
     if let Some(order) = &mut self.order {
       order.apply = !all;
     }
     self.check_the_way();
     for change in &mut self.changes {
-      change.set_apply(!all && change.in_the_way.is_none());
+      change.apply = !all && change.in_the_way.is_none();
     }
   }
 
-  /// Takes what `chosen`, a plan made before and answered, took: each
-  /// change by its kind and path, each field by its key. A change it
-  /// does not list was not seen, and is left.
+  /// Takes what `chosen`, a plan made before and answered, took, each
+  /// change by its kind and path. A change it does not list was not seen,
+  /// and is left.
   pub fn take_choices(&mut self, chosen: &Plan) {
     for change in &mut self.changes {
-      let Some(was) = chosen
-        .changes
-        .iter()
-        .find(|was| was.kind == change.kind && was.path == change.path)
-      else {
-        change.set_apply(false);
-        continue;
-      };
-      change.apply = was.apply;
-      for field in &mut change.fields {
-        field.take = was
-          .fields
-          .iter()
-          .find(|was| was.key == field.key)
-          .is_some_and(|was| was.take);
-      }
-      // A changed task takes its fields: it is taken when one is.
-      if !change.fields.is_empty() {
-        change.apply = change.fields.iter().any(|field| field.take);
-      }
+      let mut seen = chosen.changes.iter();
+      change.apply = seen.any(|was| {
+        was.kind == change.kind && was.path == change.path && was.apply
+      });
     }
     if let Some(order) = &mut self.order {
       order.apply = chosen.order.as_ref().is_some_and(|order| order.apply);
@@ -279,42 +304,40 @@ impl Plan {
     self.check_the_way();
   }
 
+  fn change(&self, path: &str) -> Option<&Change> {
+    self.changes.iter().find(|change| change.path == path)
+  }
+
   /// Marks each new task that a task here would be in the way of, once
   /// the changes taken are carried out: the kernel would refuse it. One
   /// that comes to be in the way is left; one no longer in the way is
   /// taken again if it was before. A task removed is not in the way.
   fn check_the_way(&mut self) {
-    let gone: HashSet<TaskId> = self
+    let gone: HashSet<&str> = self
       .changes
       .iter()
       .filter(|change| change.kind == ChangeKind::Removed && change.apply)
-      .filter_map(|change| change.task)
+      .map(|change| change.path.as_str())
       .collect();
-    let here = |list: &[(TaskId, String)]| -> Vec<String> {
-      list
-        .iter()
-        .filter(|(id, _)| !gone.contains(id))
-        .map(|(_, path)| path.clone())
-        .collect()
-    };
-    let (paths, folders) = (here(&self.paths), here(&self.folders));
-    for change in &mut self.changes {
-      if !matches!(change.kind, ChangeKind::Added | ChangeKind::RemovedHere) {
-        continue;
-      }
+    let here: Vec<String> = self
+      .here
+      .iter()
+      .filter(|path| !gone.contains(path.as_str()))
+      .cloned()
+      .collect();
+    for change in self.changes.iter_mut().filter(|change| change.adds()) {
       // A folder holds tasks: a task at it or above it is in its way, as
       // is a folder at it; a folder is in a task's way at it or under it.
-      let task = |p: &String| p.clone();
-      let folder = |p: &String| format!("{p}/");
-      let in_the_way = match change.path.strip_suffix('/') {
-        Some(at) => (paths.iter().find(|p| is_at_or_under(at, p)).map(task))
-          .or_else(|| folders.iter().find(|p| *p == at).map(folder)),
-        None => (paths.iter().find(|p| overlaps(p, &change.path)).map(task))
-          .or_else(|| {
-            let under = |p: &&String| is_at_or_under(p, &change.path);
-            folders.iter().find(under).map(folder)
-          }),
+      let blocks = |path: &&String| {
+        let new = change.path.trim_end_matches('/');
+        match (change.is_folder(), path.strip_suffix('/')) {
+          (true, None) => is_at_or_under(new, path),
+          (true, Some(folder)) => folder == new,
+          (false, None) => overlaps(path, new),
+          (false, Some(folder)) => is_at_or_under(folder, new),
+        }
       };
+      let in_the_way = here.iter().find(blocks).cloned();
       if in_the_way.as_ref() == change.in_the_way.as_ref().map(|(path, _)| path)
       {
         continue;
@@ -343,443 +366,188 @@ pub async fn describe(pc: &TaskContext) -> Vec<TaskDescription> {
 }
 
 /// What a reload to `config` would change, with the default choices.
-pub fn plan(config: Arc<Config>, base: &Base, here: &Live) -> Plan {
-  let live = here.tasks.as_slice();
-  let specs = config_specs(&config);
-  let in_config: HashSet<&Source> = specs
-    .iter()
-    .filter_map(|(cfg, _)| cfg.source.as_ref())
-    .collect();
-  let by_source: HashMap<&Source, &TaskDescription> = live
-    .iter()
-    .filter_map(|task| Some((task.origin.as_ref()?, task)))
-    .collect();
-  fn by_path(task: &TaskDescription) -> Option<(&str, &TaskDescription)> {
-    Some((task.info.path.as_ref()?.as_str(), task))
-  }
-  // A task whose entry is gone, at the path of an entry the config has
-  // now: the same task, under another key or in another file.
-  let mut moved: HashMap<&str, &TaskDescription> = live
-    .iter()
-    .filter(|task| task.origin.as_ref().is_some_and(|o| !in_config.contains(o)))
-    .filter_map(by_path)
-    .collect();
-  // The runner's own, at the path of an entry that says what it has:
-  // written into the config.
-  let own: HashMap<&str, &TaskDescription> = live
-    .iter()
-    .filter(|task| task.origin.is_none() && task.spec.is_some())
-    .filter_map(by_path)
-    .collect();
-  let mut adopted = HashSet::new();
-  let mut adopt = Vec::new();
+pub fn plan(config: Arc<Config>, base: &Base, live: &Live) -> Plan {
+  let tasks = live.by_path();
+  let entries = config_base(&config);
+  let placed = live.placed(|path| entries.contains(path));
   let mut changes = Vec::new();
-  let mut edited_here = Vec::new();
-  for (cfg, config_spec) in &specs {
-    let Some(source) = &cfg.source else {
+  // Not here: new, or removed here if the base has it.
+  let missing = |path: String| match base.contains(&path) {
+    true => Change::new(ChangeKind::RemovedHere, path)
+      .unless(Some(Reason::RemovedHere)),
+    false => Change::new(ChangeKind::Added, path),
+  };
+  for cfg in config.tasks.iter().filter(|cfg| cfg.source.is_some()) {
+    let task = placed.get(&cfg.path).and_then(|at| tasks.get(at.as_str()));
+    let Some((task, def)) = task.and_then(|t| Some((t, t.def.as_ref()?)))
+    else {
+      changes.push(missing(cfg.path.clone()));
       continue;
     };
-    let task = by_source.get(source).copied().or_else(|| {
-      let task = moved.remove(cfg.path.as_str())?;
-      adopted.insert(task.info.id);
-      Some(task)
-    });
-    let Some(task) = task else {
-      let written = own.get(cfg.path.as_str()).filter(|task| {
-        task
-          .spec
-          .as_ref()
-          .is_some_and(|here| here.changed_keys(config_spec).is_empty())
-      });
-      if let Some(task) = written {
-        changes.push(Change {
-          kind: ChangeKind::Written,
-          path: cfg.path.clone(),
-          task: Some(task.info.id),
-          source: source.clone(),
-          fields: Vec::new(),
-          apply: true,
-          reason: None,
-          config: Some(config_spec.clone()),
-          base: None,
-          in_the_way: None,
-          failed: false,
-        });
-        continue;
-      }
-      let was = base.get(source).cloned();
-      let removed_here = was.is_some();
-      let reason = removed_here.then_some(Reason::RemovedHere);
-      changes.push(Change {
-        kind: if removed_here {
-          ChangeKind::RemovedHere
-        } else {
-          ChangeKind::Added
-        },
-        path: cfg.path.clone(),
-        task: None,
-        source: source.clone(),
-        fields: Vec::new(),
-        apply: reason.is_none(),
-        reason,
-        config: Some(config_spec.clone()),
-        base: was,
-        in_the_way: None,
-        failed: false,
-      });
-      continue;
+    let entry = cfg.flat(&config.defaults);
+    let kind = match task.origin {
+      Some(_) => ChangeKind::Changed,
+      None => ChangeKind::Written,
     };
-    let origin = task.origin.as_ref().expect("found by origin");
-    if origin != source {
-      adopt.push((task.info.id, source.clone()));
+    let mut fields = fields(kind, def, entry);
+    // Its entry has another path now: the one it was moved to here.
+    if let Some(was) = task.origin.as_ref().map(Source::entry_path)
+      && was != cfg.path
+    {
+      let field = Field {
+        key: "path".into(),
+        was: Some(was.into()),
+        config: Some(cfg.path.as_str().into()),
+        kept: false,
+      };
+      fields.insert(0, field);
     }
-    let here = task.spec.clone().unwrap_or_default();
-    let here_path = task.info.path.as_ref().map_or("", |p| p.as_str());
-    // An entry the base lacks, as while a write-back records it, is as
-    // the config says it: what differs is here's.
-    let was = base.get(origin).unwrap_or(config_spec);
-    let (fields, changed_here) = merge(was, &here, config_spec);
-    // Moved here. The config's own moves come as a removal and an
-    // addition: an entry is known by its key.
-    if changed_here || here_path != cfg.path {
-      edited_here.push(here_path.to_string());
-    }
-    if fields.is_empty() {
-      continue;
-    }
-    let apply = fields.iter().any(|f| f.take);
-    changes.push(Change {
-      kind: ChangeKind::Changed,
-      path: here_path.to_string(),
-      task: Some(task.info.id),
-      source: source.clone(),
-      apply,
-      reason: fields
-        .iter()
-        .any(|f| f.conflict)
-        .then_some(Reason::Conflict),
-      fields,
-      config: Some(config_spec.clone()),
-      base: Some(was.clone()),
-      in_the_way: None,
-      failed: false,
-    });
-  }
-  for task in live {
-    let Some(origin) = &task.origin else {
-      continue;
-    };
-    if in_config.contains(origin) || adopted.contains(&task.info.id) {
-      continue;
-    }
-    let here = task.spec.clone().unwrap_or_default();
-    let running = task.info.state.is_active();
-    let was = base.get(origin);
-    // Without a base to tell, it is taken as changed here.
-    let edited = was.is_none_or(|was| !here.changed_keys(was).is_empty());
-    let reason = match (edited, running) {
-      (true, _) => Some(Reason::ChangedHere),
-      (false, true) => Some(Reason::Running),
-      (false, false) => None,
-    };
-    changes.push(Change {
-      kind: ChangeKind::Removed,
-      path: task
-        .info
-        .path
-        .as_ref()
-        .map_or("", |p| p.as_str())
-        .to_string(),
-      task: Some(task.info.id),
-      source: origin.clone(),
-      fields: Vec::new(),
-      apply: reason.is_none(),
-      reason,
-      config: None,
-      base: was.cloned(),
-      in_the_way: None,
-      failed: false,
-    });
-  }
-  plan_folders(&config, base, &here.folders, &mut changes, &mut adopt);
-  for folder in &here.folders {
-    let moved = folder.settings.origin.as_ref().is_some_and(|origin| {
-      config.folders.iter().any(|entry| {
-        entry.source.as_ref() == Some(origin)
-          && entry.path != folder.path.as_str()
-      })
-    });
-    if moved {
-      edited_here.push(format!("{}/", folder.path));
+    if kind == ChangeKind::Written || !fields.is_empty() {
+      let change = Change::new(kind, cfg.path.clone());
+      changes.push(Change { fields, ..change });
     }
   }
-  let base_sources: Vec<Source> = base.sources().cloned().collect();
+  let in_config: HashSet<&String> = entries
+    .paths()
+    .filter_map(|path| placed.get(path))
+    .collect();
+  for task in live.tasks.iter().filter(|task| task.origin.is_some()) {
+    let Some(path) = &task.info.path else {
+      continue;
+    };
+    let path = path.to_string();
+    if in_config.contains(&path) {
+      continue;
+    }
+    let reason = if !task.changed_here().is_empty() {
+      Some(Reason::ChangedHere)
+    } else {
+      task.info.state.is_active().then_some(Reason::Running)
+    };
+    let change = Change::new(ChangeKind::Removed, path);
+    changes.push(change.unless(reason));
+  }
+  plan_folders(&config, base, &live.folders, &placed, &mut changes);
+  let here = live.paths();
+  let entries: Vec<String> = entries.paths().map(String::from).collect();
+  let taken: Vec<String> = base.paths().map(String::from).collect();
   let mut plan = Plan {
-    order: order_change(&config.sources(), &base_sources, &listed_here(here)),
+    order: order_change(&entries, &taken, &here),
     config,
     changes,
-    edited_here,
-    adopt,
-    paths: live
-      .iter()
-      .filter_map(|task| {
-        Some((task.info.id, task.info.path.as_ref()?.to_string()))
-      })
-      .collect(),
-    folders: here
-      .folders
-      .iter()
-      .map(|folder| (folder.id, folder.path.to_string()))
-      .collect(),
+    base: base.clone(),
+    here,
   };
   plan.check_the_way();
   plan
 }
 
-/// The changes to the folders, as `plan` makes the tasks' with the same
-/// kinds: a folder is known by its entry, or else by its path. Taking
+/// What a task's entry says otherwise than it did, or for one of the
+/// runner's own what it goes on having otherwise than its entry.
+fn fields(kind: ChangeKind, def: &Def, entry: TaskLayer) -> Vec<Field> {
+  let entry = Arc::new(entry);
+  // One the new base makes no sense with is refused when carried out.
+  let next = def.rebase(entry.clone()).ok();
+  let next = next.as_ref().map_or(&*entry, Def::flat);
+  let keys = match kind {
+    ChangeKind::Written => entry.changed_keys(next),
+    _ => def.base().changed_keys(&entry),
+  };
+  let field = |key: String| Field {
+    was: def.base().edit_value(&key),
+    config: entry.edit_value(&key),
+    kept: next.edit_value(&key) != entry.edit_value(&key),
+    key,
+  };
+  keys.into_iter().map(field).collect()
+}
+
+/// The changes to the folders, of the same kinds as the tasks'. Taking
 /// one away leaves what is under it.
 fn plan_folders(
   config: &Config,
   base: &Base,
   folders: &[FolderInfo],
+  placed: &HashMap<String, String>,
   changes: &mut Vec<Change>,
-  adopt: &mut Vec<(TaskId, Source)>,
 ) {
-  let in_config: HashSet<&Source> = config
-    .folders
-    .iter()
-    .filter_map(|entry| entry.source.as_ref())
-    .collect();
-  let by_source: HashMap<&Source, &FolderInfo> = folders
-    .iter()
-    .filter_map(|folder| Some((folder.settings.origin.as_ref()?, folder)))
-    .collect();
-  let mut moved: HashMap<&str, &FolderInfo> = folders
-    .iter()
-    .filter(|folder| {
-      let origin = folder.settings.origin.as_ref();
-      origin.is_some_and(|origin| !in_config.contains(origin))
-    })
-    .map(|folder| (folder.path.as_str(), folder))
-    .collect();
-  let own: HashMap<&str, &FolderInfo> = folders
-    .iter()
-    .filter(|folder| folder.settings.origin.is_none())
-    .map(|folder| (folder.path.as_str(), folder))
-    .collect();
-  let spec_of = |folder: &FolderInfo| {
-    let mut spec = TaskSpec::default();
-    if folder.settings.collapsed {
-      spec.set("collapsed", Some(Value::Bool(true)));
-    }
-    spec
-  };
-  let change =
-    |kind, path: &str, folder: Option<&FolderInfo>, source: &Source| Change {
-      kind,
-      path: format!("{path}/"),
-      fields: Vec::new(),
-      apply: true,
-      reason: None,
-      failed: false,
-      task: folder.map(|folder| folder.id),
-      source: source.clone(),
-      config: None,
-      base: None,
-      in_the_way: None,
-    };
-  let mut adopted = HashSet::new();
-  for entry in &config.folders {
-    let Some(source) = &entry.source else {
-      continue;
-    };
-    let config_spec = entry.spec();
-    let folder = by_source.get(source).copied().or_else(|| {
-      let folder = moved.remove(entry.path.as_str())?;
-      adopted.insert(folder.id);
-      Some(folder)
-    });
+  let mut in_config: HashSet<&str> = HashSet::new();
+  for entry in config.folders.iter().filter(|entry| entry.source.is_some()) {
+    let path = format!("{}/", entry.path);
+    let folder = placed.get(&path).and_then(|at| folder_at(folders, at));
     let Some(folder) = folder else {
-      // The runner's own at its path: what it says is what folds it at
-      // first, which the entry says from now on.
-      if let Some(own) = own.get(entry.path.as_str()) {
-        changes.push(Change {
-          config: Some(config_spec),
-          ..change(ChangeKind::Written, &entry.path, Some(own), source)
-        });
-        continue;
-      }
-      let was = base.get(source).cloned();
-      let removed_here = was.is_some();
-      let kind = match removed_here {
-        true => ChangeKind::RemovedHere,
-        false => ChangeKind::Added,
-      };
-      changes.push(Change {
-        apply: !removed_here,
-        reason: removed_here.then_some(Reason::RemovedHere),
-        config: Some(config_spec),
-        base: was,
-        ..change(kind, &entry.path, None, source)
+      changes.push(match base.contains(&path) {
+        true => Change::new(ChangeKind::RemovedHere, path)
+          .unless(Some(Reason::RemovedHere)),
+        false => Change::new(ChangeKind::Added, path),
       });
       continue;
     };
-    let origin = folder.settings.origin.as_ref().expect("found by origin");
-    if origin != source {
-      adopt.push((folder.id, source.clone()));
-    }
-    let was = base.get(origin).unwrap_or(&config_spec);
-    let (fields, _) = merge(was, &spec_of(folder), &config_spec);
-    if fields.is_empty() {
+    in_config.insert(folder.path.as_str());
+    if folder.settings.origin.is_none() {
+      changes.push(Change::new(ChangeKind::Written, path));
       continue;
     }
+    let was = base.folder(&path).map_or(entry.collapsed, |f| f.collapsed);
+    // Folded or not here: what the entry says is taken only as it changes.
+    if entry.collapsed == was || entry.collapsed == folder.settings.collapsed {
+      continue;
+    }
+    let value = |collapsed: bool| collapsed.then_some(Value::Bool(true));
     changes.push(Change {
-      apply: fields.iter().any(|f| f.take),
-      reason: fields
-        .iter()
-        .any(|f| f.conflict)
-        .then_some(Reason::Conflict),
-      fields,
-      config: Some(config_spec.clone()),
-      base: Some(was.clone()),
-      ..change(
-        ChangeKind::Changed,
-        folder.path.as_str(),
-        Some(folder),
-        source,
-      )
+      fields: vec![Field {
+        key: "collapsed".into(),
+        was: value(was),
+        config: value(entry.collapsed),
+        kept: false,
+      }],
+      ..Change::new(ChangeKind::Changed, path)
     });
   }
   for folder in folders {
-    let Some(origin) = &folder.settings.origin else {
-      continue;
-    };
-    if in_config.contains(origin) || adopted.contains(&folder.id) {
-      continue;
+    let path = folder.path.as_str();
+    if folder.settings.origin.is_some() && !in_config.contains(path) {
+      changes.push(Change::new(ChangeKind::Removed, format!("{path}/")));
     }
-    changes.push(Change {
-      base: base.get(origin).cloned(),
-      ..change(
-        ChangeKind::Removed,
-        folder.path.as_str(),
-        Some(folder),
-        origin,
-      )
-    });
   }
 }
 
-/// The three-way merge of one task's definition. Returns the fields the
-/// config changed, and whether anything changed here only.
-fn merge(
-  base: &TaskSpec,
-  here: &TaskSpec,
-  config: &TaskSpec,
-) -> (Vec<Field>, bool) {
-  let mut keys = base.changed_keys(config);
-  for key in base.changed_keys(here) {
-    if !keys.contains(&key) {
-      keys.push(key);
-    }
-  }
-  let mut fields = Vec::new();
-  let mut changed_here = false;
-  for key in keys {
-    let value = |spec: &TaskSpec| spec.value_at(&key).cloned();
-    let (b, h, c) = (value(base), value(here), value(config));
-    match (c != b, h != b) {
-      (true, false) => fields.push(Field {
-        key,
-        base: b,
-        here: h,
-        config: c,
-        conflict: false,
-        take: true,
-      }),
-      (false, true) => changed_here = true,
-      // Both made it the same.
-      (true, true) if h == c => (),
-      (true, true) => fields.push(Field {
-        key,
-        base: b,
-        here: h,
-        config: c,
-        conflict: true,
-        take: false,
-      }),
-      (false, false) => (),
-    }
-  }
-  (fields, changed_here)
+/// The folder at a path that ends in `/`.
+fn folder_at<'a>(
+  folders: &'a [FolderInfo],
+  path: &str,
+) -> Option<&'a FolderInfo> {
+  let path = path.strip_suffix('/')?;
+  folders.iter().find(|folder| folder.path.as_str() == path)
 }
 
-/// The entries of the tasks and folders here, in list order.
-fn listed_here(live: &Live) -> Vec<Source> {
-  let mut listed: Vec<(TaskId, Option<&Source>)> = live
-    .tasks
-    .iter()
-    .map(|task| (task.info.id, task.origin.as_ref()))
-    .collect();
-  // In list order, so what each is after is in already.
-  for folder in &live.folders {
-    let at = folder.after.map_or(0, |after| {
-      let at = listed.iter().position(|(id, _)| *id == after);
-      at.map_or(listed.len(), |at| at + 1)
-    });
-    listed.insert(at, (folder.id, folder.settings.origin.as_ref()));
-  }
-  listed
-    .into_iter()
-    .filter_map(|(_, source)| source.cloned())
-    .collect()
-}
-
-/// The config's order of its tasks and folders, if it changed it.
+/// The config's order of its tasks and folders, if it changed it, from
+/// the paths in each order.
 fn order_change(
-  order: &[Source],
-  base: &[Source],
-  here: &[Source],
+  order: &[String],
+  base: &[String],
+  here: &[String],
 ) -> Option<OrderChange> {
   // As a list shows them: each group where its first entry is.
-  let listed = |sources: &[Source]| -> Vec<Source> {
+  let listed = |paths: &[String]| -> Vec<String> {
     let mut trie = PathTrie::new();
-    for (i, source) in sources.iter().enumerate() {
-      if let Ok(path) = TaskPath::new(source.path()) {
-        let _ = match source.is_folder() {
-          true => trie.insert_folder(&path, TaskId(i), &Place::Last),
-          false => trie.insert(&path, TaskId(i), &Place::Last),
+    for (i, path) in paths.iter().enumerate() {
+      if let Ok(at) = TaskPath::new(path.trim_end_matches('/')) {
+        let _ = match path.ends_with('/') {
+          true => trie.insert_folder(&at, TaskId(i), &Place::Last),
+          false => trie.insert(&at, TaskId(i), &Place::Last),
         };
       }
     }
-    trie
-      .nodes(&TaskPath::root())
-      .into_iter()
-      .map(|(_, TaskId(i))| sources[i].clone())
-      .collect()
+    let nodes = trie.nodes(&TaskPath::root()).into_iter();
+    nodes.map(|(_, TaskId(i))| paths[i].clone()).collect()
   };
-  let in_config_list = listed(order);
-  let in_base_list = listed(base);
-  let (in_order, in_base, is_here): (
-    HashSet<&Source>,
-    HashSet<&Source>,
-    HashSet<&Source>,
-  ) = (
-    order.iter().collect(),
-    base.iter().collect(),
-    here.iter().collect(),
-  );
-  let common = |list: &[Source]| -> Vec<Source> {
-    list
-      .iter()
-      .filter(|s| {
-        in_order.contains(s) && in_base.contains(s) && is_here.contains(s)
-      })
-      .cloned()
-      .collect()
+  let lists = [listed(order), listed(base), here.to_vec()];
+  let common = |list: &Vec<String>| -> Vec<String> {
+    let everywhere = |path: &&String| lists.iter().all(|l| l.contains(path));
+    list.iter().filter(everywhere).cloned().collect()
   };
-  let (in_config, in_base, in_here) =
-    (common(&in_config_list), common(&in_base_list), common(here));
+  let [in_config, in_base, in_here] = [0, 1, 2].map(|i| common(&lists[i]));
   if in_config == in_base || in_here == in_config {
     return None;
   }
@@ -790,320 +558,12 @@ fn order_change(
   })
 }
 
-/// A step that carries a plan out, and the config entry it is for.
-struct Step {
-  source: Option<Source>,
-  act: Act,
-}
-
-/// What a step does: a command, or what no command does to a folder.
-enum Act {
-  Command(Command),
-  AddFolder(TaskPath, Place, FolderSettings),
-  /// Takes the folder away, leaving what is under it.
-  DropFolder(TaskId),
-  SetFolder(TaskId, FolderSettings),
-}
-
-/// The steps that carry the plan's choices out, in an order each can run
-/// in: the entries tasks and folders take as theirs; removals, so the new
-/// tasks' places are free; new tasks and folders, each task after the
-/// ones it needs; the changes to the others; and the config's order last.
-fn steps(plan: &Plan, live: &Live) -> Vec<Step> {
-  let mut steps = Vec::new();
-  let mut push = |source: Option<&Source>, act| {
-    steps.push(Step {
-      source: source.cloned(),
-      act,
-    });
-  };
-  let id = |id: TaskId| Target::Id(id);
-  let path_of = |path: &str| Target::glob(path);
-  let folder = |id: TaskId| live.folders.iter().find(|f| f.id == id);
-  // A folder as it is, but for its entry.
-  let with_origin = |id: TaskId, origin: Option<Source>| FolderSettings {
-    origin,
-    ..folder(id).map(|f| f.settings.clone()).unwrap_or_default()
-  };
-  // Taken whatever else fails: what a task is is not a change to it.
-  for (task, source) in &plan.adopt {
-    let origin = Some(source.clone());
-    push(
-      None,
-      match folder(*task) {
-        Some(_) => Act::SetFolder(*task, with_origin(*task, origin)),
-        None => Act::Command(Command::SetOrigin {
-          target: id(*task),
-          origin,
-        }),
-      },
-    );
-  }
-  // Where each config task and folder is once the plan is carried out,
-  // by source.
-  let adopted = |id: TaskId| {
-    plan
-      .adopt
-      .iter()
-      .find(|(adopted, _)| *adopted == id)
-      .map(|(_, source)| source)
-  };
-  let tasks = live.tasks.iter().filter_map(|task| {
-    let source = adopted(task.info.id).or(task.origin.as_ref())?;
-    Some((source.clone(), task.info.path.as_ref()?.to_string()))
-  });
-  let folders = live.folders.iter().filter_map(|folder| {
-    let source = adopted(folder.id).or(folder.settings.origin.as_ref())?;
-    Some((source.clone(), folder.path.to_string()))
-  });
-  let mut at: HashMap<Source, String> = tasks.chain(folders).collect();
-  // Where a change's task or folder is, or will be.
-  let path_at = |change: &Change| change.path.trim_end_matches('/').to_string();
-  let mut removed = HashSet::new();
-  let changed = |kind| plan.changes.iter().filter(move |c| c.kind == kind);
-
-  for change in changed(ChangeKind::Removed) {
-    let Some(task) = change.task else { continue };
-    let source = Some(&change.source);
-    match (change.apply, change.is_folder()) {
-      (true, true) => {
-        push(source, Act::DropFolder(task));
-        at.remove(&change.source);
-      }
-      (true, false) => {
-        push(source, Act::Command(Command::Remove { target: id(task) }));
-        at.remove(&change.source);
-        removed.insert(change.path.clone());
-      }
-      // Kept: it is the runner's own from now on.
-      (false, true) => {
-        push(source, Act::SetFolder(task, with_origin(task, None)))
-      }
-      (false, false) => push(
-        source,
-        Act::Command(Command::SetOrigin {
-          target: id(task),
-          origin: None,
-        }),
-      ),
-    }
-  }
-
-  for change in changed(ChangeKind::Written).filter(|c| c.apply) {
-    let Some(task) = change.task else { continue };
-    let origin = Some(change.source.clone());
-    push(
-      Some(&change.source),
-      match change.is_folder() {
-        true => Act::SetFolder(
-          task,
-          FolderSettings {
-            collapsed: change.config.as_ref().is_some_and(collapsed),
-            origin,
-          },
-        ),
-        false => Act::Command(Command::SetOrigin {
-          target: id(task),
-          origin,
-        }),
-      },
-    );
-    at.insert(change.source.clone(), path_at(change));
-  }
-
-  // A dep the config names on a task listed elsewhere here is on where
-  // it is, as a move here renames the deps on it.
-  let moved: HashMap<&str, String> = plan
-    .config
-    .tasks
-    .iter()
-    .filter_map(|task| {
-      let here = at.get(task.source.as_ref()?)?;
-      (*here != task.path).then(|| (task.path.as_str(), here.clone()))
-    })
-    .collect();
-  let listed_here = |spec: &mut TaskSpec| {
-    let deps = spec.deps();
-    if deps.iter().any(|dep| moved.contains_key(dep.as_str())) {
-      let here = |dep: String| moved.get(dep.as_str()).cloned().unwrap_or(dep);
-      spec.set_deps(deps.into_iter().map(here).collect());
-    }
-  };
-
-  let mut adds: Vec<&Change> = plan
-    .changes
-    .iter()
-    .filter(|c| {
-      c.apply && matches!(c.kind, ChangeKind::Added | ChangeKind::RemovedHere)
-    })
-    // One a task has by now, as another reload added it meanwhile, is in.
-    .filter(|c| !at.contains_key(&c.source))
-    .collect();
-  // The folders first: a new task under one is listed in it, and it
-  // shows as its entry says.
-  adds.sort_by_key(|change| !change.is_folder());
-  while !adds.is_empty() {
-    let pending: HashSet<&str> = adds.iter().map(|c| c.path.as_str()).collect();
-    let (mut ready, mut waiting): (Vec<&Change>, Vec<&Change>) =
-      adds.into_iter().partition(|change| {
-        change.config.as_ref().is_none_or(|spec| {
-          spec
-            .deps()
-            .iter()
-            .all(|dep| !pending.contains(dep.as_str()))
-        })
-      });
-    if ready.is_empty() {
-      // A cycle, which the config refuses: in its order, then.
-      std::mem::swap(&mut ready, &mut waiting);
-    }
-    for change in ready {
-      let Some(spec) = &change.config else { continue };
-      // With nothing before it in the config listed beside it, all
-      // that is comes after it.
-      let place = after_in(plan, &at, change)
-        .and_then(|after| TaskPath::new(after).ok())
-        .map_or(Place::First, Place::After);
-      let origin = Some(change.source.clone());
-      let act = match TaskPath::new(path_at(change)) {
-        Ok(path) if change.is_folder() => {
-          let settings = FolderSettings {
-            collapsed: collapsed(spec),
-            origin,
-          };
-          Act::AddFolder(path, place, settings)
-        }
-        Ok(_) | Err(_) => {
-          let mut spec = spec.clone();
-          listed_here(&mut spec);
-          Act::Command(Command::Add {
-            target: path_of(&change.path),
-            spec,
-            place,
-            start: false,
-            defaults: false,
-            origin,
-          })
-        }
-      };
-      push(Some(&change.source), act);
-      at.insert(change.source.clone(), path_at(change));
-    }
-    adds = waiting;
-  }
-
-  // Each changed task's spec with the fields taken, made from what it
-  // has now, as the removals above leave it: a change made since the plan
-  // stays, and one made after `live` was read refuses the update.
-  for change in changed(ChangeKind::Changed) {
-    if change.is_folder() {
-      let (Some(id), Some(config)) = (change.task, &change.config) else {
-        continue;
-      };
-      let mut settings = with_origin(id, Some(change.source.clone()));
-      if change.fields.iter().any(|f| f.take && f.key == "collapsed") {
-        settings.collapsed = collapsed(config);
-      }
-      push(Some(&change.source), Act::SetFolder(id, settings));
-      continue;
-    }
-    let task = live
-      .tasks
-      .iter()
-      .find(|task| Some(task.info.id) == change.task);
-    let (Some(task), Some(config)) = (task, &change.config) else {
-      continue;
-    };
-    let (Some(mut here), Some(path)) = (task.spec.clone(), &task.info.path)
-    else {
-      continue;
-    };
-    let deps = here.deps();
-    if deps.iter().any(|dep| removed.contains(dep)) {
-      here
-        .set_deps(deps.into_iter().filter(|d| !removed.contains(d)).collect());
-    }
-    let mut spec = here.clone();
-    for field in change.fields.iter().filter(|f| f.take) {
-      spec.set_at(&field.key, config.value_at(&field.key).cloned());
-      if field.key == "deps" {
-        listed_here(&mut spec);
-      }
-    }
-    if spec == here {
-      continue;
-    }
-    push(
-      Some(&change.source),
-      Act::Command(Command::Update {
-        target: path_of(path.as_str()),
-        spec,
-        was: Some(here),
-        restart: false,
-      }),
-    );
-  }
-  if plan.order.as_ref().is_some_and(|order| order.apply) {
-    // Each config task, and each group the first time one of its tasks
-    // comes, right after what came before it beside it.
-    let mut last: HashMap<TaskPath, TaskPath> = HashMap::new();
-    let mut placed: HashSet<TaskPath> = HashSet::new();
-    for source in &plan.config.sources() {
-      let Some(path) = at.get(source).and_then(|p| TaskPath::new(p).ok())
-      else {
-        continue;
-      };
-      let mut from_top: Vec<TaskPath> =
-        std::iter::successors(Some(path), TaskPath::parent)
-          .take_while(|p| !p.is_root())
-          .collect();
-      from_top.reverse();
-      for path in from_top {
-        if !placed.insert(path.clone()) {
-          continue;
-        }
-        let parent = path.parent().unwrap_or_else(TaskPath::root);
-        let place = match last.get(&parent) {
-          Some(before) => Place::After(before.clone()),
-          None => Place::First,
-        };
-        let target = path_of(path.as_str());
-        push(
-          None,
-          Act::Command(Command::Move {
-            target,
-            to: None,
-            place,
-          }),
-        );
-        last.insert(parent, path);
-      }
-    }
-  }
-  steps
-}
-
-/// Where a new task is listed: right after the nearest config task
-/// before it that is there and beside it.
-fn after_in<'a>(
-  plan: &Plan,
-  at: &'a HashMap<Source, String>,
-  change: &Change,
-) -> Option<&'a str> {
-  let parent = |path: &str| {
-    let path = path.trim_end_matches('/');
-    TaskPath::new(path).ok().and_then(|p| p.parent())
-  };
-  let sources = plan.config.sources();
-  let index = sources.iter().position(|s| *s == change.source)?;
-  sources[..index].iter().rev().find_map(|source| {
-    let path = at.get(source)?;
-    (parent(path) == parent(&change.path)).then_some(path.as_str())
-  })
-}
-
 /// Carries the plan out, marking the changes that failed, and takes the
 /// config in as the base (`carried_out`). Returns what failed.
+///
+/// Removals are first, so the new tasks' places are free; then the new
+/// tasks and folders; then the others take their entries as they are now;
+/// and the config's order is last.
 pub async fn apply(
   pc: &TaskContext,
   project: &Project,
@@ -1111,804 +571,348 @@ pub async fn apply(
 ) -> Vec<String> {
   let _syncing = project.syncing().await;
   let live = Live::read(pc).await;
-  let config = plan.config.clone();
-  let mut errors = Vec::new();
-  let mut failed = HashSet::new();
-  for Step { source, act } in steps(plan, &live) {
-    // What follows a failed step for an entry would act on what is not.
-    if source
-      .as_ref()
-      .is_some_and(|source| failed.contains(source))
-    {
+  let mut failed: Vec<(String, String)> = Vec::new();
+  let mut done = |path: &str, result: Result<(), String>| {
+    if let Err(err) = result {
+      failed.push((path.to_string(), err));
+    }
+  };
+  // What is there, as the steps leave it.
+  let mut there: HashSet<String> = live.paths().into_iter().collect();
+
+  let taken = |kind| {
+    let changes = plan.changes.iter();
+    changes.filter(move |change| change.kind == kind && change.apply)
+  };
+  for change in taken(ChangeKind::Removed) {
+    let result = remove(pc, &live, change).await;
+    if result.is_ok() {
+      there.remove(&change.path);
+    }
+    done(&change.path, result);
+  }
+
+  let entries = plan.config.entries();
+  let entries = entries.iter().filter(|entry| entry.source().is_some());
+  // The folders first: a new task under one is listed in it.
+  let (folders, tasks): (Vec<&Entry>, Vec<&Entry>) =
+    entries.partition(|entry| matches!(entry, Entry::Folder(_)));
+  for entry in folders.iter().chain(&tasks) {
+    let path = entry.path();
+    let taken = plan.change(&path).is_some_and(|c| c.apply && c.adds());
+    // One there by now, as another reload added it meanwhile, is in.
+    if !taken || there.contains(&path) {
       continue;
     }
-    let done = match &act {
-      Act::Command(command) => match execute(pc, &config, command).await {
-        Ok(_) => Ok(()),
-        // An order that no longer fits what is here is left as it is.
-        Err(CommandError::Move(_))
-          if matches!(command, Command::Move { to: None, .. }) =>
-        {
-          Ok(())
-        }
-        Err(err) => Err(describe_failure(command, &err)),
-      },
-      folder => carry_out(pc, folder).await,
+    let place = place_in(&plan.config, &there, &path);
+    let result = add(pc, &plan.config, entry, place).await;
+    if result.is_ok() {
+      there.insert(path.clone());
+    }
+    done(&path, result);
+  }
+
+  let in_config = config_base(&plan.config);
+  let placed = live.placed(|path| in_config.contains(path));
+  for entry in &folders {
+    let Entry::Folder(entry) = entry else {
+      continue;
     };
-    match done {
-      Ok(()) => (),
-      Err(err) => {
-        errors.push(err);
-        if let Some(source) = source {
-          for change in &mut plan.changes {
-            change.failed |= change.source == source;
-          }
-          failed.insert(source);
-        }
+    let path = format!("{}/", entry.path);
+    let folder = placed.get(&path);
+    let Some(folder) = folder.and_then(|at| folder_at(&live.folders, at))
+    else {
+      continue;
+    };
+    let mut settings = entry.settings();
+    match plan.change(&path) {
+      Some(change) if change.apply => (),
+      Some(_) => continue,
+      // Folded or not as it is here: no change, but its file may be.
+      None => settings.collapsed = folder.settings.collapsed,
+    }
+    if settings != folder.settings {
+      let set = KernelCommand::SetFolder;
+      let result = ack(pc, |ack| set(folder.id, settings, ack)).await;
+      done(&path, result);
+    }
+  }
+
+  let rebases = rebases(plan, &live, &placed);
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let (paths, rebases): (Vec<String>, Vec<Rebase>) =
+    rebases.into_iter().unzip();
+  pc.send(KernelCommand::Rebase(rebases, tx));
+  let results = rx.await.unwrap_or_default();
+  for (path, result) in paths.iter().zip(results) {
+    done(path, result.map_err(|err| err.to_string()));
+  }
+
+  if plan.order.as_ref().is_some_and(|order| order.apply) {
+    for (path, place) in config_order(&plan.config, &there) {
+      let command = Command::Move {
+        target: Target::glob(path.as_str()),
+        to: None,
+        place,
+      };
+      // An order that no longer fits what is here is left as it is.
+      match execute(pc, &plan.config, &command).await {
+        Ok(_) | Err(CommandError::Move(_)) => (),
+        Err(err) => done(path.as_str(), Err(err.to_string())),
       }
     }
   }
-  project.reloaded(config, carried_out(plan));
-  errors
+
+  for change in &mut plan.changes {
+    change.failed = failed.iter().any(|(path, _)| *path == change.path);
+  }
+  project.reloaded(plan.config.clone(), carried_out(plan));
+  let failed = failed.into_iter();
+  failed.map(|(path, err)| format!("{path}: {err}")).collect()
 }
 
-/// The base a plan carried out leaves: each entry as the config says it,
-/// but for a new task or one of the runner's own not taken, which a
-/// reload offers again, and a change that failed, whose entry says what
-/// it said: a reload offers it again.
-fn carried_out(plan: &Plan) -> Base {
-  let change =
-    |source: &Source| plan.changes.iter().find(|c| c.source == *source);
-  let config = config_base(&plan.config);
-  let in_config = config.iter().filter_map(|(source, spec)| {
-    let source = source.clone();
-    match change(&source) {
-      Some(change) if change.failed => Some((source, change.base.clone()?)),
-      Some(change)
-        if matches!(change.kind, ChangeKind::Added | ChangeKind::Written)
-          && !change.apply =>
-      {
-        None
-      }
-      Some(_) | None => Some((source, spec.clone())),
-    }
-  });
-  // Gone from the config, and its task still here.
-  let gone = plan.changes.iter().filter_map(|change| {
-    let failed = change.kind == ChangeKind::Removed && change.failed;
-    Some((
-      change.source.clone(),
-      change.base.clone().filter(|_| failed)?,
-    ))
-  });
-  in_config.chain(gone).collect()
-}
-
-/// Carries a folder's step out; `Err` says why it could not be.
-async fn carry_out(pc: &TaskContext, act: &Act) -> Result<(), String> {
+/// Sends a command that answers with how many it changed.
+async fn ack(
+  pc: &TaskContext,
+  command: impl FnOnce(Option<tokio::sync::oneshot::Sender<usize>>) -> KernelCommand,
+) -> Result<(), String> {
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let id = match act {
-    Act::Command(_) => return Ok(()),
-    Act::AddFolder(path, place, settings) => {
-      let folder = Registration::Folder(FolderDef {
-        id: pc.alloc_id(),
-        space: TaskSpaceId::default_space(),
-        path: path.clone(),
-        place: place.clone(),
-        settings: settings.clone(),
-      });
-      let results = pc.register_tasks(vec![folder]).await;
-      return match results.map(|mut results| results.pop()) {
-        Ok(Some(Ok(()))) => Ok(()),
-        Ok(Some(Err(err))) => Err(format!("{path}/: {err}")),
-        Ok(None) | Err(_) => {
-          Err(format!("{path}/: {}", RegisterError::Changed))
-        }
-      };
-    }
-    Act::DropFolder(id) => {
-      pc.send(KernelCommand::DropFolder(*id, Some(tx)));
-      id
-    }
-    Act::SetFolder(id, settings) => {
-      pc.send(KernelCommand::SetFolder(*id, settings.clone(), Some(tx)));
-      id
-    }
-  };
+  pc.send(command(Some(tx)));
   match rx.await.unwrap_or(0) {
-    0 => Err(format!("folder {}: it is gone", id.0)),
+    0 => Err("it is gone".to_string()),
     _ => Ok(()),
   }
 }
 
-fn describe_failure(command: &Command, err: &CommandError) -> String {
-  let target = match command {
-    Command::Add { target, .. }
-    | Command::Update { target, .. }
-    | Command::Move { target, .. }
-    | Command::Remove { target }
-    | Command::SetOrigin { target, .. } => target.to_string(),
-    _ => String::new(),
-  };
-  format!("{target}: {err}")
-}
-
-/// The config on disk, the tasks, and the base, as they stand together:
-/// what a reload or a write-back is planned against. Nothing changes.
-pub async fn load(
+/// Takes away the task or folder a change says is gone from the config.
+async fn remove(
   pc: &TaskContext,
-  project: &Arc<Project>,
-) -> anyhow::Result<(Arc<Config>, Live, Base)> {
-  let _syncing = project.syncing().await;
-  let (config, live) = tokio::join!(project.load_blocking(), Live::read(pc));
-  Ok((Arc::new(config?), live, project.base()))
+  live: &Live,
+  change: &Change,
+) -> Result<(), String> {
+  match change.path.ends_with('/') {
+    true => match folder_at(&live.folders, &change.path) {
+      Some(folder) => {
+        ack(pc, |ack| KernelCommand::DropFolder(folder.id, ack)).await
+      }
+      None => Ok(()),
+    },
+    false => {
+      let Some(task) = live.by_path().get(change.path.as_str()).copied() else {
+        return Ok(());
+      };
+      let target = Target::Id(task.info.id);
+      let config = Config::make_default();
+      let removed = execute(pc, &config, &Command::Remove { target }).await;
+      removed.map(|_| ()).map_err(|err| err.to_string())
+    }
+  }
 }
 
-/// Loads the config and plans a reload against the runner's tasks.
+/// Adds what an entry of the config says, idle.
+async fn add(
+  pc: &TaskContext,
+  config: &Config,
+  entry: &Entry<'_>,
+  place: Place,
+) -> Result<(), String> {
+  let id = pc.alloc_id();
+  let registration = match entry {
+    Entry::Folder(folder) => Registration::Folder(FolderDef {
+      id,
+      space: TaskSpaceId::default_space(),
+      path: TaskPath::new(&folder.path).map_err(|err| err.to_string())?,
+      place,
+      settings: folder.settings(),
+    }),
+    Entry::Task(cfg) => {
+      let task = config_task_registration(config, cfg, id, false);
+      let mut task = task.map_err(|err| format!("{err:#}"))?;
+      task.def.place = place;
+      Registration::Task(task)
+    }
+  };
+  let results = pc.register_tasks(vec![registration]).await;
+  let result = results.ok().and_then(|mut results| results.pop());
+  let result = result.unwrap_or(Err(RegisterError::Changed));
+  result.map_err(|err| err.to_string())
+}
+
+/// The config tasks here that take their entry as it is now for their
+/// base, each with its path: those whose change is taken, and those with
+/// no change to take, as the entry may be in another file. One changed
+/// since the plan was made is left for the next.
+fn rebases(
+  plan: &Plan,
+  live: &Live,
+  placed: &HashMap<String, String>,
+) -> Vec<(String, Rebase)> {
+  let tasks = live.by_path();
+  let rebase = |cfg: &crate::config::task::ConfigTask| {
+    let origin = cfg.source.clone()?;
+    let task = tasks.get(placed.get(&cfg.path)?.as_str())?;
+    let def = task.def.as_ref()?;
+    let base = cfg.flat(&plan.config.defaults);
+    let take = match plan.change(&cfg.path) {
+      Some(change) => change.apply && !change.adds(),
+      None => {
+        let (is, was) = (Some(&origin), task.origin.as_ref());
+        was.is_some()
+          && (is != was || def.base().as_ref() != &base)
+          && def.base().changed_keys(&base).is_empty()
+      }
+    };
+    let rebase = Rebase {
+      id: task.info.id,
+      origin,
+      base: Arc::new(base),
+    };
+    take.then(|| (cfg.path.clone(), rebase))
+  };
+  plan.config.tasks.iter().filter_map(rebase).collect()
+}
+
+/// Where a new task or folder is listed: right after the nearest entry
+/// before it in the config that is there and beside it. With none, all
+/// that is beside it comes after it.
+fn place_in(config: &Config, there: &HashSet<String>, path: &str) -> Place {
+  let at = |path: &str| TaskPath::new(path.trim_end_matches('/')).ok();
+  let parent = at(path).and_then(|path| path.parent());
+  let base = config_base(config);
+  let before: Vec<&str> = base.paths().take_while(|p| *p != path).collect();
+  let mut beside = before
+    .into_iter()
+    .rev()
+    .filter(|path| there.contains(*path))
+    .filter_map(at)
+    .filter(|path| path.parent() == parent);
+  beside.next().map_or(Place::First, Place::After)
+}
+
+/// Each config task there, and each group the first time one of its tasks
+/// comes, with its place: right after what came before it beside it.
+fn config_order(
+  config: &Config,
+  there: &HashSet<String>,
+) -> Vec<(TaskPath, Place)> {
+  let mut last: HashMap<TaskPath, TaskPath> = HashMap::new();
+  let mut placed: HashSet<TaskPath> = HashSet::new();
+  let mut order = Vec::new();
+  for path in config_base(config).paths().filter(|p| there.contains(*p)) {
+    let path = TaskPath::new(path.trim_end_matches('/')).ok();
+    let mut from_top: Vec<TaskPath> =
+      std::iter::successors(path, TaskPath::parent)
+        .take_while(|path| !path.is_root())
+        .collect();
+    from_top.reverse();
+    for path in from_top {
+      if !placed.insert(path.clone()) {
+        continue;
+      }
+      let parent = path.parent().unwrap_or_else(TaskPath::root);
+      let before = last.insert(parent, path.clone());
+      order.push((path, before.map_or(Place::First, Place::After)));
+    }
+  }
+  order
+}
+
+/// The base a plan carried out leaves: each entry the config has, but for
+/// one not taken in, which a reload offers again. A folder whose change
+/// is not stays as it was.
+fn carried_out(plan: &Plan) -> Base {
+  let config = config_base(&plan.config);
+  let entry = |entry: &BaseEntry| {
+    let path = entry.source.entry_path();
+    let change = plan.change(&path);
+    let Some(change) = change.filter(|c| !c.apply || c.failed) else {
+      return Some(entry.clone());
+    };
+    match change.kind {
+      ChangeKind::Added | ChangeKind::Written => None,
+      _ => Some(BaseEntry {
+        source: entry.source.clone(),
+        spec: entry.spec.and(plan.base.folder(&path).copied()),
+      }),
+    }
+  };
+  config.entries().filter_map(entry).collect()
+}
+
+/// Loads the config and plans a reload against the runner's tasks, all as
+/// they stand together. A config the runner would not start with is
+/// refused.
 pub async fn plan_reload(
   pc: &TaskContext,
   project: &Arc<Project>,
 ) -> anyhow::Result<Plan> {
-  let (config, live, base) = load(pc, project).await?;
-  Ok(plan(config, &base, &live))
+  let _syncing = project.syncing().await;
+  let (config, live) = tokio::join!(project.load_blocking(), Live::read(pc));
+  let config = config?;
+  check_deps(&config)?;
+  Ok(plan(Arc::new(config), &project.base(), &live))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::config::task::TaskConfig;
-  use crate::test_util::{live_with, source, spec};
-
-  fn commands(plan: &Plan, live: &Live) -> Vec<Command> {
-    steps(plan, live)
-      .into_iter()
-      .filter_map(|step| match step.act {
-        Act::Command(command) => Some(command),
-        _ => None,
-      })
-      .collect()
-  }
-
-  /// Each command as `verb target`, in order.
-  fn verbs(plan: &Plan, live: &Live) -> Vec<String> {
-    commands(plan, live)
-      .iter()
-      .filter_map(|command| {
-        let (verb, target) = match command {
-          Command::Add { target, .. } => ("add", target),
-          Command::Update { target, .. } => ("update", target),
-          Command::Move { target, .. } => ("move", target),
-          Command::Remove { target } => ("remove", target),
-          _ => return None,
-        };
-        Some(format!("{verb} {target}"))
-      })
-      .collect()
-  }
+  use crate::command::execute;
+  use crate::config::folder::FolderConfig;
+  use crate::kernel::kernel::Kernel;
+  use crate::kernel::kernel_message::FolderSettings;
+  use crate::spec::FolderSpec;
+  use crate::tasks_diff::tasks_diff;
+  use crate::test_util::{config_task, live_with, source, spec};
 
   fn config(tasks: &[(&str, &str)]) -> Arc<Config> {
     let mut config = Config::make_default();
-    config.tasks = tasks
-      .iter()
-      .map(|(path, yaml)| {
-        let mut cfg: TaskConfig =
-          spec(yaml).parse(path, std::path::Path::new("/p")).unwrap();
-        cfg.source = Some(source(path));
-        cfg
-      })
-      .collect();
+    let tasks = tasks.iter().map(|(path, yaml)| config_task(path, yaml));
+    config.tasks = tasks.collect();
     Arc::new(config)
   }
 
-  /// The base: each entry, by key, with what it said.
-  fn base(entries: &[(&str, &str)]) -> Base {
-    entries
-      .iter()
-      .map(|(key, yaml)| (source(key), spec(yaml)))
-      .collect()
-  }
-
-  /// A task at `path`, from the config entry `from` or the runner's own.
-  fn task(
-    id: usize,
-    path: &str,
-    here: &str,
-    from: Option<&str>,
-  ) -> TaskDescription {
-    crate::test_util::task(id, path, spec(here), from.map(source))
-  }
-
-  /// What `reload` replies: the plan as the user sees it, and nothing of
-  /// what carrying it out takes.
-  #[test]
-  fn a_reload_result_has_its_shape() {
-    let text = concat!(
-      r#"{"plan":{"changes":[{"kind":"changed","path":"api","#,
-      r#""fields":[{"key":"cmd","base":["api"],"here":["api"],"#,
-      r#""config":["api","--v2"],"conflict":false,"take":true}],"#,
-      r#""apply":true},{"kind":"removed-here","#,
-      r#""path":"gone","apply":false,"reason":"removed-here"},"#,
-      r#"{"kind":"added","path":"new","apply":false,"#,
-      r#""reason":{"in-the-way":"mine"}}],"#,
-      r#""order":{"apply":true,"conflict":false},"#,
-      r#""edited_here":["web"]},"applied":false,"errors":[]}"#
-    );
-    let result: ReloadResult = serde_json::from_str(text).unwrap();
-    assert_eq!(serde_json::to_string(&result).unwrap(), text);
-  }
-  #[test]
-  fn takes_what_changed_in_the_config_only() {
-    let base = base(&[
-      ("api", "{cmd: [api]}"),
-      ("db", "{cmd: [pg]}"),
-      ("old", "{cmd: [old]}"),
-      ("gone", "{cmd: [gone]}"),
-    ]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api], cwd: /here}", Some("api")),
-      task(2, "db", "{cmd: [pg], env: {A: '1'}}", Some("db")),
-      task(3, "old", "{cmd: [old]}", Some("old")),
-      task(4, "mine", "{cmd: [mine]}", None),
-    ]);
-    let config = config(&[
-      ("api", "{cmd: [api, --v2]}"),
-      ("db", "{cmd: [pg], env: {A: '2'}}"),
-      ("new", "{cmd: [new]}"),
-      ("gone", "{cmd: [gone]}"),
-    ]);
-    let plan = plan(config, &base, &live);
-    let summary: Vec<(ChangeKind, &str, bool)> = plan
-      .changes
-      .iter()
-      .map(|c| (c.kind, c.path.as_str(), c.apply))
-      .collect();
-    assert_eq!(
-      summary,
-      [
-        (ChangeKind::Changed, "api", true),
-        (ChangeKind::Changed, "db", false),
-        (ChangeKind::Added, "new", true),
-        (ChangeKind::RemovedHere, "gone", false),
-        (ChangeKind::Removed, "old", true),
-      ]
-    );
-    let api = &plan.changes[0];
-    assert_eq!(api.fields.len(), 1, "{:?}", api.fields);
-    assert_eq!(api.fields[0].key, "cmd");
-    let db = &plan.changes[1];
-    assert!(db.fields[0].conflict);
-    assert_eq!(plan.edited_here, ["api"]);
-
-    let commands = commands(&plan, &live);
-    let update = commands
-      .iter()
-      .find_map(|c| match c {
-        Command::Update { target, spec, .. } => Some((target, spec)),
-        _ => None,
-      })
-      .unwrap();
-    assert_eq!(update.0.to_string(), "api");
-    // The config's cmd, and the cwd set here.
-    assert_eq!(*update.1, spec("{cmd: [api, --v2], cwd: /here}"));
-    assert!(commands.iter().any(|c| matches!(
-      c,
-      Command::Remove {
-        target: Target::Id(TaskId(3))
-      }
-    )));
-    assert!(commands.iter().any(|c| matches!(
-      c,
-      Command::Add { target, start: false, .. } if target.to_string() == "new"
-    )));
-    assert!(
-      !commands
-        .iter()
-        .any(|c| matches!(c, Command::Add { target, .. } if target.to_string() == "gone"))
-    );
-  }
-
-  /// What the config says as a task has it is no change: written back,
-  /// by hand or by an agent, under the task's key, or at its path under
-  /// another, which the task takes as its own. A task of the runner's own
-  /// written in as it is becomes a config task when taken.
-  /// Choices made on a plan answered over the wire carry over to the
-  /// plan made again: each change by kind and path, each field by key;
-  /// a change the chosen plan did not list is left.
-  #[test]
-  fn a_plan_takes_the_choices_of_one_answered_before() {
-    let base = base(&[("api", "{cmd: [api]}"), ("db", "{cmd: [pg]}")]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api]}", Some("api")),
-      task(2, "db", "{cmd: [pg]}", Some("db")),
-    ]);
-    let config = config(&[
-      ("api", "{cmd: [api, --v2], cwd: /srv}"),
-      ("db", "{cmd: [pg]}"),
-      ("new", "{cmd: [new]}"),
-    ]);
-    let answered = plan(config.clone(), &base, &live);
-    let mut chosen: Plan =
-      serde_json::from_value(serde_json::to_value(&answered).unwrap()).unwrap();
-    chosen.changes.retain(|change| change.path == "api");
-    let api = &mut chosen.changes[0];
-    api.fields.retain(|field| field.key == "cwd");
-    api.fields[0].take = false;
-
-    let mut again = plan(config, &base, &live);
-    again.take_choices(&chosen);
-    let taken: Vec<(&str, bool, Vec<(&str, bool)>)> = again
-      .changes
-      .iter()
-      .map(|change| {
-        let fields = change
-          .fields
-          .iter()
-          .map(|field| (field.key.as_str(), field.take))
-          .collect();
-        (change.path.as_str(), change.apply, fields)
-      })
-      .collect();
-    assert_eq!(
-      taken,
-      [
-        ("api", false, vec![("cmd", false), ("cwd", false)]),
-        ("new", false, vec![]),
-      ]
-    );
-  }
-
-  #[test]
-  fn what_the_config_says_as_here_is_no_change() {
-    let base = base(&[("api", "{cmd: [api]}"), ("web", "{cmd: [old]}")]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api, --v2]}", Some("api")),
-      task(2, "web", "{cmd: [web]}", Some("web")),
-      task(3, "build", "{cmd: [make]}", None),
-      task(4, "mine", "{cmd: [mine]}", None),
-    ]);
-    let mut config = config(&[
-      ("api", "{cmd: [api, --v2]}"),
-      ("site", "{cmd: [web]}"),
-      ("build", "{cmd: [make]}"),
-      ("mine", "{cmd: [other]}"),
-    ]);
-    // `web` written back under another key, at the same path.
-    let site = &mut Arc::get_mut(&mut config).unwrap().tasks[1];
-    site.path = "web".into();
-    let plan = plan(config, &base, &live);
-    let changes: Vec<(ChangeKind, &str)> = plan
-      .changes
-      .iter()
-      .map(|c| (c.kind, c.path.as_str()))
-      .collect();
-    assert_eq!(
-      changes,
-      [(ChangeKind::Written, "build"), (ChangeKind::Added, "mine")]
-    );
-    assert_eq!(
-      plan.changes[1].reason,
-      Some(Reason::InTheWay("mine".into()))
-    );
-    let adopted: Vec<(usize, &str)> = plan
-      .adopt
-      .iter()
-      .map(|(id, s)| (id.0, s.key.as_str()))
-      .collect();
-    assert_eq!(adopted, [(2, "site")]);
-    assert_eq!(
-      verbs_and_origins(&plan, &live),
-      ["origin {id: 2} site", "origin {id: 3} build"]
-    );
-  }
-
-  fn verbs_and_origins(plan: &Plan, live: &Live) -> Vec<String> {
-    commands(plan, live)
-      .iter()
-      .filter_map(|command| match command {
-        Command::SetOrigin { target, origin } => Some(format!(
-          "origin {target} {}",
-          origin.as_ref().map_or("none", |o| o.key.as_str())
-        )),
-        _ => None,
-      })
-      .collect()
-  }
-
-  /// A task the config now has a dep on is there before the task that
-  /// needs it is changed or added.
-  #[test]
-  fn new_deps_are_there_first() {
-    let base = base(&[("api", "{cmd: [api]}"), ("old", "{cmd: [old]}")]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api]}", Some("api")),
-      task(2, "old", "{cmd: [old]}", Some("old")),
-    ]);
-    let config = config(&[
-      ("web", "{cmd: [web], deps: [worker]}"),
-      ("api", "{cmd: [api], deps: [cache]}"),
-      ("worker", "{cmd: [worker]}"),
-      ("cache", "{cmd: [cache]}"),
-    ]);
-    let plan = plan(config, &base, &live);
-    assert_eq!(
-      verbs(&plan, &live),
-      [
-        "remove {id: 2}",
-        "add worker",
-        "add cache",
-        "add web",
-        "update api"
-      ]
-    );
-  }
-
-  /// A dep the config names on a task moved here is on where it is now,
-  /// as a move here renames the deps on it.
-  #[test]
-  fn deps_on_a_task_moved_here_follow_it() {
-    let base = base(&[("db", "{cmd: [db]}"), ("web", "{cmd: [web]}")]);
-    let live = live_with([
-      task(1, "infra/db", "{cmd: [db]}", Some("db")),
-      task(2, "web", "{cmd: [web]}", Some("web")),
-    ]);
-    let config = config(&[
-      ("db", "{cmd: [db]}"),
-      ("web", "{cmd: [web], deps: [db]}"),
-      ("api", "{cmd: [api], deps: [db]}"),
-    ]);
-    let plan = plan(config, &base, &live);
-    let deps: Vec<_> = commands(&plan, &live)
-      .into_iter()
-      .filter_map(|command| match command {
-        Command::Add { spec, .. } | Command::Update { spec, .. } => {
-          Some(spec.deps())
-        }
-        _ => None,
-      })
-      .collect();
-    assert_eq!(deps, [["infra/db"], ["infra/db"]]);
-  }
-
-  /// A change that keeps deps from here keeps them as the removals and
-  /// moves before it left them: none on a task the reload removes.
-  #[test]
-  fn an_update_keeps_deps_as_the_removals_left_them() {
-    let base = base(&[
-      ("api", "{cmd: [api], deps: [cache, db]}"),
-      ("cache", "{cmd: [cache]}"),
-      ("db", "{cmd: [db]}"),
-    ]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api], deps: [cache, db, x]}", Some("api")),
-      task(2, "cache", "{cmd: [cache]}", Some("cache")),
-      task(3, "db", "{cmd: [db]}", Some("db")),
-    ]);
-    let config = config(&[
-      ("api", "{cmd: [api], deps: [db], env: {A: '1'}}"),
-      ("db", "{cmd: [db]}"),
-    ]);
-    let plan = plan(config, &base, &live);
-    let commands = commands(&plan, &live);
-    let Some(Command::Update { spec, was, .. }) = commands
-      .iter()
-      .find(|command| matches!(command, Command::Update { .. }))
-    else {
-      panic!("{:?}", verbs(&plan, &live));
-    };
-    assert_eq!(spec.deps(), ["db", "x"]);
-    assert_eq!(spec.value_at("env.A"), Some(&"1".into()));
-    // What the kernel has once `cache` is gone.
-    assert_eq!(
-      was.as_ref().map(TaskSpec::deps),
-      Some(vec!["db".into(), "x".into()])
-    );
-  }
-
-  /// The fields taken go onto what the task has when the reload is
-  /// carried out: a change made here since the plan stays.
-  #[test]
-  fn a_change_made_here_after_the_plan_stays() {
-    let base = base(&[("api", "{cmd: [api]}")]);
-    let at_plan = live_with([task(1, "api", "{cmd: [api]}", Some("api"))]);
-    let config = config(&[("api", "{cmd: [api, --v2]}")]);
-    let plan = plan(config, &base, &at_plan);
-    let now =
-      live_with([task(1, "api/v1", "{cmd: [api], cwd: /now}", Some("api"))]);
-    let commands = commands(&plan, &now);
-    let Some(Command::Update {
-      target,
-      spec: updated,
-      was,
-      ..
-    }) = commands
-      .iter()
-      .find(|command| matches!(command, Command::Update { .. }))
-    else {
-      panic!("{:?}", verbs(&plan, &now));
-    };
-    assert_eq!(target.to_string(), "api/v1");
-    assert_eq!(*updated, spec("{cmd: [api, --v2], cwd: /now}"));
-    assert_eq!(was.as_ref(), Some(&now.tasks[0].spec.clone().unwrap()));
-  }
-
-  /// A new entry where a task gone from the config is, here a group by
-  /// its name, comes in once that task is removed.
-  #[test]
-  fn a_task_gone_from_the_config_is_not_in_the_way() {
-    let base = base(&[("web", "{cmd: [web]}")]);
-    let live = live_with([task(1, "web", "{cmd: [web]}", Some("web"))]);
-    let config = config(&[("web/api", "{cmd: [api]}")]);
-    let plan = plan(config, &base, &live);
-    assert!(
-      plan.changes.iter().all(|c| c.apply && c.reason.is_none()),
-      "{:?}",
-      plan.changes
-    );
-    assert_eq!(verbs(&plan, &live), ["remove {id: 1}", "add web/api"]);
-
-    // Kept, it is in the way again; taken again, it is not.
-    let mut plan = plan;
-    let removal = |plan: &Plan| {
-      plan
-        .changes
-        .iter()
-        .position(|c| c.kind == ChangeKind::Removed)
-        .unwrap()
-    };
-    let added = |plan: &Plan| {
-      let change = plan.changes.iter().find(|c| c.kind == ChangeKind::Added);
-      let change = change.unwrap();
-      (change.apply, change.reason.clone())
-    };
-    plan.set_apply(removal(&plan), false);
-    assert_eq!(added(&plan), (false, Some(Reason::InTheWay("web".into()))));
-    plan.set_apply(removal(&plan), true);
-    assert_eq!(added(&plan), (true, None));
-    // Left by hand, it stays left.
-    let new = plan
-      .changes
-      .iter()
-      .position(|c| c.kind == ChangeKind::Added);
-    plan.set_apply(new.unwrap(), false);
-    plan.set_apply(removal(&plan), false);
-    plan.set_apply(removal(&plan), true);
-    assert_eq!(added(&plan), (false, None));
-    plan.set_apply(new.unwrap(), true);
-
-    // All left, the removal with them; all taken, the new task too.
-    plan.toggle_all();
-    assert_eq!(added(&plan), (false, Some(Reason::InTheWay("web".into()))));
-    plan.toggle_all();
-    assert_eq!(added(&plan), (true, None));
-  }
-
-  /// Taking all leaves a new task that a task here stays in the way of.
-  #[test]
-  fn taking_all_leaves_what_is_in_the_way() {
-    let live = live_with([
-      task(1, "api", "{cmd: [api]}", Some("api")),
-      task(2, "new", "{cmd: [mine]}", None),
-    ]);
-    let config =
-      config(&[("api", "{cmd: [api, --v2]}"), ("new", "{cmd: [new]}")]);
-    let mut plan = plan(config, &base(&[("api", "{cmd: [api]}")]), &live);
-    let taken = |plan: &Plan| -> Vec<bool> {
-      plan.changes.iter().map(|c| c.apply).collect()
-    };
-    assert_eq!(taken(&plan), [true, false]);
-    plan.toggle_all();
-    assert_eq!(taken(&plan), [false, false]);
-    plan.toggle_all();
-    assert_eq!(taken(&plan), [true, false]);
-    assert_eq!(plan.changes[1].reason, Some(Reason::InTheWay("new".into())));
-  }
-
-  /// An entry at a task's path under a new key, or in another file, is
-  /// that task's: changed, not removed and added again.
-  #[test]
-  fn an_entry_under_a_new_key_is_the_same_task() {
-    let base = base(&[("old", "{cmd: [web]}")]);
-    let live = live_with([task(1, "web", "{cmd: [web]}", Some("old"))]);
-    let mut config = config(&[("web", "{cmd: [web, --v2]}")]);
-    let entry = &mut Arc::get_mut(&mut config).unwrap().tasks[0];
-    entry.source = Some(Source {
-      file: "web/tasks.yaml".into(),
-      key: "web".into(),
-      mount: String::new(),
-    });
-    let plan = plan(config, &base, &live);
-    let summary: Vec<(ChangeKind, &str)> = plan
-      .changes
-      .iter()
-      .map(|c| (c.kind, c.path.as_str()))
-      .collect();
-    assert_eq!(summary, [(ChangeKind::Changed, "web")]);
-    assert_eq!(plan.adopt[0].1.file, "web/tasks.yaml");
-  }
-
-  /// New tasks are listed where the config has them, though one is
-  /// added after a task it needs.
-  #[tokio::test]
-  async fn new_tasks_are_listed_in_the_config_order() {
-    let kernel = crate::kernel::kernel::Kernel::new();
-    let pc = kernel.context();
-    let handle = tokio::spawn(kernel.run());
-    let project = Project::new(Arc::new(Config::make_default()));
-    let config = config(&[
-      ("web", "{cmd: [web], deps: [worker]}"),
-      ("worker", "{cmd: [worker]}"),
-    ]);
-    let mut plan = plan(config, &project.base(), &Live::read(&pc).await);
-    assert!(apply(&pc, &project, &mut plan).await.is_empty());
-    let listed: Vec<String> = describe(&pc)
-      .await
-      .iter()
-      .filter_map(|task| Some(task.info.path.as_ref()?.to_string()))
-      .collect();
-    assert_eq!(listed, ["web", "worker"]);
-    pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
-    handle.await.unwrap();
-  }
-
-  /// A new task not added, left out or failing, is offered again: its
-  /// entry stays out of the base, so it is still new.
-  #[tokio::test]
-  async fn a_new_task_not_added_is_offered_again() {
-    let kernel = crate::kernel::kernel::Kernel::new();
-    let pc = kernel.context();
-    let handle = tokio::spawn(kernel.run());
-    let in_the_way = Command::Add {
-      target: Target::glob("new"),
-      spec: spec("{cmd: [sleep, '60']}"),
-      place: Default::default(),
-      start: false,
-      defaults: true,
-      origin: None,
-    };
-    let none = Config::make_default();
-    execute(&pc, &none, &in_the_way).await.unwrap();
-    let project = Project::new(Arc::new(none));
-    let config = config(&[("new", "{cmd: [new]}")]);
-    let mut plan = plan(config, &project.base(), &Live::read(&pc).await);
-    assert_eq!(plan.changes[0].reason, Some(Reason::InTheWay("new".into())));
-    assert!(apply(&pc, &project, &mut plan).await.is_empty());
-    assert_eq!(project.base(), Base::default());
-    plan.changes[0].set_apply(true);
-    let errors = apply(&pc, &project, &mut plan).await;
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(plan.changes[0].failed);
-    assert_eq!(project.base(), Base::default());
-    pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
-    handle.await.unwrap();
-  }
-
-  /// A task whose change fails keeps its entry in the base as it was:
-  /// the change is offered again, and removed here later, it is removed
-  /// here, not new again. A plan carried out again, as by two reloads at
-  /// once, adds nothing twice.
-  #[tokio::test]
-  async fn a_task_here_keeps_its_entry_whatever_fails() {
-    let kernel = crate::kernel::kernel::Kernel::new();
-    let pc = kernel.context();
-    let handle = tokio::spawn(kernel.run());
-    let project = Project::new(Arc::new(Config::make_default()));
-    let v1 = config(&[("api", "{cmd: [api]}")]);
-    let mut first = plan(v1, &project.base(), &Live::read(&pc).await);
-    let mut again = first.clone();
-    assert!(apply(&pc, &project, &mut first).await.is_empty());
-    assert!(apply(&pc, &project, &mut again).await.is_empty());
-    assert_eq!(describe(&pc).await.len(), 1);
-
-    // A dep on what is not there: the update is refused.
-    let v2 = config(&[("api", "{cmd: [api], deps: [ghost]}")]);
-    let mut second = plan(v2, &project.base(), &Live::read(&pc).await);
-    let errors = apply(&pc, &project, &mut second).await;
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    // What it said before: the change is offered again.
-    assert_eq!(project.base(), base(&[("api", "{cmd: [api]}")]));
-    pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
-    handle.await.unwrap();
-  }
-
-  /// A reload carried out records the config in the base, but a new task
-  /// left out stays new, and an entry whose change failed says what it
-  /// said: each is offered again.
-  #[test]
-  fn what_a_reload_leaves_in_the_base() {
-    let base = base(&[
-      ("api", "{cmd: [api]}"),
-      ("gone", "{cmd: [gone]}"),
-      ("old", "{cmd: [old]}"),
-    ]);
-    let live = live_with([
-      task(1, "api", "{cmd: [api]}", Some("api")),
-      task(2, "old", "{cmd: [old]}", Some("old")),
-    ]);
-    let config = config(&[
-      ("api", "{cmd: [api, --v2]}"),
-      ("gone", "{cmd: [gone]}"),
-      ("new", "{cmd: [new]}"),
-      ("skip", "{cmd: [skip]}"),
-    ]);
-    let mut plan = plan(config, &base, &live);
-    let at = |plan: &Plan, path: &str| {
-      plan.changes.iter().position(|c| c.path == path).unwrap()
-    };
-    let skip = at(&plan, "skip");
-    plan.set_apply(skip, false);
-    let gone = at(&plan, "gone");
-    plan.set_apply(gone, true);
-    for path in ["api", "gone", "old"] {
-      let change = at(&plan, path);
-      plan.changes[change].failed = true;
-    }
-    let left = carried_out(&plan);
-    let entries: Vec<(&str, Option<Vec<String>>)> = left
-      .sources()
-      .map(|s| (s.key.as_str(), left.get(s).and_then(TaskSpec::argv)))
-      .collect();
-    let argv = |arg: &str| Some(vec![arg.to_string()]);
-    assert_eq!(
-      entries,
-      [
-        ("api", argv("api")),
-        ("gone", argv("gone")),
-        ("new", argv("new")),
-        ("old", argv("old")),
-      ]
-    );
-  }
-
-  #[test]
-  fn order_follows_the_config_when_only_it_changed() {
-    let base = base(&[("a", "{cmd: [a]}"), ("b", "{cmd: [b]}")]);
-    let live = live_with([
-      task(1, "a", "{cmd: [a]}", Some("a")),
-      task(2, "b", "{cmd: [b]}", Some("b")),
-    ]);
-    let config = config(&[("b", "{cmd: [b]}"), ("a", "{cmd: [a]}")]);
-    let mut plan = plan(config, &base, &live);
-    assert!(plan.order.as_ref().is_some_and(|o| o.apply));
-    assert!(plan.adopt.is_empty(), "{:?}", plan.adopt);
-    // Leaving all leaves the order too.
-    plan.toggle_all();
-    assert!(plan.order.as_ref().is_some_and(|o| !o.apply));
-    plan.toggle_all();
-    let moves: Vec<String> = commands(&plan, &live)
-      .into_iter()
-      .filter_map(|c| match c {
-        Command::Move { target, place, .. } => {
-          Some(format!("{target} {place:?}"))
-        }
-        _ => None,
-      })
-      .collect();
-    assert_eq!(moves, ["b First", "a After(TaskPath(\"b\"))"]);
-  }
-
-  /// A config with these folder entries, `(key, collapsed, at)`, beside
+  /// The config with these folder entries, `(path, collapsed, at)`, beside
   /// its tasks.
   fn with_folders(
     mut config: Arc<Config>,
     folders: &[(&str, bool, usize)],
   ) -> Arc<Config> {
-    Arc::get_mut(&mut config).unwrap().folders = folders
-      .iter()
-      .map(|(key, collapsed, at)| crate::config::folder::FolderConfig {
-        path: key.trim_end_matches('/').to_string(),
-        collapsed: *collapsed,
-        source: Some(source(key)),
-        at: *at,
-      })
-      .collect();
+    let entry = |(path, collapsed, at): &(&str, bool, usize)| FolderConfig {
+      path: path.to_string(),
+      collapsed: *collapsed,
+      source: Some(source(&format!("{path}/"))),
+      at: *at,
+    };
+    Arc::get_mut(&mut config).unwrap().folders =
+      folders.iter().map(entry).collect();
     config
   }
 
-  fn folder_here(
+  /// A base of these entries, a folder's path ending in `/`.
+  fn base(paths: &[&str]) -> Base {
+    let entry = |path: &&str| BaseEntry {
+      source: source(path),
+      spec: path.ends_with('/').then(FolderSpec::default),
+    };
+    paths.iter().map(entry).collect()
+  }
+
+  /// A task at `path`, from the config or the runner's own.
+  fn task(
+    id: usize,
+    path: &str,
+    has: &str,
+    from_config: bool,
+  ) -> TaskDescription {
+    let origin = from_config.then(|| source(path));
+    crate::test_util::task(id, path, spec(has), origin)
+  }
+
+  fn folder(
     id: usize,
     path: &str,
     collapsed: bool,
-    from: Option<&str>,
+    from_config: bool,
   ) -> FolderInfo {
     FolderInfo {
       id: TaskId(id),
@@ -1917,77 +921,651 @@ mod tests {
       after: None,
       settings: FolderSettings {
         collapsed,
-        origin: from.map(source),
+        origin: from_config.then(|| source(&format!("{path}/"))),
       },
     }
   }
 
-  /// What the steps do to the folders, in order.
-  fn folder_steps(plan: &Plan, live: &Live) -> Vec<String> {
-    let origin = |s: &FolderSettings| {
-      s.origin
-        .as_ref()
-        .map_or("own".to_string(), |o| o.key.clone())
-    };
-    steps(plan, live)
-      .into_iter()
-      .filter_map(|step| match step.act {
-        Act::Command(_) => None,
-        Act::AddFolder(path, place, s) => Some(format!(
-          "add {path}/ {place:?} {} {}",
-          s.collapsed,
-          origin(&s)
-        )),
-        Act::DropFolder(id) => Some(format!("drop {}", id.0)),
-        Act::SetFolder(id, s) => {
-          Some(format!("set {} {} {}", id.0, s.collapsed, origin(&s)))
-        }
-      })
+  fn summary(plan: &Plan) -> Vec<(ChangeKind, &str, bool)> {
+    let changes = plan.changes.iter();
+    changes
+      .map(|c| (c.kind, c.path.as_str(), c.apply))
       .collect()
   }
 
-  /// A folder entry comes, goes, and changes as a task's does; one that
-  /// goes takes only the folder away.
+  /// A runner with the config's tasks, all idle.
+  struct Rig {
+    pc: TaskContext,
+    project: Arc<Project>,
+    handle: tokio::task::JoinHandle<()>,
+  }
+
+  impl Rig {
+    async fn new(config: Arc<Config>) -> Rig {
+      let kernel = Kernel::new();
+      let pc = kernel.context();
+      let handle = tokio::spawn(async move {
+        kernel.run().await;
+      });
+      crate::task::config_tasks::register_idle_config_tasks(&config, &pc)
+        .await
+        .unwrap();
+      let project = Project::new(config);
+      Rig {
+        pc,
+        project,
+        handle,
+      }
+    }
+
+    async fn plan(&self, config: &Arc<Config>) -> Plan {
+      let live = Live::read(&self.pc).await;
+      plan(config.clone(), &self.project.base(), &live)
+    }
+
+    async fn apply(&self, plan: &mut Plan) -> Vec<String> {
+      apply(&self.pc, &self.project, plan).await
+    }
+
+    /// Reloads with the default choices.
+    async fn reload(&self, config: &Arc<Config>) {
+      let mut plan = self.plan(config).await;
+      let errors = self.apply(&mut plan).await;
+      assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    async fn run(&self, command: Command) {
+      execute(&self.pc, &self.project.config(), &command)
+        .await
+        .unwrap();
+    }
+
+    /// Sets these keys on a task.
+    async fn set(&self, path: &str, here: &str) {
+      let update = Command::Update {
+        target: Target::glob(path),
+        changes: spec(here),
+        was: None,
+        restart: false,
+      };
+      self.run(update).await;
+    }
+
+    async fn task(&self, path: &str) -> TaskDescription {
+      let live = Live::read(&self.pc).await;
+      live.by_path()[path].clone()
+    }
+
+    /// What a task has set here, and what it has in all.
+    async fn layers(
+      &self,
+      path: &str,
+    ) -> (crate::spec::TaskEntryYaml, crate::spec::TaskEntryYaml) {
+      let def = self.task(path).await.def.unwrap();
+      (def.here().changes(), def.flat().entry())
+    }
+
+    async fn paths(&self) -> Vec<String> {
+      Live::read(&self.pc).await.paths()
+    }
+
+    async fn quit(self) {
+      self.pc.send(KernelCommand::Quit);
+      self.handle.await.unwrap();
+    }
+  }
+
+  /// What `reload` replies: the plan as the user sees it, and nothing of
+  /// what carrying it out takes.
+  #[test]
+  fn a_reload_result_has_its_shape() {
+    let text = concat!(
+      r#"{"plan":{"changes":[{"kind":"changed","path":"api","#,
+      r#""fields":[{"key":"cmd","was":["api"],"config":["api","--v2"]},"#,
+      r#"{"key":"cwd","was":null,"config":"/srv","kept":true}],"#,
+      r#""apply":true},{"kind":"removed-here","#,
+      r#""path":"gone","apply":false,"reason":"removed-here"},"#,
+      r#"{"kind":"added","path":"new","apply":false,"#,
+      r#""reason":{"in-the-way":"mine"}}],"#,
+      r#""order":{"apply":true,"conflict":false}},"#,
+      r#""applied":false,"errors":[]}"#
+    );
+    let result: ReloadResult = serde_json::from_str(text).unwrap();
+    assert_eq!(serde_json::to_string(&result).unwrap(), text);
+  }
+
+  #[tokio::test]
+  async fn takes_what_the_config_changed_and_keeps_what_is_set_here() {
+    let rig = Rig::new(config(&[
+      ("api", "{cmd: [api]}"),
+      ("db", "{cmd: [pg]}"),
+      ("old", "{cmd: [old]}"),
+      ("gone", "{cmd: [gone]}"),
+      ("same", "{cmd: [same]}"),
+      ("kept", "{cmd: [kept]}"),
+    ]))
+    .await;
+    rig.set("api", "{cwd: /here}").await;
+    rig.set("db", "{env: {A: '1'}}").await;
+    rig.set("same", "{label: S}").await;
+    rig.set("kept", "{label: K}").await;
+    rig
+      .run(Command::Remove {
+        target: Target::glob("gone"),
+      })
+      .await;
+    let next = config(&[
+      ("api", "{cmd: [api, --v2]}"),
+      ("db", "{cmd: [pg], env: {A: '2'}}"),
+      ("new", "{cmd: [new]}"),
+      ("gone", "{cmd: [gone]}"),
+      ("same", "{cmd: [same]}"),
+    ]);
+    let mut plan = rig.plan(&next).await;
+    assert_eq!(
+      summary(&plan),
+      [
+        (ChangeKind::Changed, "api", true),
+        (ChangeKind::Changed, "db", true),
+        (ChangeKind::Added, "new", true),
+        (ChangeKind::RemovedHere, "gone", false),
+        (ChangeKind::Removed, "old", true),
+        (ChangeKind::Removed, "kept", false),
+      ]
+    );
+    let fields = |i: usize| -> Vec<(&str, bool)> {
+      let fields = plan.changes[i].fields.iter();
+      fields.map(|f| (f.key.as_str(), f.kept)).collect()
+    };
+    assert_eq!(fields(0), [("cmd", false)]);
+    assert_eq!(fields(1), [("env.A", true)]);
+    assert_eq!(plan.changes[5].reason, Some(Reason::ChangedHere));
+
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(
+      rig.layers("api").await,
+      (spec("{cwd: /here}"), spec("{cmd: [api, --v2], cwd: /here}"))
+    );
+    assert_eq!(
+      rig.layers("db").await,
+      (spec("{env: {A: '1'}}"), spec("{cmd: [pg], env: {A: '1'}}"))
+    );
+    let mut paths = rig.paths().await;
+    paths.sort();
+    assert_eq!(paths, ["api", "db", "kept", "new", "same"]);
+    // What was not taken is offered again, and nothing else.
+    let again = rig.plan(&next).await;
+    assert_eq!(
+      summary(&again),
+      [
+        (ChangeKind::RemovedHere, "gone", false),
+        (ChangeKind::Removed, "kept", false),
+      ]
+    );
+    rig.quit().await;
+  }
+
+  /// A change left leaves the task as it is, whole, and is offered by the
+  /// next reload.
+  #[tokio::test]
+  async fn a_change_left_changes_nothing() {
+    let rig = Rig::new(config(&[("api", "{cmd: [api], cwd: /a}")])).await;
+    let next = config(&[("api", "{cmd: [v2], cwd: /b}")]);
+    let before = rig.task("api").await.def;
+    let mut plan = rig.plan(&next).await;
+    plan.set_apply(0, false);
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(rig.task("api").await.def, before);
+    let again = rig.plan(&next).await;
+    assert_eq!(summary(&again), [(ChangeKind::Changed, "api", true)]);
+    assert_eq!(again.changes[0].fields.len(), 2);
+    rig.quit().await;
+  }
+
+  /// Choices made on a plan answered over the wire carry over to the
+  /// plan made again, by kind and path; a change it did not list is left.
+  #[test]
+  fn a_plan_takes_the_choices_of_one_answered_before() {
+    let live = live_with([
+      task(1, "api", "{cmd: [api]}", true),
+      task(2, "db", "{cmd: [pg]}", true),
+    ]);
+    let config = config(&[
+      ("api", "{cmd: [api, --v2]}"),
+      ("db", "{cmd: [pg, --v2]}"),
+      ("new", "{cmd: [new]}"),
+    ]);
+    let base = base(&["api", "db"]);
+    let answered = plan(config.clone(), &base, &live);
+    let mut chosen: Plan =
+      serde_json::from_value(serde_json::to_value(&answered).unwrap()).unwrap();
+    chosen.changes[1].apply = false;
+    chosen.changes.pop();
+    let mut again = plan(config, &base, &live);
+    again.take_choices(&chosen);
+    let taken: Vec<bool> = again.changes.iter().map(|c| c.apply).collect();
+    assert_eq!(taken, [true, false, false]);
+  }
+
+  /// A task of the runner's own becomes the config's once that has an
+  /// entry at its path: with nothing set here if the entry says the same,
+  /// and with what it has otherwise kept if not.
+  #[tokio::test]
+  async fn a_task_added_here_is_the_configs_once_written() {
+    let rig = Rig::new(config(&[])).await;
+    for (path, has) in [
+      ("build", "{cmd: [make], label: B}"),
+      ("mine", "{cmd: [mine]}"),
+    ] {
+      let add = Command::Add {
+        target: Target::glob(path),
+        spec: spec(has),
+        place: Default::default(),
+        start: false,
+      };
+      rig.run(add).await;
+    }
+    let next = config(&[
+      ("build", "{cmd: [make], label: B}"),
+      ("mine", "{cmd: [other], cwd: /srv}"),
+    ]);
+    let mut plan = rig.plan(&next).await;
+    assert_eq!(
+      summary(&plan),
+      [
+        (ChangeKind::Written, "build", true),
+        (ChangeKind::Written, "mine", true),
+      ]
+    );
+    assert!(plan.changes[0].fields.is_empty());
+    let fields: Vec<(&str, bool)> = plan.changes[1]
+      .fields
+      .iter()
+      .map(|f| (f.key.as_str(), f.kept))
+      .collect();
+    assert_eq!(fields, [("cmd", true)]);
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(rig.task("build").await.origin, Some(source("build")));
+    assert!(rig.task("build").await.changed_here().is_empty());
+    assert_eq!(
+      rig.layers("mine").await,
+      (spec("{cmd: [mine]}"), spec("{cmd: [mine], cwd: /srv}"))
+    );
+    assert_eq!(rig.plan(&next).await.len(), 0);
+    rig.quit().await;
+  }
+
+  /// An entry is known by its path: in another file, the task is the same
+  /// one; under another path, another task.
+  #[tokio::test]
+  async fn an_entry_is_known_by_its_path() {
+    let rig = Rig::new(config(&[("web", "{cmd: [web]}")])).await;
+    let id = rig.task("web").await.info.id;
+    let mut moved = config(&[("web", "{cmd: [web]}")]);
+    let elsewhere = Source {
+      file: "web/tasks.yaml".into(),
+      key: "web".into(),
+      mount: String::new(),
+    };
+    Arc::get_mut(&mut moved).unwrap().tasks[0].source = Some(elsewhere.clone());
+    assert_eq!(rig.plan(&moved).await.len(), 0);
+    rig.reload(&moved).await;
+    let task = rig.task("web").await;
+    assert_eq!((task.info.id, task.origin), (id, Some(elsewhere)));
+
+    let renamed = config(&[("site", "{cmd: [web]}")]);
+    let plan = rig.plan(&renamed).await;
+    assert_eq!(
+      summary(&plan),
+      [
+        (ChangeKind::Added, "site", true),
+        (ChangeKind::Removed, "web", true),
+      ]
+    );
+    rig.quit().await;
+  }
+
+  #[tokio::test]
+  async fn a_reload_removes_overrides_without_unsetting_ambient_variables() {
+    let rig = Rig::new(config(&[
+      ("db", "{cmd: [db]}"),
+      (
+        "api",
+        "{cmd: [api], deps: [db], env: {HOME: /other, A: null, B: b}}",
+      ),
+    ]))
+    .await;
+    let after = config(&[("api", "{cmd: [api, v2], env: {B: b, C: null}}")]);
+    rig.reload(&after).await;
+    assert_eq!(rig.paths().await, ["api"]);
+    assert_eq!(
+      rig.layers("api").await,
+      (spec("{}"), spec("{cmd: [api, v2], env: {B: b, C: null}}"))
+    );
+    assert_eq!(rig.plan(&after).await.len(), 0);
+    rig.quit().await;
+  }
+
+  /// An entry that takes away what `defaults` give shows as no edit made
+  /// here. A
+  /// config the runner would not start with is refused.
+  #[tokio::test]
+  async fn plans_from_the_files() {
+    let dir = crate::test_util::TempDir::new("reload-env-null");
+    let root = dunce::canonicalize(&dir.0).unwrap();
+    let write =
+      |text: &str| std::fs::write(root.join("dekit.yaml"), text).unwrap();
+    write("tasks:\n  api: {cmd: [api], env: {A: a, B: b}}\n");
+    let rig = Rig::new(Arc::new(Config::load_dir(&root).unwrap())).await;
+    write("defaults: {env: {A: a}}\ntasks:\n  api: {cmd: [api], env: null}\n");
+    let mut plan = plan_reload(&rig.pc, &rig.project).await.unwrap();
+    assert_eq!(plan.changes[0].fields[0].key, "env.A");
+    assert!(rig.apply(&mut plan).await.is_empty());
+    let next = plan_reload(&rig.pc, &rig.project).await.unwrap();
+    assert_eq!(next.len(), 0);
+    assert_eq!(rig.layers("api").await, (spec("{}"), spec("{cmd: [api]}")));
+
+    write("tasks:\n  api: {cmd: [api], deps: [ghost]}\n");
+    let err = match plan_reload(&rig.pc, &rig.project).await {
+      Ok(_) => panic!("a dep on no task"),
+      Err(err) => err.to_string(),
+    };
+    assert!(err.contains("ghost"), "{err}");
+    rig.quit().await;
+  }
+
+  /// What is set here stays set whatever the config says, the same value
+  /// set on purpose too, until the config comes to say it itself.
+  #[tokio::test]
+  async fn what_is_set_here_stays_until_the_config_says_it() {
+    let rig =
+      Rig::new(config(&[("api", "{cmd: [api], cwd: /a, label: A}")])).await;
+    rig.set("api", "{cwd: /a}").await;
+    assert_eq!(rig.layers("api").await.0, spec("{cwd: /a}"));
+    for (says, here, has) in [
+      (
+        "{cmd: [api], cwd: /b, label: B}",
+        "{cwd: /a}",
+        "{label: B, cmd: [api], cwd: /a}",
+      ),
+      (
+        "{cmd: [api], cwd: /a, label: C}",
+        "{}",
+        "{label: C, cmd: [api], cwd: /a}",
+      ),
+      (
+        "{cmd: [api], cwd: /c, label: C}",
+        "{}",
+        "{label: C, cmd: [api], cwd: /c}",
+      ),
+    ] {
+      rig.reload(&config(&[("api", says)])).await;
+      assert_eq!(rig.layers("api").await, (spec(here), spec(has)), "{says}");
+    }
+    rig.quit().await;
+  }
+
+  #[tokio::test]
+  async fn parts_of_stop_and_log_are_taken_by_themselves() {
+    let rig = Rig::new(config(&[(
+      "api",
+      "{cmd: [api], stop: SIGINT, log: {dir: /old}}",
+    )]))
+    .await;
+    rig
+      .set("api", "{stop: {timeout: 9s}, log: {mode: truncate}}")
+      .await;
+    let here = rig.layers("api").await.0;
+    let next =
+      config(&[("api", "{cmd: [api], stop: SIGHUP, log: {dir: /new}}")]);
+    let mut plan = rig.plan(&next).await;
+    let fields: Vec<(&str, bool)> = plan.changes[0]
+      .fields
+      .iter()
+      .map(|field| (field.key.as_str(), field.kept))
+      .collect();
+    assert_eq!(fields, [("stop.signal", false), ("log.dir", false)]);
+    assert!(rig.apply(&mut plan).await.is_empty());
+    let has = "{cmd: [api], stop: {signal: SIGHUP, timeout: 9s}, \
+               log: {dir: /new, mode: truncate}}";
+    assert_eq!(rig.layers("api").await, (here, spec(has)));
+    rig.quit().await;
+  }
+
+  /// `cmd` and `script` are one setting: one set here stays whichever the
+  /// config says.
+  #[test]
+  fn a_command_here_stays_over_a_script_in_the_config() {
+    let here = crate::spec::TaskLayer::from_changes(
+      &spec("{cmd: [mine]}"),
+      "/p".as_ref(),
+    )
+    .unwrap();
+    let base = crate::test_util::layer("{script: /p/a.js}");
+    let def = Def::new(base.into(), here).unwrap();
+    for (says, key) in [("{script: /p/b.js}", "script"), ("{cmd: [x]}", "cmd")]
+    {
+      let entry = crate::test_util::layer(says);
+      let fields = fields(ChangeKind::Changed, &def, entry.clone());
+      let field = fields.iter().find(|field| field.key == key).unwrap();
+      assert!(field.kept, "{says}");
+      let next = def.rebase(entry.into()).unwrap();
+      assert_eq!(next.flat().entry(), spec("{cmd: [mine]}"), "{says}");
+    }
+  }
+
+  /// A change goes over what the task has when the reload is carried out:
+  /// what was set since the plan stays.
+  #[tokio::test]
+  async fn what_is_set_after_the_plan_stays() {
+    let rig = Rig::new(config(&[("api", "{cmd: [api]}")])).await;
+    let mut plan = rig.plan(&config(&[("api", "{cmd: [v2]}")])).await;
+    rig.set("api", "{cwd: /now}").await;
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(
+      rig.layers("api").await,
+      (spec("{cwd: /now}"), spec("{cmd: [v2], cwd: /now}"))
+    );
+    rig.quit().await;
+  }
+
+  /// An entry that can't go with what is set here is refused, and that
+  /// task alone stays as it was.
+  #[tokio::test]
+  async fn an_entry_that_does_not_go_with_what_is_set_fails_alone() {
+    let rig =
+      Rig::new(config(&[("api", "{cmd: [api]}"), ("db", "{cmd: [db]}")])).await;
+    rig.set("api", "{ready: {log: up}}").await;
+    let next =
+      config(&[("api", "{cmd: [v2], type: job}"), ("db", "{cmd: [v2]}")]);
+    let mut plan = rig.plan(&next).await;
+    let errors = rig.apply(&mut plan).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("api: "), "{errors:?}");
+    assert!(plan.changes[0].failed && !plan.changes[1].failed);
+    assert_eq!(
+      rig.layers("api").await.1,
+      spec("{cmd: [api], ready: {log: up}}")
+    );
+    assert_eq!(rig.layers("db").await.1, spec("{cmd: [v2]}"));
+    let again = rig.plan(&next).await;
+    assert_eq!(summary(&again), [(ChangeKind::Changed, "api", true)]);
+    rig.quit().await;
+  }
+
+  /// A new entry where a task gone from the config is, here a group by
+  /// its name, comes in once that task is removed.
+  #[test]
+  fn a_task_gone_from_the_config_is_not_in_the_way() {
+    let live = live_with([task(1, "web", "{cmd: [web]}", true)]);
+    let config = config(&[("web/api", "{cmd: [api]}")]);
+    let mut plan = plan(config, &base(&["web"]), &live);
+    let added =
+      |plan: &Plan| (plan.changes[0].apply, plan.changes[0].reason.clone());
+    let in_the_way = || (false, Some(Reason::InTheWay("web".into())));
+    assert_eq!(
+      summary(&plan),
+      [
+        (ChangeKind::Added, "web/api", true),
+        (ChangeKind::Removed, "web", true),
+      ]
+    );
+    // Kept, it is in the way again; taken again, it is not.
+    plan.set_apply(1, false);
+    assert_eq!(added(&plan), in_the_way());
+    plan.set_apply(1, true);
+    assert_eq!(added(&plan), (true, None));
+    // Left by hand, it stays left.
+    plan.set_apply(0, false);
+    plan.set_apply(1, false);
+    plan.set_apply(1, true);
+    assert_eq!(added(&plan), (false, None));
+    plan.set_apply(0, true);
+    // All left, the removal with them; all taken, the new task too.
+    plan.toggle_all();
+    assert_eq!(added(&plan), in_the_way());
+    plan.toggle_all();
+    assert_eq!(added(&plan), (true, None));
+  }
+
+  /// Taking all leaves a new task that a task here stays in the way of.
+  #[test]
+  fn taking_all_leaves_what_is_in_the_way() {
+    let live = live_with([
+      task(1, "api", "{cmd: [api]}", true),
+      task(2, "new", "{cmd: [mine]}", false),
+    ]);
+    let config =
+      config(&[("api", "{cmd: [api, --v2]}"), ("new/x", "{cmd: [new]}")]);
+    let mut plan = plan(config, &base(&["api"]), &live);
+    for taken in [[true, false], [false, false], [true, false]] {
+      let now: Vec<bool> = plan.changes.iter().map(|c| c.apply).collect();
+      assert_eq!(now, taken);
+      plan.toggle_all();
+    }
+    assert_eq!(plan.changes[1].reason, Some(Reason::InTheWay("new".into())));
+  }
+
+  /// New tasks are listed where the config has them, and wait for the new
+  /// tasks they need, whichever comes first.
+  #[tokio::test]
+  async fn new_tasks_are_listed_in_the_config_order() {
+    let rig = Rig::new(config(&[("a", "{cmd: [a]}")])).await;
+    let next = config(&[
+      ("web", "{cmd: [web], deps: [worker]}"),
+      ("a", "{cmd: [a], deps: [web]}"),
+      ("worker", "{cmd: [worker]}"),
+    ]);
+    rig.reload(&next).await;
+    assert_eq!(rig.paths().await, ["web", "a", "worker"]);
+    for (task, needs) in [("web", "worker"), ("a", "web")] {
+      let id = TaskSelector::Id(rig.task(task).await.info.id);
+      let explained = rig.pc.explain(id).await.remove(0);
+      assert_eq!(explained.deps[0].name, needs);
+    }
+    rig.quit().await;
+  }
+
+  /// A new task not added is offered again, as new. A plan carried out
+  /// again, as by two reloads at once, adds nothing twice.
+  #[tokio::test]
+  async fn a_new_task_not_added_is_offered_again() {
+    let rig = Rig::new(config(&[])).await;
+    let next = config(&[("new", "{cmd: [new]}")]);
+    let mut left = rig.plan(&next).await;
+    left.set_apply(0, false);
+    assert!(rig.apply(&mut left).await.is_empty());
+    assert_eq!(rig.project.base(), Base::default());
+    let mut first = rig.plan(&next).await;
+    assert_eq!(summary(&first), [(ChangeKind::Added, "new", true)]);
+    let mut again = first.clone();
+    assert!(rig.apply(&mut first).await.is_empty());
+    assert!(rig.apply(&mut again).await.is_empty());
+    assert_eq!(rig.paths().await, ["new"]);
+    assert_eq!(rig.project.base(), base(&["new"]));
+    rig.quit().await;
+  }
+
+  /// A reload carried out takes the config in as the base, but for what is
+  /// new in it and not taken in.
+  #[test]
+  fn what_a_reload_leaves_in_the_base() {
+    let live = live_with([
+      task(1, "api", "{cmd: [api]}", true),
+      task(2, "old", "{cmd: [old]}", true),
+    ]);
+    let config = config(&[
+      ("api", "{cmd: [api, --v2]}"),
+      ("gone", "{cmd: [gone]}"),
+      ("new", "{cmd: [new]}"),
+      ("skip", "{cmd: [skip]}"),
+      ("broken", "{cmd: [broken]}"),
+    ]);
+    let mut plan = plan(config, &base(&["api", "gone", "old"]), &live);
+    let at = |plan: &Plan, path: &str| {
+      plan.changes.iter().position(|c| c.path == path).unwrap()
+    };
+    let (skip, broken, api) =
+      (at(&plan, "skip"), at(&plan, "broken"), at(&plan, "api"));
+    plan.set_apply(skip, false);
+    plan.changes[broken].failed = true;
+    plan.changes[api].failed = true;
+    let left = carried_out(&plan);
+    assert_eq!(left.paths().collect::<Vec<_>>(), ["api", "gone", "new"]);
+  }
+
+  /// The config's new order is taken unless the tasks were reordered here
+  /// too; a group comes where its first task is.
+  #[tokio::test]
+  async fn order_follows_the_config_when_only_it_changed() {
+    let tasks = |order: [&str; 4]| {
+      let tasks = order.map(|path| (path, "{cmd: [x]}"));
+      config(&tasks)
+    };
+    let rig = Rig::new(tasks(["a", "g/x", "g/y", "b"])).await;
+    let next = tasks(["b", "g/y", "g/x", "a"]);
+    let mut plan = rig.plan(&next).await;
+    assert_eq!(plan.len(), 1);
+    assert!(plan.order.as_ref().is_some_and(|o| o.apply && !o.conflict));
+    // Leaving all leaves the order too.
+    plan.toggle_all();
+    assert!(plan.order.as_ref().is_some_and(|o| !o.apply));
+    plan.toggle_all();
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(rig.paths().await, ["b", "g/y", "g/x", "a"]);
+    let to_top = Command::Move {
+      target: Target::glob("a"),
+      to: None,
+      place: Place::First,
+    };
+    rig.run(to_top).await;
+    let plan = rig.plan(&tasks(["g/x", "g/y", "b", "a"])).await;
+    assert!(plan.order.as_ref().is_some_and(|o| !o.apply && o.conflict));
+    rig.quit().await;
+  }
+
+  /// A folder entry comes, goes, and changes as a task's does.
   #[test]
   fn folders_follow_their_entries() {
-    let base = base(&[
-      ("tools/", "{}"),
-      ("old/", "{}"),
-      ("gone/", "{}"),
-      ("db", "{cmd: [db]}"),
-    ]);
-    let mut live = live_with([task(1, "db", "{cmd: [db]}", Some("db"))]);
+    let mut live = live_with([task(1, "db", "{cmd: [db]}", true)]);
     live.folders = vec![
-      folder_here(2, "tools", false, Some("tools/")),
-      folder_here(3, "old", true, Some("old/")),
-      folder_here(4, "svc", false, Some("svc/")),
-      folder_here(5, "mine", false, None),
+      folder(2, "tools", false, true),
+      folder(3, "old", true, true),
+      folder(4, "mine", true, false),
     ];
     let config = with_folders(
       config(&[("db", "{cmd: [db]}")]),
       &[
-        ("apps/", true, 0),
-        ("tools/", true, 1),
-        ("gone/", false, 1),
-        ("services/", false, 1),
-        ("mine/", false, 1),
+        ("apps", true, 0),
+        ("tools", true, 1),
+        ("gone", false, 1),
+        ("mine", false, 1),
       ],
     );
-    // `svc/` written back under another key: the folder takes it.
-    let config = {
-      let mut config = config;
-      let services = &mut Arc::get_mut(&mut config).unwrap().folders[3];
-      services.path = "svc".into();
-      config
-    };
-    let plan = plan(config, &base, &live);
-    let changes: Vec<(ChangeKind, &str, bool)> = plan
-      .changes
-      .iter()
-      .map(|c| (c.kind, c.path.as_str(), c.apply))
-      .collect();
+    let was = base(&["tools/", "old/", "gone/", "db"]);
+    let mut plan = plan(config, &was, &live);
     assert_eq!(
-      changes,
+      summary(&plan),
       [
         (ChangeKind::Added, "apps/", true),
         (ChangeKind::Changed, "tools/", true),
@@ -1996,171 +1574,169 @@ mod tests {
         (ChangeKind::Removed, "old/", true),
       ]
     );
-    assert_eq!(
-      folder_steps(&plan, &live),
-      [
-        "set 4 false services/",
-        "drop 3",
-        "set 5 false mine/",
-        "add apps/ First true apps/",
-        "set 2 true tools/",
-      ]
-    );
-
-    // Kept: the runner's own from now on.
-    let mut plan = plan;
-    let old = plan.changes.iter().position(|c| c.path == "old/").unwrap();
-    plan.set_apply(old, false);
-    assert!(folder_steps(&plan, &live).contains(&"set 3 true own".to_string()));
-    let left = carried_out(&plan);
-    let keys: Vec<&str> = left.sources().map(|s| s.key.as_str()).collect();
-    assert_eq!(
-      keys,
-      ["apps/", "db", "tools/", "gone/", "services/", "mine/"]
-    );
-    assert!(crate::config::folder::collapsed(
-      left.get(&source("tools/")).unwrap()
-    ));
+    let collapsed =
+      |plan: &Plan| carried_out(plan).folder("tools/").unwrap().collapsed;
+    assert!(collapsed(&plan));
+    plan.set_apply(1, false);
+    assert!(!collapsed(&plan), "offered again");
   }
 
-  /// A new folder is listed where the config has it, and a reload that
-  /// drops its entry leaves its tasks where they are.
+  /// A task moved here is still its entry's: it takes what the config
+  /// changes, and once the config has it at its new path there is nothing
+  /// left of the move.
+  #[tokio::test]
+  async fn a_task_moved_here_follows_its_entry() {
+    let tasks = |api: &str, cmd: &str, deps: &str| {
+      config(&[
+        (api, &format!("{{cmd: [{cmd}]}}")),
+        ("web", &format!("{{cmd: [web], deps: [{deps}]}}")),
+      ])
+    };
+    let rig = Rig::new(tasks("api", "api", "api")).await;
+    let moved = |from: &str, to: &str| Command::Move {
+      target: Target::glob(from),
+      to: Some(Target::glob(to)),
+      place: Place::Keep,
+    };
+    let diff = async || {
+      let live = Live::read(&rig.pc).await;
+      let base = rig.project.base();
+      let defaults = TaskLayer::default();
+      tasks_diff(&base, &defaults, "/p".as_ref(), &live).text()
+    };
+    rig.run(moved("api", "x/api")).await;
+    assert_eq!(rig.plan(&rig.project.config()).await.len(), 0);
+    assert_eq!(
+      diff().await,
+      "dekit.yaml\n  ~ api\n      path  api → x/api\n  \
+       ~ web\n      deps  [api] → [x/api]\n"
+    );
+
+    let next = tasks("api", "v2", "api");
+    let plan = rig.plan(&next).await;
+    assert_eq!(summary(&plan), [(ChangeKind::Changed, "api", true)]);
+    rig.reload(&next).await;
+    assert_eq!(rig.layers("x/api").await.1, spec("{cmd: [v2]}"));
+    assert_eq!(rig.plan(&next).await.len(), 0);
+
+    // Moved back, nothing is changed here.
+    rig.run(moved("x/api", "api")).await;
+    assert_eq!(diff().await, "");
+    assert!(rig.task("web").await.changed_here().is_empty());
+    rig.run(moved("api", "x/api")).await;
+
+    let id = rig.task("x/api").await.info.id;
+    let next = tasks("x/api", "v2", "x/api");
+    let plan = rig.plan(&next).await;
+    assert_eq!(
+      summary(&plan),
+      [
+        (ChangeKind::Changed, "x/api", true),
+        (ChangeKind::Changed, "web", true),
+      ]
+    );
+    assert_eq!(plan.changes[0].fields[0].key, "path");
+    rig.reload(&next).await;
+    let task = rig.task("x/api").await;
+    assert_eq!((task.info.id, task.origin), (id, Some(source("x/api"))));
+    assert_eq!(rig.plan(&next).await.len(), 0);
+    assert_eq!(diff().await, "");
+    assert!(rig.task("web").await.changed_here().is_empty());
+
+    // Moved, and then gone from the config: not removed unless asked.
+    rig.run(moved("x/api", "y")).await;
+    let plan = rig.plan(&config(&[("web", "{cmd: [web]}")])).await;
+    let gone = plan.changes.iter().find(|change| change.path == "y");
+    assert_eq!(gone.unwrap().reason, Some(Reason::ChangedHere));
+    rig.quit().await;
+  }
+
+  /// A folder that was moved takes its tasks along, and is its entry's
+  /// still.
+  #[tokio::test]
+  async fn a_folder_moved_here_follows_its_entry() {
+    let with = |folder: &str, collapsed| {
+      let task = format!("{folder}/api");
+      with_folders(
+        config(&[(&task, "{cmd: [api]}")]),
+        &[(folder, collapsed, 0)],
+      )
+    };
+    let rig = Rig::new(with("apps", false)).await;
+    let moved = Command::Move {
+      target: Target::glob("apps"),
+      to: Some(Target::glob("srv")),
+      place: Place::Keep,
+    };
+    rig.run(moved).await;
+    assert_eq!(rig.paths().await, ["srv/", "srv/api"]);
+    assert_eq!(rig.plan(&with("apps", false)).await.len(), 0);
+    rig.reload(&with("apps", true)).await;
+    let folders = Live::read(&rig.pc).await.folders;
+    assert!(folders[0].settings.collapsed);
+    let next = with("srv", true);
+    rig.reload(&next).await;
+    assert_eq!(rig.plan(&next).await.len(), 0);
+    assert_eq!(rig.paths().await, ["srv/", "srv/api"]);
+    rig.quit().await;
+  }
+
+  /// A new folder is listed where the config has it, before the new tasks
+  /// under it; one whose entry goes leaves its tasks where they are.
   #[tokio::test]
   async fn a_reload_brings_folders_in_and_out() {
-    let kernel = crate::kernel::kernel::Kernel::new();
-    let pc = kernel.context();
-    let handle = tokio::spawn(kernel.run());
-    let project = Project::new(Arc::new(Config::make_default()));
-    let v1 = with_folders(
-      config(&[("db", "{cmd: [db]}"), ("apps/web", "{cmd: [web]}")]),
-      &[("empty/", false, 1), ("apps/", true, 1)],
-    );
-    let mut first = plan(v1, &project.base(), &Live::read(&pc).await);
-    assert!(apply(&pc, &project, &mut first).await.is_empty());
-    let live = Live::read(&pc).await;
-    let folders: Vec<(String, bool)> = live
-      .folders
-      .iter()
-      .map(|f| (f.path.to_string(), f.settings.collapsed))
-      .collect();
-    assert_eq!(
-      folders,
-      [("empty".to_string(), false), ("apps".to_string(), true)]
-    );
-    let nodes = pc.folders(TaskSpaceId::default_space()).await;
-    assert!(nodes.iter().all(|f| f.settings.origin.is_some()));
-
-    let v2 = config(&[("db", "{cmd: [db]}"), ("apps/web", "{cmd: [web]}")]);
-    let mut second = plan(v2, &project.base(), &Live::read(&pc).await);
-    assert_eq!(second.len(), 2, "{:?}", second.changes);
-    assert!(apply(&pc, &project, &mut second).await.is_empty());
-    let live = Live::read(&pc).await;
-    assert!(live.folders.is_empty());
-    let listed: Vec<String> = live
-      .tasks
-      .iter()
-      .filter_map(|task| Some(task.info.path.as_ref()?.to_string()))
-      .collect();
-    assert_eq!(listed, ["db", "apps/web"]);
-    assert!(!project.base().sources().any(Source::is_folder));
-    pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
-    handle.await.unwrap();
-  }
-
-  /// A new folder comes before the new tasks under it, so they are
-  /// listed in it where the config has it.
-  #[tokio::test]
-  async fn a_new_folder_comes_before_its_tasks() {
-    let kernel = crate::kernel::kernel::Kernel::new();
-    let pc = kernel.context();
-    let handle = tokio::spawn(kernel.run());
-    let project = Project::new(Arc::new(Config::make_default()));
-    let v1 = config(&[("a", "{cmd: [a]}"), ("b", "{cmd: [b]}")]);
-    let mut first = plan(v1, &project.base(), &Live::read(&pc).await);
-    assert!(apply(&pc, &project, &mut first).await.is_empty());
-    let v2 = with_folders(
-      config(&[
-        ("a", "{cmd: [a]}"),
-        ("f/x", "{cmd: [x]}"),
-        ("b", "{cmd: [b]}"),
-      ]),
-      &[("f/", true, 1)],
-    );
-    let mut second = plan(v2, &project.base(), &Live::read(&pc).await);
-    assert!(apply(&pc, &project, &mut second).await.is_empty());
-    let live = Live::read(&pc).await;
-    let listed: Vec<String> = live
-      .tasks
-      .iter()
-      .filter_map(|task| Some(task.info.path.as_ref()?.to_string()))
-      .collect();
-    assert_eq!(listed, ["a", "f/x", "b"]);
-    let a = live.tasks[0].info.id;
-    assert_eq!(live.folders[0].after, Some(a));
-    pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
-    handle.await.unwrap();
-  }
-
-  /// A folder kept here takes its entry back at its path, and one from
-  /// an entry gone takes the entry at its path; either is in the way of
-  /// a new task at it.
-  #[test]
-  fn folders_here_take_entries_or_are_in_the_way() {
-    let mut live = live_with([]);
-    live.folders = vec![
-      folder_here(1, "apps", true, None),
-      folder_here(2, "tools", false, Some("old/")),
+    let rig =
+      Rig::new(config(&[("a", "{cmd: [a]}"), ("b", "{cmd: [b]}")])).await;
+    let tasks = [
+      ("a", "{cmd: [a]}"),
+      ("f/x", "{cmd: [x]}"),
+      ("b", "{cmd: [b]}"),
     ];
-    let config = with_folders(
-      config(&[("tools", "{cmd: [t]}")]),
-      &[("apps/", false, 0), ("tools/", false, 1)],
-    );
+    let with = |collapsed| {
+      with_folders(config(&tasks), &[("empty", false, 1), ("f", collapsed, 1)])
+    };
+    rig.reload(&with(true)).await;
+    assert_eq!(rig.paths().await, ["a", "empty/", "f/", "f/x", "b"]);
+    let folders = Live::read(&rig.pc).await.folders;
+    assert!(folders.iter().all(|f| f.settings.origin.is_some()));
+    assert!(folders[1].settings.collapsed);
+    rig.reload(&with(false)).await;
+    let folders = Live::read(&rig.pc).await.folders;
+    assert!(!folders[1].settings.collapsed);
+
+    let without = config(&tasks);
+    assert_eq!(rig.plan(&without).await.len(), 2);
+    rig.reload(&without).await;
+    assert_eq!(rig.paths().await, ["a", "f/x", "b"]);
+    assert!(!rig.project.base().paths().any(|path| path.ends_with('/')));
+    rig.quit().await;
+  }
+
+  /// A folder is in the way of a new task at its path.
+  #[test]
+  fn a_folder_is_in_the_way_of_a_task() {
+    let mut live = live_with([]);
+    live.folders = vec![folder(1, "tools", false, false)];
+    let config = config(&[("tools", "{cmd: [t]}")]);
     let plan = plan(config, &Base::default(), &live);
-    let changes: Vec<(ChangeKind, &str, Option<String>)> = plan
-      .changes
-      .iter()
-      .map(|c| (c.kind, c.path.as_str(), c.reason.as_ref().map(Reason::text)))
-      .collect();
-    assert_eq!(
-      changes,
-      [
-        (
-          ChangeKind::Added,
-          "tools",
-          Some("tools/ is in the way".into())
-        ),
-        (ChangeKind::Written, "apps/", None),
-      ]
-    );
-    assert_eq!(
-      folder_steps(&plan, &live),
-      ["set 2 false tools/", "set 1 false apps/"]
-    );
+    assert_eq!(summary(&plan), [(ChangeKind::Added, "tools", false)]);
+    let reason = plan.changes[0].reason.as_ref().map(Reason::text);
+    assert_eq!(reason.as_deref(), Some("tools/ is in the way"));
   }
 
   /// A config that only moves a folder among its tasks is a new order.
-  #[test]
-  fn a_folder_moved_in_the_config_is_a_new_order() {
-    let base = base(&[("db", "{cmd: [db]}"), ("tools/", "{}")]);
-    let mut live = live_with([task(1, "db", "{cmd: [db]}", Some("db"))]);
-    let mut tools = folder_here(2, "tools", false, Some("tools/"));
-    tools.after = Some(TaskId(1));
-    live.folders = vec![tools];
-    let config =
-      with_folders(config(&[("db", "{cmd: [db]}")]), &[("tools/", false, 0)]);
-    let plan = plan(config, &base, &live);
+  #[tokio::test]
+  async fn a_folder_moved_in_the_config_is_a_new_order() {
+    let at = |at| {
+      with_folders(config(&[("db", "{cmd: [db]}")]), &[("tools", false, at)])
+    };
+    let rig = Rig::new(at(1)).await;
+    assert_eq!(rig.paths().await, ["db", "tools/"]);
+    let plan = rig.plan(&at(0)).await;
     assert!(plan.changes.is_empty(), "{:?}", plan.changes);
-    let order = plan.order.as_ref().expect("a new order");
-    assert!(order.apply && !order.conflict);
-    let moves: Vec<String> = commands(&plan, &live)
-      .iter()
-      .filter_map(|command| match command {
-        Command::Move { target, place, .. } => {
-          Some(format!("{target} {place:?}"))
-        }
-        _ => None,
-      })
-      .collect();
-    assert_eq!(moves, ["tools First", "db After(TaskPath(\"tools\"))"]);
+    assert!(plan.order.is_some_and(|o| o.apply && !o.conflict));
+    rig.reload(&at(0)).await;
+    assert_eq!(rig.paths().await, ["tools/", "db"]);
+    rig.quit().await;
   }
 }

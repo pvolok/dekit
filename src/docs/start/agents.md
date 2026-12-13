@@ -24,6 +24,8 @@ Pass `--json` for machine-readable output.
 - `dekit why <path> --json` prints the task's `path` and `state`, plus `wanted` and `live` (when true), `supported`, `vetoed`, `pinned`, `required_by`, `attempts`, and `deps` with each dependency's state; `saved_pin: true` means `dekit up` starts it again.
 - `dekit screen <path> --json` prints `{"screen": "..."}`, the task's current terminal contents with ANSI colors.
 - `up`, `start`, `stop`, `kill`, `veto`, `restart`, and `rm` print `{"matched": n}`; zero matches is not an error.
+- `dekit tasks-diff --json` prints what the tasks have otherwise than the config, as `{"tasks": [...]}` (|cli/tasks-diff|). `dekit tasks-diff --agent` is the text to work from when you write it into the files; it has the real values of environment variables.
+- `dekit tasks-dump [target]` prints the tasks whole, as a `dekit.yaml` that gives the same ones (|cli/tasks-dump|).
 - `dekit down --json` prints `{"stopped": true}`, or `false` when the runner was not running.
 - `dekit runner stop --json` prints `{"stopped": true, "removed_saved": false}`; when the runner was not running and `down` had saved its tasks, `{"stopped": false, "removed_saved": true}`. With neither it exits 1.
 

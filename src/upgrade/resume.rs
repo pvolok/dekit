@@ -15,9 +15,8 @@ use crate::{
     attach::{Attachment, resume_session},
     main::print_warnings,
     server::{
-      ConnReg, Connections, Resumed, ServerCtx, SessionConn,
-      dispatch_connection, finish, hello_from_snapshot, init_logging,
-      runner_handle, serve,
+      Connections, Resumed, ServerCtx, SessionConn, dispatch_connection,
+      hello_from_snapshot, init_logging, runner_handle, serve,
     },
     wait::{CarriedWait, resume_wait_session},
   },
@@ -29,15 +28,15 @@ use crate::{
     task::{Effects, Task, TaskCmd, TaskId},
   },
   process::unix_processes_waiter::UnixProcessesWaiter,
-  protocol::{Bye, ConnReceiver, ConnSender, CtlMsg, codes, ctl::Hello},
+  protocol::ctl::Hello,
   runner::{
     RunnerKind, RunnerSpec,
     lockfile::{LockFileGuard, runner_paths},
     socket::{ServerSocket, adopt_connection},
   },
+  spec::Base,
   task::{
-    config_tasks::{saved_base, saved_task_registration},
-    process_task::resumed_instance,
+    config_tasks::saved_task_registration, process_task::resumed_instance,
   },
   term::{Geometry, Size},
   upgrade::{set_cloexec, snapshot as snap},
@@ -107,7 +106,6 @@ pub async fn resume(args: ResumeArgs) -> anyhow::Result<()> {
       log_level,
     )),
     quitting: kernel.quitting(),
-    prompts: Default::default(),
   });
   if let Some(hook) = config.on_idle.clone() {
     watch_idle(&pc, &config, TaskSelector::all(), hook, None);
@@ -157,9 +155,6 @@ pub async fn resume(args: ResumeArgs) -> anyhow::Result<()> {
         },
         wait,
       )),
-      Carried::Ended { hello, why } => {
-        Box::pin(end_session(reg, fd, hello, why, sender, receiver))
-      }
     });
   }
 
@@ -261,8 +256,7 @@ impl Task for Unstarted {
 ///
 /// The graph is the snapshot's, every task with its saved definition
 /// around its child and screen: a restart or upgrade changes nothing, and
-/// a reload takes an edited `dekit.yaml`. Only a task an older runner
-/// saved without a definition is built from the config, once.
+/// a reload takes an edited `dekit.yaml`.
 struct Prepared<'a> {
   next_task_id: usize,
   /// The tasks and folders, in list order.
@@ -288,33 +282,6 @@ enum Carried {
     hello: Hello,
     wait: CarriedWait,
   },
-  /// A session the new image has nothing for: told why, then closed.
-  Ended {
-    hello: Hello,
-    why: &'static str,
-  },
-}
-
-/// Ends a carried session with `why`.
-async fn end_session(
-  mut reg: ConnReg,
-  fd: Option<i32>,
-  hello: Hello,
-  why: &'static str,
-  mut sender: ConnSender,
-  receiver: ConnReceiver,
-) {
-  let bye = CtlMsg::Bye(Bye::new(codes::QUIT, why));
-  if sender.queue_ctl(bye).is_ok() {
-    finish(
-      &mut sender,
-      &mut reg.ctl,
-      fd,
-      Some(&hello),
-      receiver.buffered(),
-    )
-    .await;
-  }
 }
 
 fn prepare<'a>(
@@ -323,8 +290,6 @@ fn prepare<'a>(
 ) -> anyhow::Result<Prepared<'a>> {
   let config = &project.config();
   let mut tasks = Vec::with_capacity(snapshot.tasks.len());
-  // An older image's console tasks, which are not carried.
-  let mut consoles = std::collections::HashSet::new();
   // Every task and folder as it was, in its order: the config is not
   // read for them. A reload brings in what changed there.
   for node in snapshot.listed() {
@@ -339,34 +304,13 @@ fn prepare<'a>(
       }
     };
     let task_id = TaskId(task.id);
-    let registration = match &task.kind {
-      snap::TaskKind::Process(process) => {
-        let deps = task
-          .deps
-          .iter()
-          .map(|id| TaskSelector::Id(TaskId(*id)))
-          .collect();
-        // Refused whole: a task left out would leave its child behind.
-        saved_task_registration(
-          config,
-          task_id,
-          task,
-          process,
-          deps,
-          resumed_instance(task, process),
-        )
+    // Refused whole: a task left out would leave its child behind.
+    let registration =
+      saved_task_registration(config, task_id, task, resumed_instance(task))
         .with_context(|| {
           let name = task.path.clone().unwrap_or(task.id.to_string());
           format!("saved task {name}")
-        })?
-      }
-      // The console is the client's now: an older image's is not
-      // carried, and a session attached to it is told so.
-      snap::TaskKind::Console { .. } => {
-        consoles.insert(task_id);
-        continue;
-      }
-    };
+        })?;
     tasks.push((Some(task), Registration::Task(registration)));
   }
   let next_task_id = snapshot.next_task_id;
@@ -415,16 +359,10 @@ fn prepare<'a>(
           until_exit: *until_exit,
           caps: *caps,
         };
-        match consoles.contains(&TaskId(*task)) {
-          true => Carried::Ended {
-            hello,
-            why: "the console runs in dekit now: update dekit to open it",
-          },
-          false => Carried::Attach {
-            hello,
-            task: TaskId(*task),
-            attach,
-          },
+        Carried::Attach {
+          hello,
+          task: TaskId(*task),
+          attach,
         }
       }
     };
@@ -453,16 +391,7 @@ fn take_over(
   lock_guard: &LockFileGuard,
 ) -> anyhow::Result<(Kernel, ServerSocket, Vec<Connection>)> {
   let prepared = prepare(snapshot, project)?;
-  project.set_base(saved_base(
-    snapshot,
-    prepared
-      .tasks
-      .iter()
-      .filter_map(|(_, registration)| match registration {
-        Registration::Task(registration) => Some(registration),
-        Registration::Folder(_) => None,
-      }),
-  ));
+  project.set_base(Base::of_saved(&snapshot.config_base));
   // Children spawned by this image must not inherit what it adopts.
   set_cloexec(&snap::fds(snapshot), true)
     .map_err(|err| anyhow::anyhow!("inherited fd is not open: {err}"))?;
@@ -492,8 +421,7 @@ fn fail(
   ));
   log::error!("{err:#}");
   for task in &snapshot.tasks {
-    if let snap::TaskKind::Process(process) = &task.kind
-      && let Some(instance) = &process.instance
+    if let Some(instance) = &task.process.instance
       // Collected by the previous image: its pid may be reused.
       && instance.exit.is_none()
       // 0 and 1 would signal our own group, or everything.
@@ -512,8 +440,8 @@ mod tests {
   use super::*;
 
   #[test]
-  fn golden_v1_passes_the_check() {
-    let snapshot = snap::decode(include_bytes!("fixtures/v1.json")).unwrap();
+  fn golden_v2_passes_the_check() {
+    let snapshot = snap::decode(include_bytes!("fixtures/v2.json")).unwrap();
     check_graph(&snapshot, &Project::new(Arc::new(Config::make_default())))
       .unwrap();
   }
@@ -522,10 +450,9 @@ mod tests {
   #[test]
   fn a_saved_task_this_binary_refuses_is_named() {
     let mut snapshot =
-      snap::decode(include_bytes!("fixtures/v1.json")).unwrap();
+      snap::decode(include_bytes!("fixtures/v2.json")).unwrap();
     let web = snapshot.tasks.iter_mut().find(|t| t.id == 2).unwrap();
-    web.spec =
-      Some(serde_yaml::from_str("{cmd: [web], no_such_key: 1}").unwrap());
+    web.base = serde_yaml::from_str("{cmd: [web], no_such_key: 1}").unwrap();
     let err =
       check_graph(&snapshot, &Project::new(Arc::new(Config::make_default())))
         .unwrap_err();

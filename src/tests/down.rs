@@ -106,7 +106,7 @@ fn down_then_up_restores_the_tasks() {
   assert!(plan.contains("~ alpha  cmd"), "{plan}");
   assert!(!runner.ok(&["screen", "alpha"]).contains("after"));
   runner.ok(&["reload", "--yes"]);
-  assert!(runner.ok(&["reload"]).contains("match the config"));
+  assert!(runner.ok(&["reload"]).contains("Nothing new"));
   runner.ok(&["restart", "alpha"]);
   wait_until("alpha new output", || {
     runner.ok(&["screen", "alpha"]).contains("after")

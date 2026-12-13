@@ -1,81 +1,13 @@
-use std::time::Duration;
+use anyhow::Result;
 
-use anyhow::{Result, bail};
-
-use crate::cfg::{CfgCx, CfgNode, FromCfg};
-use crate::config::task::{NO_SHELL, argv_from_cfg, refuse_removed};
+use crate::cfg::CfgNode;
 pub use crate::task::process_task::{Sig, StopSignal};
-use crate::term::key::Key;
 
 /// Keys of a task's `stop` object.
 pub(crate) const STOP_KEYS: &[&str] =
   &["signal", "group", "keys", "cmd", "timeout"];
 
-/// A task's `stop`: how, and how long before the hard kill. Each part a
-/// task leaves out comes from `defaults`.
-#[derive(Clone, Debug)]
-pub struct StopConfig {
-  pub signal: Option<StopSignal>,
-  pub timeout: Option<Duration>,
-}
-
-impl StopConfig {
-  pub fn merged(self, over: StopConfig) -> StopConfig {
-    StopConfig {
-      signal: over.signal.or(self.signal),
-      timeout: over.timeout.or(self.timeout),
-    }
-  }
-}
-
-impl FromCfg for StopConfig {
-  fn from_cfg(node: &CfgNode<'_>, cx: &CfgCx) -> Result<Self> {
-    if !node.is_mapping() {
-      return Ok(StopConfig {
-        signal: Some(StopSignal::Signal {
-          sig: sig_from_cfg(node)?,
-          group: true,
-        }),
-        timeout: None,
-      });
-    }
-    let obj = node.as_obj()?;
-    refuse_removed(
-      &obj,
-      &[NO_SHELL, ("send-keys", "'send-keys' is now 'keys'")],
-    )?;
-    obj.known_keys(STOP_KEYS)?;
-    let signal = match (obj.get("signal"), obj.get("keys"), obj.get("cmd")) {
-      (None, None, None) => None,
-      (Some(signal), None, None) => Some(StopSignal::Signal {
-        sig: sig_from_cfg(&signal)?,
-        group: obj.default("group", true, cx)?,
-      }),
-      (None, Some(keys), None) => Some(StopSignal::Keys(
-        keys
-          .as_arr()?
-          .iter()
-          .map(|key| Key::parse(key.as_str()?).map_err(|err| key.error(err)))
-          .collect::<Result<_>>()?,
-      )),
-      (None, None, Some(cmd)) => Some(StopSignal::Cmd(argv_from_cfg(&cmd)?)),
-      _ => {
-        bail!(obj.error("stop takes at most one of 'signal', 'keys', or 'cmd'"))
-      }
-    };
-    if obj.get("signal").is_none()
-      && let Some(group) = obj.get("group")
-    {
-      bail!(group.error("'group' goes with 'signal'"));
-    }
-    Ok(StopConfig {
-      signal,
-      timeout: obj.optional("timeout", cx)?,
-    })
-  }
-}
-
-fn sig_from_cfg(node: &CfgNode<'_>) -> Result<Sig> {
+pub(crate) fn sig_from_cfg(node: &CfgNode<'_>) -> Result<Sig> {
   let name = node.as_str()?;
   Sig::from_name(name).ok_or_else(|| {
     node.error(format!(
@@ -87,20 +19,23 @@ fn sig_from_cfg(node: &CfgNode<'_>) -> Result<Sig> {
 #[cfg(test)]
 mod tests {
   use std::path::PathBuf;
+  use std::time::Duration;
 
   use super::*;
-  use crate::cfg::CfgDoc;
-  use crate::term::key::{KeyCode, KeyMods, MediaKeyCode};
+  use crate::cfg::{CfgCx, CfgDoc};
+  use crate::spec::field::{Field, Part};
+  use crate::spec::layer::StopLayer;
+  use crate::term::key::{Key, KeyCode, KeyMods, MediaKeyCode};
 
-  fn parse(yaml: &str) -> Result<StopConfig> {
+  fn parse(yaml: &str) -> Result<StopLayer> {
     let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
     let cx = CfgCx::new(PathBuf::from("."));
     let doc = CfgDoc::from_value(value);
-    StopConfig::from_cfg(&doc.root(), &cx)
+    StopLayer::read(&doc.root(), &cx)
   }
 
   fn stop(yaml: &str) -> StopSignal {
-    parse(yaml).unwrap().signal.unwrap()
+    parse(yaml).unwrap().signal.value().cloned().unwrap()
   }
 
   #[test]
@@ -127,7 +62,7 @@ mod tests {
       } => (),
       other => panic!("{other:?}"),
     }
-    assert_eq!(parse("SIGINT").unwrap().timeout, None);
+    assert_eq!(parse("SIGINT").unwrap().timeout, Field::Inherit);
   }
 
   #[test]
@@ -157,8 +92,8 @@ mod tests {
     }
     // Only a timeout: the signal comes from `defaults`.
     let config = parse("{timeout: 30s}").unwrap();
-    assert!(config.signal.is_none(), "{config:?}");
-    assert_eq!(config.timeout, Some(Duration::from_secs(30)));
+    assert!(config.signal.is_inherit(), "{config:?}");
+    assert_eq!(config.timeout, Field::Set(Duration::from_secs(30)));
   }
 
   #[test]

@@ -12,13 +12,13 @@ pub use crate::term::ScreenHandle;
 use super::logs::LogStore;
 use super::sub_trie::SubMode;
 use super::task::{
-  ExitInfo, NextRun, RestartMode, RunEnd, StateReason, Task, TaskCmd, TaskDef,
-  TaskId, TaskKind, TaskState,
+  ExitInfo, RunEnd, StateReason, Task, TaskCmd, TaskDef, TaskId, TaskKind,
+  TaskState,
 };
 use super::task_key::{TaskKey, TaskSpaceId};
 use super::task_path::TaskPath;
-use crate::spec::{Source, TaskSpec};
-use crate::upgrade::snapshot::TaskKind as TaskKindSnapshot;
+use crate::spec::{Def, Source, TaskLayer};
+use crate::upgrade::snapshot::ProcessTask as ProcessSnapshot;
 
 pub struct KernelMessage {
   pub from: TaskId,
@@ -115,7 +115,7 @@ pub type Ack = Option<tokio::sync::oneshot::Sender<usize>>;
 /// Makes a copy of a task from its definition as written, at a new id
 /// and key.
 pub type MakeCopy = Arc<
-  dyn Fn(TaskId, Option<TaskKey>, TaskSpec) -> anyhow::Result<TaskRegistration>
+  dyn Fn(TaskId, Option<TaskKey>, Def) -> anyhow::Result<TaskRegistration>
     + Send
     + Sync,
 >;
@@ -170,18 +170,22 @@ pub enum KernelCommand {
     DuplicateRequest,
     tokio::sync::oneshot::Sender<Result<usize, RegisterError>>,
   ),
-  /// Redefines each matching task in place: it keeps its id, screen, and
+  /// Changes each matching task in place: it keeps its id, screen, and
   /// place in the list. A running task runs the new definition from its
-  /// next start. Refused, with nothing changed, when a dep matches no
-  /// task or would close a cycle; answers with the count otherwise.
+  /// next start. Refused, with nothing changed, when a dep it did not have
+  /// matches no task or would close a cycle; answers with the count
+  /// otherwise.
   Update(
     TaskSelector,
     Box<TaskUpdate>,
     tokio::sync::oneshot::Sender<Result<usize, RegisterError>>,
   ),
-  /// Sets the config entry each matching task is written in; `None`
-  /// makes it the runner's own.
-  SetOrigin(TaskSelector, Option<Source>, Ack),
+  /// Gives each task the config entry it has now for its base; what is set
+  /// here stays over it. All in one dispatch; one result for each.
+  Rebase(
+    Vec<Rebase>,
+    tokio::sync::oneshot::Sender<Vec<Result<(), RegisterError>>>,
+  ),
   /// Moves a task, or a group with every task under it, to another path
   /// or place in the list, in one dispatch.
   Move(
@@ -229,7 +233,7 @@ pub enum KernelCommand {
   /// still go through. Frozen until `Thaw`, even after an error.
   Freeze(tokio::sync::oneshot::Sender<Result<KernelSnapshot, String>>),
   /// A task's answer to `TaskCmd::Freeze`, with that freeze's number.
-  TaskFrozen(u64, TaskKindSnapshot),
+  TaskFrozen(u64, ProcessSnapshot),
   /// The freeze a quit began has waited long enough for its tasks; the
   /// runner quits without saving.
   FreezeTimeout(u64),
@@ -244,6 +248,9 @@ pub enum KernelCommand {
 pub struct DuplicateRequest {
   pub label: Option<String>,
   pub path: Option<TaskPath>,
+  /// What is changed in the copy, in place of what was in the original,
+  /// `label` in it; for one task, refused when it is gone.
+  pub here: Option<TaskLayer>,
   pub start: bool,
 }
 
@@ -390,17 +397,22 @@ pub enum WaitEvent {
   },
 }
 
-/// A task's new definition, and what the kernel makes of it.
+/// What is changed here of a task, in place of what was.
+#[derive(Clone, Debug)]
 pub struct TaskUpdate {
-  pub next: NextRun,
-  pub restart: RestartMode,
-  pub deps: Vec<TaskSelector>,
-  pub tags: Vec<String>,
-  pub label: Option<String>,
-  /// Refused when the task's definition is no longer this one.
-  pub was: Option<TaskSpec>,
+  pub here: TaskLayer,
+  /// Refused when what was changed is no longer this.
+  pub was: Option<TaskLayer>,
   /// Restart it if it is running, so the new definition applies now.
   pub restart_running: bool,
+}
+
+/// The config entry a task is from, and what it gives over `defaults`.
+#[derive(Clone, Debug)]
+pub struct Rebase {
+  pub id: TaskId,
+  pub origin: Source,
+  pub base: Arc<TaskLayer>,
 }
 
 /// `from` is a task's path or a group's; `place` is where it is listed
@@ -541,6 +553,8 @@ pub enum RegisterError {
   Changed,
   /// The task is not one made from a definition, to replace or copy.
   NoDefinition,
+  /// What is set does not go with the rest the task has.
+  Invalid(String),
   /// A folder is at the path.
   FolderAt(TaskKey),
 }
@@ -577,6 +591,7 @@ impl fmt::Display for RegisterError {
       RegisterError::NoDefinition => {
         f.write_str("the task is not one made from a definition")
       }
+      RegisterError::Invalid(why) => f.write_str(why),
       RegisterError::FolderAt(key) => write!(f, "'{}' is a folder", key),
     }
   }
@@ -603,8 +618,23 @@ pub type Reply<T> = tokio::sync::oneshot::Sender<T>;
 #[derive(Clone, Debug)]
 pub struct TaskDescription {
   pub info: TaskInfo,
-  pub spec: Option<TaskSpec>,
+  pub def: Option<Def>,
+  /// The config entry it is written in; none for the runner's own.
   pub origin: Option<Source>,
+}
+
+impl TaskDescription {
+  /// The keys of what was changed here, `path` for a task moved.
+  pub fn changed_here(&self) -> Vec<String> {
+    let set = self.def.iter().flat_map(|def| def.here().explicit_keys());
+    let path = self.info.path.as_ref().map(TaskPath::as_str);
+    let moved = self.origin.as_ref().is_some_and(|o| !o.is_at(path));
+    moved
+      .then(|| "path".to_string())
+      .into_iter()
+      .chain(set)
+      .collect()
+  }
 }
 
 #[derive(Clone, Debug)]

@@ -1,6 +1,6 @@
 //! Config values written in JavaScript (`!js`). Each is one expression,
-//! evaluated synchronously while the config loads: it reads `ctx` and
-//! `std.path`, has no effects, and its value must be plain data.
+//! evaluated synchronously while the config loads: it reads `ctx`,
+//! `std.path`, and `std.env`. Its value must be plain data.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -347,8 +347,9 @@ mod tests {
   fn an_expression_has_no_effects() {
     // `ctx` is frozen, and strict mode makes writing to it throw.
     assert!(eval("ctx.vars.n = 3").unwrap_err().starts_with("TypeError"));
-    // Only std.path, and not `resolve`, which reads the working directory.
-    assert_eq!(eval("Object.keys(std)"), Ok(yaml("[path]")));
+    // The config API has read-only environment access and path helpers.
+    assert_eq!(eval("Object.keys(std)"), Ok(yaml("[path, env]")));
+    assert_eq!(eval("Object.keys(std.env)"), Ok(yaml("[get]")));
     assert_eq!(eval("typeof std.path.resolve"), Ok(yaml("undefined")));
     // Replacing `Object` doesn't change what a plain object is.
     assert_eq!(eval("(Object = null, {a: 1})"), Ok(yaml("{a: 1}")));

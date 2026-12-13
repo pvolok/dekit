@@ -48,12 +48,36 @@ saving, so the next start begins from `dekit.yaml`.
 The console adds, edits, duplicates, moves, and removes tasks: `<a>`,
 `<e>`, `<C>`, `<J>`/`<K>` or dragging a row, and `<d>`; `<Space>` or a
 right click opens a task's menu. These change the runner, not
-`dekit.yaml`: a config task changed here is marked `•`, and the header
-counts them. Clicking the count writes them back: dekit edits the file in
-place, keeping its comments, and what it can't edit safely it hands to a
-coding agent (`agent` in the user config, |config/user|) or copies as a
-prompt. When `dekit.yaml` changes on disk the header says so; clicking it
-opens the reload dialog.
+`dekit.yaml`, which dekit never writes: a config task with settings
+changed here is marked `•`. They last as long as the runner's saved
+tasks do. To keep a change for good, or share it, make it in
+`dekit.yaml` and reload: once the file says the same, the mark goes
+away, and a task added here that the file now has at its path becomes
+the file's. The header counts the tasks changed here, and a click on it,
+or "Config changes" in the menus, lists them, with `y` to copy them for
+an agent. |cli/tasks-diff| prints the same, and |cli/tasks-dump| the
+tasks whole, as a config.
+
+A task moved to another path, or renamed, is still the one its entry in
+the config makes, and takes what changes there. The deps on it follow it.
+Change its key in the config to keep the new path.
+
+What you set on a task lies over what the config says, until you reset it.
+In the dialog, a value that comes from the config is
+dim; change it and it is set on the task, even if to the same value, so
+the config no longer decides it. An emptied field means none. `<C-r>`
+resets the field to the config's value: on an environment variable just
+that one, on the empty row after them all of them. The values of variables
+are hidden; `<Space>` on one, or a click, shows it.
+
+A duplicate is a task of its own: it has what the original has at that
+moment, and nothing done to the original later changes it.
+
+A dep stays on a task's path. While no task is there, there is nothing to
+wait for; a task that comes to the path later is waited for again.
+
+When `dekit.yaml` changes on disk the header says so too, and the same
+dialog takes or leaves each change.
 
 Script tasks (`script:` in `dekit.yaml`) get `DEKIT_RUNNER_ROOT` and
 `DEKIT_RUNNER_KIND` in their environment, so the script talks to the runner

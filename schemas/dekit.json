@@ -81,36 +81,38 @@
     "taskSettings": {
       "type": "object",
       "properties": {
-        "cwd": { "type": "string" },
-        "env": { "type": "object" },
-        "add_path": { "type": "array", "items": { "type": "string" } },
-        "pty": { "type": "boolean" },
-        "user": { "type": "string", "minLength": 1 },
-        "session": { "enum": ["user", "admin"] },
-        "autostart": { "type": "boolean" },
-        "autorestart": { "enum": ["never", "on-failure", "always"] },
-        "stop": { "$ref": "#/$defs/stop" },
+        "cwd": { "type": ["string", "null"] },
+        "env": { "type": ["object", "null"] },
+        "add_path": { "type": ["array", "null"], "items": { "type": "string" } },
+        "pty": { "type": ["boolean", "null"] },
+        "user": { "type": ["string", "null"], "minLength": 1 },
+        "session": { "enum": ["user", "admin", null] },
+        "autostart": { "type": ["boolean", "null"] },
+        "autorestart": { "enum": ["never", "on-failure", "always", null] },
+        "stop": { "anyOf": [{ "$ref": "#/$defs/stop" }, { "type": "null" }] },
         "log": {
           "oneOf": [
+            { "type": "null" },
             { "type": "boolean" },
             { "type": "string" },
             {
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "enabled": { "type": "boolean" },
-                "dir": { "type": "string" },
-                "file": { "type": "string" },
-                "mode": { "enum": ["append", "truncate"] },
+                "enabled": { "type": ["boolean", "null"] },
+                "dir": { "type": ["string", "null"] },
+                "file": { "type": ["string", "null"] },
+                "mode": { "enum": ["append", "truncate", null] },
                 "append": { "type": "boolean" }
               }
             }
           ]
         },
-        "scrollback_len": { "type": "integer", "minimum": 0 },
-        "mouse_scroll_speed": { "type": "integer", "minimum": 0 }
+        "scrollback_len": { "type": ["integer", "null"], "minimum": 0 },
+        "mouse_scroll_speed": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
+    "stopTimeout": { "anyOf": [{ "$ref": "#/$defs/duration" }, { "type": "null" }] },
     "stop": {
       "description": "A signal name, or an object with at most one of signal, keys, or cmd (none: the one from defaults, else SIGTERM to the process group), plus timeout.",
       "oneOf": [
@@ -119,7 +121,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "timeout": { "$ref": "#/$defs/duration" }
+            "timeout": { "$ref": "#/$defs/stopTimeout" }
           }
         },
         {
@@ -127,12 +129,12 @@
           "additionalProperties": false,
           "required": ["signal"],
           "properties": {
-            "signal": { "$ref": "#/$defs/signal" },
+            "signal": { "anyOf": [{ "$ref": "#/$defs/signal" }, { "type": "null" }] },
             "group": {
               "type": "boolean",
               "description": "false sends the signal to the main process only."
             },
-            "timeout": { "$ref": "#/$defs/duration" }
+            "timeout": { "$ref": "#/$defs/stopTimeout" }
           }
         },
         {
@@ -141,7 +143,7 @@
           "required": ["keys"],
           "properties": {
             "keys": { "type": "array", "items": { "type": "string" } },
-            "timeout": { "$ref": "#/$defs/duration" }
+            "timeout": { "$ref": "#/$defs/stopTimeout" }
           }
         },
         {
@@ -150,7 +152,7 @@
           "required": ["cmd"],
           "properties": {
             "cmd": { "$ref": "#/$defs/argv" },
-            "timeout": { "$ref": "#/$defs/duration" }
+            "timeout": { "$ref": "#/$defs/stopTimeout" }
           }
         }
       ]
@@ -236,37 +238,37 @@
         { "$ref": "#/$defs/taskSettings" },
         {
           "properties": {
-            "label": { "type": "string" },
-            "type": { "enum": ["service", "job"] },
-            "cmd": { "$ref": "#/$defs/argv" },
-            "script": { "type": "string", "pattern": "\\.m?js$" },
+            "label": { "type": ["string", "null"] },
+            "type": { "enum": ["service", "job", null] },
+            "cmd": { "anyOf": [{ "$ref": "#/$defs/argv" }, { "type": "null" }] },
+            "script": { "type": ["string", "null"], "pattern": "\\.m?js$" },
             "deps": {
-              "type": "array",
+              "type": ["array", "null"],
               "description": "Local names are rebased by fragment mounts; prefix / to address the project root.",
               "items": { "type": "string" }
             },
-            "tags": { "type": "array", "items": { "type": "string" } },
-            "ready": { "$ref": "#/$defs/ready" }
+            "tags": { "type": ["array", "null"], "items": { "type": "string" } },
+            "ready": { "anyOf": [{ "$ref": "#/$defs/ready" }, { "type": "null" }] }
           },
           "oneOf": [
-            { "required": ["cmd"] },
-            { "required": ["script"] }
+            { "required": ["cmd"], "properties": { "cmd": { "not": { "type": "null" } } } },
+            { "required": ["script"], "properties": { "script": { "not": { "type": "null" } } } }
           ]
         },
         {
           "oneOf": [
             {
               "title": "service",
-              "properties": { "type": { "const": "service" } }
+              "properties": { "type": { "enum": ["service", null] } }
             },
             {
               "title": "job",
               "required": ["type"],
               "properties": {
                 "type": { "const": "job" },
-                "autorestart": { "enum": ["never", "on-failure"] }
-              },
-              "not": { "required": ["ready"] }
+                "autorestart": { "enum": ["never", "on-failure", null] },
+                "ready": { "type": "null" }
+              }
             }
           ]
         }

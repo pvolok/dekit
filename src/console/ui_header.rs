@@ -27,6 +27,8 @@ pub struct HeaderInfo<'a> {
   pub held: Option<Rect>,
   /// How many changes the config on disk has for the tasks.
   pub config_changes: usize,
+  /// How many tasks were changed, added, or removed here.
+  pub changed_here: usize,
   /// The config on disk does not load.
   pub config_error: bool,
 }
@@ -38,9 +40,9 @@ pub struct HeaderHits {
   pub logo: Option<Rect>,
   /// The runner name; a click opens the runner selector.
   pub runner: Option<Rect>,
-  /// "config changed", or "config error"; a click opens the reload
-  /// dialog, or says why the config does not load.
-  pub reload: Option<Rect>,
+  /// "config changed", or "config error", and "changed here"; a click
+  /// opens the config changes, or says why the config does not load.
+  pub config: [Option<Rect>; 2],
 }
 
 /// The name a runner goes by in the bar: its root's last component, or
@@ -166,13 +168,17 @@ pub fn render_header(
     Some(hit)
   };
   if info.config_error {
-    hits.reload =
+    hits.config[0] =
       badge("\u{2715} config error".to_string(), theme.tasks.failed);
-  } else if info.config_changes > 0 {
-    hits.reload = badge(
-      format!("● config changed: {}", info.config_changes),
-      block.key,
-    );
+  } else {
+    for (hit, (what, count)) in hits.config.iter_mut().zip([
+      ("config changed", info.config_changes),
+      ("changed here", info.changed_here),
+    ]) {
+      if count > 0 {
+        *hit = badge(format!("● {what}: {count}"), block.key);
+      }
+    }
   }
   hits
 }
@@ -219,6 +225,7 @@ mod tests {
       hover,
       held: None,
       config_changes: 0,
+      changed_here: 0,
       config_error: false,
     }
   }
@@ -260,6 +267,7 @@ mod tests {
     let runner = spec(RunnerKind::Project, "/home/me/app");
     let info = HeaderInfo {
       config_changes: 2,
+      changed_here: 3,
       config_error: true,
       ..app_info(Some(&runner), None)
     };
@@ -267,7 +275,33 @@ mod tests {
     let row = row_text(&grid);
     assert!(row.contains(" \u{2715} config error "), "{row}");
     assert!(!row.contains("changed"), "{row}");
-    assert_eq!(hits.reload.map(|hit| hit.x), Some(15));
+    assert_eq!(hits.config[0].map(|hit| hit.x), Some(15));
+  }
+
+  /// Changes in the config and changes made here each have a badge.
+  #[test]
+  fn counts_the_changes_on_both_sides() {
+    let runner = spec(RunnerKind::Project, "/home/me/app");
+    let draw = |config_changes, changed_here| {
+      let mut grid = grid(70);
+      let info = HeaderInfo {
+        config_changes,
+        changed_here,
+        ..app_info(Some(&runner), None)
+      };
+      let hits = render_header(grid.area(), &mut grid, &info, &Theme::dark());
+      (row_text(&grid), hits.config.map(|hit| hit.is_some()))
+    };
+    let (row, hits) = draw(2, 1);
+    assert!(
+      row.contains("● config changed: 2   ● changed here: 1"),
+      "{row}"
+    );
+    assert_eq!(hits, [true, true]);
+    let (row, hits) = draw(0, 1);
+    assert!(row.contains("app   ● changed here: 1"), "{row}");
+    assert_eq!(hits, [false, true]);
+    assert_eq!(draw(0, 0).1, [false, false]);
   }
 
   #[test]
@@ -312,6 +346,7 @@ mod tests {
       &HeaderInfo {
         held: Some(Rect::new(0, 0, 9, 1)),
         config_changes: 0,
+        changed_here: 0,
         config_error: false,
         ..app_info(Some(&runner), Some((30, 0)))
       },
@@ -335,6 +370,7 @@ mod tests {
         hover: None,
         held: None,
         config_changes: 0,
+        changed_here: 0,
         config_error: false,
       },
       &Theme::dark(),

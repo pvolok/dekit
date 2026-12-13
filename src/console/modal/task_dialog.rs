@@ -1,12 +1,22 @@
 //! The dialog that adds, duplicates, and edits a task: every field of a
 //! task entry, the common ones in sight and the rest under "More".
+//!
+//! What it edits is the layer of what is set here, over the task's base.
+//! A field shows what the two give, dim where only the base says it. One
+//! the user changes is set here, to nothing when emptied, whatever the
+//! base says; `<C-r>` leaves it to the base again. No value is compared
+//! with another to tell which it is.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use serde_yaml::{Mapping, Value};
 use unicode_width::UnicodeWidthStr;
 
+use crate::cfg::CfgCx;
 use crate::command::Command;
+use crate::config::duration::parse_duration;
+use crate::config::stop_signal::{Sig, StopSignal};
 use crate::console::{
   keymap::Keymap,
   theme::Theme,
@@ -20,13 +30,21 @@ use crate::kernel::task::{RestartMode, TaskKind};
 use crate::kernel::task_path::{
   TaskPath, is_at_or_under, overlaps, path_name, unique,
 };
+use crate::parse_shell::{split_argv, typed_argv};
 use crate::project::relative_path;
-use crate::spec::{Source, TaskSpec, join_argv, show_value};
+use crate::spec::field::Field as LayerField;
+use crate::spec::layer::{Argv, Deps};
+use crate::spec::{
+  Source, TaskEntryYaml, TaskLayer, format_duration, join_argv, written_path,
+};
 use crate::target::Target;
+use crate::task::ready::{
+  DEFAULT_INTERVAL, Probe, ReadyCheck, ReadyConfig, parse_http_url, parse_tcp,
+};
 use crate::term::{
   CursorStyle, Grid,
   grid::Rect,
-  key::Key,
+  key::{Key, KeyCode, KeyMods},
   mouse::{MouseButton, MouseEvent, MouseEventKind},
   style::Style,
 };
@@ -34,8 +52,12 @@ use crate::term::{
 use super::modal::{IssueError, Modal, ModalResult};
 
 pub enum TaskDialogMode {
-  /// A new task, listed after `after`: a copy of it when `copy`.
-  Add { after: Option<TaskPath>, copy: bool },
+  Add {
+    after: Option<TaskPath>,
+  },
+  Duplicate {
+    source: TaskPath,
+  },
   Edit {
     path: String,
     running: bool,
@@ -48,7 +70,7 @@ impl TaskDialogMode {
   fn own_path(&self) -> Option<&str> {
     match self {
       TaskDialogMode::Edit { path, .. } => Some(path),
-      TaskDialogMode::Add { .. } => None,
+      TaskDialogMode::Add { .. } | TaskDialogMode::Duplicate { .. } => None,
     }
   }
 }
@@ -63,20 +85,25 @@ pub struct DialogContext {
   pub system_shell: bool,
 }
 
+#[derive(Default)]
+enum Submission {
+  #[default]
+  Idle,
+  Saving,
+  /// If the update succeeds but the move fails, keep the accepted layer.
+  UpdatingThenMoving(Box<TaskLayer>),
+}
+
 pub struct TaskDialog {
   mode: TaskDialogMode,
   form: Form,
-  /// The definition being edited; keys the form doesn't show stay.
-  spec: TaskSpec,
-  /// What each field held when the dialog opened.
-  initial: Vec<(String, String)>,
+  /// What the task has where nothing is set here.
+  base: Arc<TaskLayer>,
+  /// The last accepted overrides, including settings the form doesn't show.
+  here: TaskLayer,
   cx: DialogContext,
   error: Option<String>,
-  /// Waiting for the runner to take it.
-  busy: bool,
-  /// The definition an edit sent, first of its commands: what the task
-  /// has if the move after it fails.
-  sent: Option<TaskSpec>,
+  submission: Submission,
   buttons: [Rect; 2],
 }
 
@@ -94,77 +121,78 @@ const READY: [(&str, &str, &str); 6] = [
 const SIGNALS: [&str; 5] =
   ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGKILL"];
 const STOP_KEYS: &str = "keys";
-const ENV_PLACEHOLDER: &str = "NAME=value, or NAME to unset";
 const STOP_CMD: &str = "command";
 
+// A named row keeps its original identity through edits and deletions.
+// New rows have no original variable, even once the user types a name.
+const ENV_VAR: &str = "env.var.";
+const ENV_NEW: &str = "env.new.";
+const ENV_PLACEHOLDER: &str = "NAME=value, or NAME to unset";
+
+/// What is set or left to the base as one, by its first field's id. An
+/// env row is one of its own.
+const SETTINGS: [&str; 11] = [
+  "cmd",
+  "title",
+  "cwd",
+  "type",
+  "restart",
+  "autostart",
+  "deps",
+  "ready",
+  "stop",
+  "stop.timeout",
+  "tags",
+];
+
+/// The setting a field is part of; none for what is not in the entry.
+fn setting_of(id: &str) -> Option<&str> {
+  match id {
+    "script" => Some("cmd"),
+    "stop.value" => Some("stop"),
+    "ready.value" | "ready.interval" | "ready.timeout" => Some("ready"),
+    _ if id.starts_with("env.") => Some(id),
+    _ => SETTINGS.contains(&id).then_some(id),
+  }
+}
+
+type FormResult<T> = Result<T, (Option<&'static str>, String)>;
+
+/// The key a form setting edits in a task layer.
+fn layer_key(setting: &str) -> &str {
+  match setting {
+    "title" => "label",
+    "restart" => "autorestart",
+    "stop" => "stop.signal",
+    key => key,
+  }
+}
+
 impl TaskDialog {
+  /// A dialog on a task that has `here` over `base`.
   pub fn new(
     mode: TaskDialogMode,
-    spec: TaskSpec,
+    base: Arc<TaskLayer>,
+    here: TaskLayer,
     cx: DialogContext,
     path: String,
   ) -> Self {
-    let script = spec.get("script").and_then(Value::as_str);
-    let mut fields = Vec::new();
-    let command = match script {
-      Some(script) => Field::text("script", "Script", script),
-      None => Field::text(
-        "cmd",
-        "Command",
-        &spec.argv().map(|argv| join_argv(&argv)).unwrap_or_default(),
-      )
-      .placeholder("npm run dev"),
-    };
-    let label = spec.label().unwrap_or_default();
-    fields.extend([
-      command,
-      Field::text("title", "Title", label),
+    let mut fields = vec![
+      Field::text("cmd", "Command", "").placeholder("npm run dev"),
+      Field::text("title", "Title", ""),
       Field::text("path", "Task path", &path).placeholder("group/name"),
-    ]);
-    let text = |key: &str| {
-      spec
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-    };
-    let cwd = text("cwd");
-    let shown_cwd = if cwd.is_empty() {
-      cwd
-    } else {
-      relative_path(Path::new(&cwd), &cx.root)
-    };
+    ];
     match &mode {
       TaskDialogMode::Edit { running: true, .. } => fields.push(
         Field::toggle("start", "Restart now", true)
           .hint("or the change applies at its next start"),
       ),
       TaskDialogMode::Edit { running: false, .. } => (),
-      TaskDialogMode::Add { .. } => {
+      TaskDialogMode::Add { .. } | TaskDialogMode::Duplicate { .. } => {
         fields.push(Field::toggle("start", "Start now", true));
       }
     }
 
-    fields.push(Field::section("more", "More", false));
-    fields.push(
-      Field::text("cwd", "Directory", &shown_cwd)
-        .placeholder("the project root")
-        .complete(Completion::Dirs(cx.root.clone())),
-    );
-    let kind = usize::from(spec.kind() == TaskKind::Job);
-    fields.push(Field::choice("type", "Type", &["service", "job"], kind));
-    let restart = spec
-      .get("autorestart")
-      .and_then(Value::as_str)
-      .and_then(|name| RestartMode::ALL.iter().position(|r| r.name() == name))
-      .unwrap_or(0);
-    let names = RestartMode::ALL.map(RestartMode::name);
-    fields.push(Field::choice("restart", "Restart", &names, restart));
-    let autostart = spec.get("autostart") == Some(&Value::Bool(true));
-    fields.push(
-      Field::toggle("autostart", "Autostart", autostart)
-        .hint("started by `up`"),
-    );
     let own = mode.own_path();
     let others: Vec<String> = cx
       .paths
@@ -172,125 +200,347 @@ impl TaskDialog {
       .filter(|p| Some(p.as_str()) != own)
       .cloned()
       .collect();
-    fields.push(
-      Field::text("deps", "Deps", &spec.deps().join(" "))
+    let restart = RestartMode::ALL.map(RestartMode::name);
+    let ready = READY.iter().map(|(_, said, _)| said.to_string()).collect();
+    fields.extend([
+      Field::section("more", "More", false),
+      Field::text("cwd", "Directory", "")
+        .placeholder("the project root")
+        .complete(Completion::Dirs(cx.root.clone())),
+      Field::choice("type", "Type", &["service", "job"], 0),
+      Field::choice("restart", "Restart", &restart, 0),
+      Field::toggle("autostart", "Autostart", false).hint("started by `up`"),
+      Field::text("deps", "Deps", "")
         .placeholder("tasks it needs")
         .complete(Completion::Words(others)),
-    );
-    let env: Vec<String> = spec
-      .get("env")
-      .and_then(Value::as_mapping)
-      .into_iter()
-      .flatten()
-      .filter_map(|(k, v)| {
-        let k = k.as_str()?;
-        Some(match v {
-          Value::Null => k.to_string(),
-          v => {
-            format!("{k}={}", show(v))
-          }
-        })
-      })
-      .collect();
-    for (i, var) in env
-      .iter()
-      .chain(std::iter::once(&String::new()))
-      .enumerate()
-    {
-      let label = if i == 0 { "Env" } else { "" };
-      fields.push(
-        Field::text(&format!("env.{i}"), label, var)
-          .placeholder(ENV_PLACEHOLDER),
-      );
-    }
+      Field::select("ready", "Ready when", ready, 0),
+      Field::text("ready.value", "", "").inline(),
+      Field::text("ready.interval", "Check every", "").placeholder("1s"),
+      Field::text("ready.timeout", "Ready within", "")
+        .placeholder("no limit, or 30s"),
+      Field::select("stop", "Stop with", stop_options(), 0),
+      Field::text("stop.value", "", "").inline(),
+      Field::text("stop.timeout", "Kill after", "").placeholder("10s"),
+      Field::text("tags", "Tags", "").placeholder("words"),
+    ]);
 
-    let ready = spec.get("ready").and_then(Value::as_mapping);
-    let (check, check_value) = ready
-      .and_then(|ready| {
-        READY[1..].iter().enumerate().find_map(|(i, (key, ..))| {
-          ready.get(*key).map(|value| (i + 1, show(value)))
-        })
-      })
-      .unwrap_or((0, String::new()));
-    let ready_value = |key| ready.and_then(|r| r.get(key)).map(show);
-    fields.push(Field::select(
-      "ready",
-      "Ready when",
-      READY.iter().map(|(_, said, _)| said.to_string()).collect(),
-      check,
-    ));
-    fields.push(Field::text("ready.value", "", &check_value).inline());
-    fields.push(
-      Field::text(
-        "ready.interval",
-        "Check every",
-        &ready_value("interval").unwrap_or_default(),
-      )
-      .placeholder("1s"),
-    );
-    fields.push(
-      Field::text(
-        "ready.timeout",
-        "Ready within",
-        &ready_value("timeout").unwrap_or_default(),
-      )
-      .placeholder("no limit, or 30s"),
-    );
-
-    let (stop_with, stop_value, stop_timeout) = stop_of(spec.get("stop"));
-    let mut stop_options: Vec<String> =
-      SIGNALS.iter().map(|s| s.to_string()).collect();
-    if !stop_options.contains(&stop_with)
-      && ![STOP_KEYS, STOP_CMD].contains(&stop_with.as_str())
-    {
-      stop_options.push(stop_with.clone());
-    }
-    stop_options.extend([STOP_KEYS.to_string(), STOP_CMD.to_string()]);
-    let stop_index = stop_options
-      .iter()
-      .position(|option| *option == stop_with)
-      .unwrap_or(0);
-    fields.push(Field::select("stop", "Stop with", stop_options, stop_index));
-    fields.push(Field::text("stop.value", "", &stop_value).inline());
-    fields.push(
-      Field::text("stop.timeout", "Kill after", &stop_timeout)
-        .placeholder("10s"),
-    );
-    let tags = spec.strings("tags").join(" ");
-    fields.push(Field::text("tags", "Tags", &tags).placeholder("words"));
-
-    let form = Form::new(fields);
-    let initial = form
-      .fields
-      .iter()
-      .map(|field| (field.id.clone(), field_value(field)))
-      .collect();
+    let spec = here.on(&base);
     let mut dialog = TaskDialog {
       mode,
-      form,
-      spec,
-      initial,
+      form: Form::new(fields),
+      base,
+      here,
       cx,
       error: None,
-      busy: false,
-      sent: None,
+      submission: Submission::Idle,
       buttons: [Rect::default(); 2],
     };
+    let here = &dialog.here;
+    let stop = here.stop.parts().unwrap_or_default();
+    for (setting, inherited) in [
+      ("cmd", here.cmd.is_inherit() && here.script.is_inherit()),
+      ("title", here.label.is_inherit()),
+      ("cwd", here.cwd.is_inherit()),
+      ("type", here.kind.is_inherit()),
+      ("restart", here.autorestart.is_inherit()),
+      ("autostart", here.autostart.is_inherit()),
+      ("deps", here.deps.is_inherit()),
+      ("ready", here.ready.is_inherit()),
+      ("stop", stop.signal.is_inherit()),
+      ("stop.timeout", stop.timeout.is_inherit()),
+      ("tags", here.tags.is_inherit()),
+    ] {
+      dialog.fill(setting, &spec);
+      dialog.mark(setting, |field| field.inherited = inherited);
+    }
+    dialog.insert_env(&spec);
     dialog.update();
     dialog
   }
 
+  /// What a task added now has where its entry says nothing, known once
+  /// the runner said.
+  fn rebase(&mut self, base: Arc<TaskLayer>) {
+    for setting in SETTINGS {
+      let field = self.form.field(self.id_of(setting));
+      if field.is_some_and(|field| field.inherited) {
+        self.fill(setting, &base);
+      }
+    }
+    // Insert defaults before the new rows, keeping their input and focus.
+    self.base = base.clone();
+    self.insert_env(&base);
+    self.update();
+  }
+
+  /// The id of a setting's first field: a task that runs a script has it
+  /// in place of the command.
+  fn id_of<'a>(&self, setting: &'a str) -> &'a str {
+    match setting {
+      "cmd" if self.form.field("cmd").is_none() => "script",
+      setting => setting,
+    }
+  }
+
+  /// Does `edit` to each field of a setting.
+  fn mark(&mut self, setting: &str, mut edit: impl FnMut(&mut Field)) {
+    for field in &mut self.form.fields {
+      if setting_of(&field.id) == Some(setting) {
+        edit(field);
+      }
+    }
+  }
+
+  fn set_text(&mut self, id: &str, text: &str) {
+    if let Some(field) = self.form.field_mut(id) {
+      field.set_text(text);
+    }
+  }
+
+  fn select(&mut self, id: &str, option: &str) {
+    if let Some(field) = self.form.field_mut(id) {
+      field.select_option(option);
+    }
+  }
+
+  /// Shows what `spec` has of a setting.
+  fn fill(&mut self, setting: &str, spec: &TaskLayer) {
+    let stop = spec.stop.value();
+    match setting {
+      "cmd" => {
+        let id = self.id_of("cmd");
+        let Some(field) = self.form.field_mut(id) else {
+          return;
+        };
+        let (id, label, value) = match spec.script.value() {
+          Some(script) => ("script", "Script", written_path(script)),
+          None => (
+            "cmd",
+            "Command",
+            spec
+              .cmd
+              .value()
+              .map(|argv| join_argv(&argv.0))
+              .unwrap_or_default(),
+          ),
+        };
+        field.id = id.to_string();
+        field.label = label.to_string();
+        field.set_text(&value);
+      }
+      "title" => {
+        self.set_text("title", spec.label.value().map_or("", String::as_str))
+      }
+      "cwd" => {
+        let cwd = spec
+          .cwd
+          .value()
+          .map(|path| relative_path(path, &self.cx.root));
+        self.set_text("cwd", &cwd.unwrap_or_default());
+      }
+      "type" => {
+        let job = spec.kind.value() == Some(&TaskKind::Job);
+        self.select("type", if job { "job" } else { "service" });
+      }
+      "restart" => {
+        let restart = spec
+          .autorestart
+          .value()
+          .copied()
+          .unwrap_or(RestartMode::Never);
+        self.select("restart", restart.name());
+      }
+      "autostart" => {
+        if let Some(field) = self.form.field_mut("autostart") {
+          field.set_on(spec.autostart.value() == Some(&true));
+        }
+      }
+      "deps" => self.set_text(
+        "deps",
+        &spec
+          .deps
+          .value()
+          .map(|deps| deps.0.join(" "))
+          .unwrap_or_default(),
+      ),
+      "ready" => self.fill_ready(spec.ready.value()),
+      "stop" => {
+        let (how, value) = match stop.and_then(|stop| stop.signal.value()) {
+          Some(StopSignal::Signal { sig, .. }) => (sig.name(), String::new()),
+          Some(StopSignal::Keys(keys)) => (
+            STOP_KEYS,
+            keys
+              .iter()
+              .map(|key| key.spec().to_string())
+              .collect::<Vec<_>>()
+              .join(" "),
+          ),
+          Some(StopSignal::Cmd(argv)) => (STOP_CMD, join_argv(argv)),
+          None => (SIGNALS[0], String::new()),
+        };
+        self.select("stop", how);
+        self.set_text("stop.value", &value);
+      }
+      "stop.timeout" => {
+        let timeout = stop.and_then(|stop| stop.timeout.value().copied());
+        self.set_text(
+          "stop.timeout",
+          &timeout.map(format_duration).unwrap_or_default(),
+        );
+      }
+      "tags" => self.set_text(
+        "tags",
+        &spec
+          .tags
+          .value()
+          .map(|tags| tags.join(" "))
+          .unwrap_or_default(),
+      ),
+      _ => (),
+    }
+  }
+
+  fn fill_ready(&mut self, ready: Option<&ReadyConfig>) {
+    let mut every = String::new();
+    let (key, value) = match ready.map(|ready| &ready.check) {
+      Some(ReadyCheck::Log(text)) => ("log", text.clone()),
+      Some(ReadyCheck::Probe { probe, interval }) => {
+        if *interval != DEFAULT_INTERVAL {
+          every = format_duration(*interval);
+        }
+        match probe {
+          Probe::Tcp { host, port } => (
+            "tcp",
+            match host {
+              Some(host) if host.contains(':') => format!("[{host}]:{port}"),
+              Some(host) => format!("{host}:{port}"),
+              None => port.to_string(),
+            },
+          ),
+          Probe::Http(url) => ("http", url.url.clone()),
+          Probe::Cmd { argv } => ("cmd", join_argv(argv)),
+          Probe::File { path } => ("file", written_path(path)),
+        }
+      }
+      Some(ReadyCheck::SdNotify) | None => ("none", String::new()),
+    };
+    let check = READY.iter().find(|(name, ..)| *name == key).unwrap();
+    self.select("ready", check.1);
+    self.set_text("ready.value", &value);
+    self.set_text("ready.interval", &every);
+    let timeout = ready.and_then(|ready| ready.timeout).map(format_duration);
+    self.set_text("ready.timeout", &timeout.unwrap_or_default());
+  }
+
+  fn replace_env(&mut self, spec: &TaskLayer) {
+    self
+      .form
+      .remove_fields(|field| field.id.starts_with("env."));
+    self.insert_env(spec);
+  }
+
+  /// Named rows precede new ones.
+  fn insert_env(&mut self, spec: &TaskLayer) {
+    let base = self.base.env.value();
+    let here = self.here.env.value();
+    let env = spec.env.value();
+    let mut after = "deps";
+    let mut add = |name: &str, text: &str| {
+      let label = if after == "deps" { "Env" } else { "" };
+      let mut field = Field::text(&format!("{ENV_VAR}{name}"), label, text)
+        .placeholder(ENV_PLACEHOLDER);
+      field.inherited = here.and_then(|env| env.get(name)).is_none();
+      if base.is_some_and(|env| env.get(name).is_some()) {
+        field.set_placeholder(&format!("{name} is unset"));
+      }
+      field.masked = true;
+      self.form.insert_after(after, field);
+      after = "env.var";
+    };
+    for (name, value) in env.into_iter().flat_map(|env| &env.0) {
+      add(name, &env_row(name, value));
+    }
+    // A reset also needs rows for local names absent from the base.
+    for name in here.into_iter().flat_map(|here| here.0.keys()) {
+      if env.is_none_or(|env| env.get(name).is_none()) {
+        add(name, "");
+      }
+    }
+    if after != "deps"
+      && let Some(row) = self.form.field_mut("env.new.0")
+    {
+      row.label.clear();
+    }
+  }
+
+  fn add_env_row(&mut self) {
+    let first = self.env_rows().next().is_none();
+    let n = self
+      .env_rows()
+      .filter(|row| row.id.starts_with(ENV_NEW))
+      .count();
+    let label = if first { "Env" } else { "" };
+    let field = Field::text(&format!("{ENV_NEW}{n}"), label, "")
+      .placeholder(ENV_PLACEHOLDER);
+    self
+      .form
+      .insert_after(if first { "deps" } else { "env" }, field);
+  }
+
+  /// Leaves the setting the focus is on to the base again: an env row its
+  /// variable, the empty row all of them.
+  fn reset(&mut self) {
+    let Some(field) = self.form.focused() else {
+      return;
+    };
+    let (id, value) = (field.id.clone(), field.value().trim().to_string());
+    let Some(setting) = setting_of(&id).map(String::from) else {
+      return;
+    };
+    let base = self.base.clone();
+    if !id.starts_with("env.") {
+      self.fill(&setting, &base);
+    } else {
+      let typed = env_name(&value);
+      match id
+        .strip_prefix(ENV_VAR)
+        .or((!typed.is_empty()).then_some(typed))
+      {
+        Some(name) => {
+          let row = base.env.value().and_then(|env| env.get(name));
+          let row = row.map(|value| env_row(name, value));
+          self.set_text(&id, &row.unwrap_or_default());
+        }
+        None => {
+          self.replace_env(&base);
+          for field in &mut self.form.fields {
+            if field.id.starts_with("env.") {
+              (field.touched, field.inherited) = (true, true);
+            }
+          }
+        }
+      }
+    }
+    // Reset is a change too, but what it shows is the base's.
+    self.mark(&setting, |field| {
+      field.touch();
+      field.inherited = true;
+    });
+    self.form.close_lists();
+    self.update();
+  }
+
   fn title(&self) -> &'static str {
     match self.mode {
-      TaskDialogMode::Add { copy: false, .. } => " New task ",
-      TaskDialogMode::Add { copy: true, .. } => " Duplicate task ",
+      TaskDialogMode::Add { .. } => " New task ",
+      TaskDialogMode::Duplicate { .. } => " Duplicate task ",
       TaskDialogMode::Edit { .. } => " Edit task ",
     }
   }
 
   fn action(&self) -> &'static str {
     match self.mode {
-      TaskDialogMode::Add { .. } => "Add",
+      TaskDialogMode::Add { .. } | TaskDialogMode::Duplicate { .. } => "Add",
       TaskDialogMode::Edit { .. } => "Save",
     }
   }
@@ -301,13 +551,16 @@ impl TaskDialog {
         origin: Some(origin),
         ..
       } => Some(format!(
-        "From {}; changes stay here until written back.",
+        "From {}; changes stay here, not in the file.",
         origin.file
       )),
       TaskDialogMode::Edit { origin: None, .. } => {
         Some("Added here; not in the config.".to_string())
       }
-      TaskDialogMode::Add { .. } => None,
+      TaskDialogMode::Add { .. } => {
+        Some("What is dim is from the project's `defaults`.".to_string())
+      }
+      TaskDialogMode::Duplicate { .. } => None,
     }
   }
 
@@ -329,37 +582,8 @@ impl TaskDialog {
       .collect()
   }
 
-  fn changed(&self, id: &str) -> bool {
-    let now = self.form.field(id).map(field_value).unwrap_or_default();
-    let then = self
-      .initial
-      .iter()
-      .find(|(field, _)| field == id)
-      .map(|(_, value)| value.clone())
-      .unwrap_or_default();
-    now != then
-  }
-
-  fn env_changed(&self) -> bool {
-    let now: Vec<String> = self.env_rows();
-    let then: Vec<String> = self
-      .initial
-      .iter()
-      .filter(|(id, value)| id.starts_with("env.") && !value.trim().is_empty())
-      .map(|(_, value)| value.trim().to_string())
-      .collect();
-    now != then
-  }
-
-  fn env_rows(&self) -> Vec<String> {
-    self
-      .form
-      .fields
-      .iter()
-      .filter(|f| f.id.starts_with("env."))
-      .map(|f| f.value().trim().to_string())
-      .filter(|v| !v.is_empty())
-      .collect()
+  fn env_rows(&self) -> impl Iterator<Item = &Field> {
+    self.form.fields.iter().filter(|f| f.id.starts_with("env."))
   }
 
   /// The path the task gets while the path typed is a group, as `web/`,
@@ -392,6 +616,16 @@ impl TaskDialog {
   /// the fields each ready check and way to stop take, what a job takes,
   /// an env row to type into, and what is set under "More".
   fn update(&mut self) {
+    // A setting is set as a whole.
+    for setting in SETTINGS {
+      let mut given = false;
+      self.mark(setting, |field| given |= field.touched && !field.inherited);
+      if given {
+        self.mark(setting, |field| {
+          (field.touched, field.inherited) = (true, false);
+        });
+      }
+    }
     let suggested = self.suggested_path();
     if let Some(field) = self.form.field_mut("path") {
       field.set_suggestion((!suggested.is_empty()).then(|| suggested.clone()));
@@ -418,7 +652,12 @@ impl TaskDialog {
       .map(RestartMode::name)
       .collect();
     if let Some(field) = self.form.field_mut("restart") {
+      let was = field.value().to_string();
       field.set_options(&restart, 1);
+      // Not what the base says any more.
+      if field.value() != was {
+        field.touch();
+      }
     }
     let check = self.ready_check();
     let (key, _, placeholder) = READY[check];
@@ -448,20 +687,13 @@ impl TaskDialog {
       field.set_placeholder(placeholder.unwrap_or_default());
     }
 
-    // An env row typed into gets an empty one after it.
-    let rows: Vec<(String, bool)> = self
-      .form
-      .fields
-      .iter()
-      .filter(|f| f.id.starts_with("env."))
-      .map(|f| (f.id.clone(), f.value().is_empty()))
-      .collect();
-    if let Some((last, false)) = rows.last() {
-      let n = rows.len();
-      self.form.insert_after(
-        last,
-        Field::text(&format!("env.{n}"), "", "").placeholder(ENV_PLACEHOLDER),
-      );
+    // A blank named row still represents an excluded variable.
+    if self
+      .env_rows()
+      .last()
+      .is_none_or(|row| !row.id.starts_with(ENV_NEW) || !row.value().is_empty())
+    {
+      self.add_env_row();
     }
 
     let summary = self.more_summary();
@@ -491,7 +723,7 @@ impl TaskDialog {
     if !self.value("deps").is_empty() {
       set.push("deps".to_string());
     }
-    if !self.env_rows().is_empty() {
+    if self.env_rows().any(|row| !row.value().trim().is_empty()) {
       set.push("env".to_string());
     }
     if kind.takes_ready() && self.ready_check() != 0 {
@@ -530,202 +762,235 @@ impl TaskDialog {
     })
   }
 
-  /// The task the form describes, or the field that is wrong and why.
-  fn build(
-    &mut self,
-  ) -> Result<(String, TaskSpec), (Option<&'static str>, String)> {
-    let mut spec = self.spec.clone();
-    let field = |id: &'static str, err: String| (Some(id), err);
-
-    if self.changed("title")
-      || !matches!(self.mode, TaskDialogMode::Edit { .. })
-    {
-      let title = self.value("title");
-      spec.set_label((!title.is_empty()).then_some(title.as_str()));
-    }
-    if self.form.field("script").is_some() {
-      if self.changed("script") {
-        let script = self.value("script");
-        if script.is_empty() {
-          return Err(field("script", "a task needs a script".into()));
-        }
-        spec.set("script", Some(Value::String(script)));
-      }
-    } else if self.changed("cmd") || spec.get("cmd").is_none() {
-      let line = self.value("cmd");
-      if line.is_empty() {
-        return Err(field("cmd", "a task needs a command".into()));
-      }
-      let argv = crate::parse_shell::typed_argv(&line, self.cx.system_shell)
-        .map_err(|err| field("cmd", err.to_string()))?;
-      spec.set_strings("cmd", argv);
-    }
+  /// The path the form gives the task, or why it can't have it.
+  fn path(&self) -> Result<String, String> {
     let mut path = self.value("path");
     if path.is_empty() || path.ends_with('/') {
       path = self.suggested_path();
     }
     let path = path.trim_matches('/').to_string();
     if path.is_empty() {
-      return Err(field("path", "a task needs a path".to_string()));
+      return Err("a task needs a path".to_string());
     }
-    TaskPath::new(&path).map_err(|err| field("path", err.to_string()))?;
+    TaskPath::new(&path).map_err(|err| err.to_string())?;
     if path.starts_with('@') {
-      return Err(field(
-        "path",
-        "a task here can't be in another space".into(),
-      ));
+      return Err("a task here can't be in another space".into());
     }
     if self.taken(&path) {
-      return Err(field(
-        "path",
-        "taken, or a task is above or under it".into(),
-      ));
+      return Err("taken, or a task is above or under it".into());
     }
+    Ok(path)
+  }
 
-    if self.changed("cwd") {
-      let cwd = self.value("cwd");
-      let cwd = match cwd.as_str() {
-        "" => None,
-        "." => Some(self.cx.root.to_string_lossy().into_owned()),
-        cwd => Some(cwd.to_string()),
+  /// The path the form gives the task and what it sets here, or the field
+  /// that is wrong and why.
+  fn build(&self) -> FormResult<(String, TaskLayer)> {
+    use LayerField::{Clear, Inherit, Set};
+
+    let mut here = self.here.clone();
+    let cx = CfgCx::new(self.cx.root.clone());
+    let run = self.id_of("cmd");
+    let kind = self.kind();
+    if self.value(run).is_empty() {
+      let message = if run == "script" {
+        "a task needs a script"
+      } else {
+        "a task needs a command"
       };
-      spec.set("cwd", cwd.map(Value::String));
+      return Err((Some(run), message.into()));
     }
-    if self.changed("type") {
-      let job = self.kind() == TaskKind::Job;
-      spec.set("type", job.then(|| Value::from("job")));
+    for setting in SETTINGS {
+      let id = self.id_of(setting);
+      let Some(field) = self.form.field(id).filter(|field| field.touched)
+      else {
+        continue;
+      };
+      if field.inherited {
+        here.reset(layer_key(setting));
+        continue;
+      }
+      let value = field.value().trim();
+      let error = |err: anyhow::Error| (Some(id), err.to_string());
+      match setting {
+        "cmd" => {
+          here.reset("cmd");
+          if run == "script" {
+            here.script = Set(cx.parse_path(value).map_err(error)?);
+          } else {
+            here.cmd = Set(Argv(
+              typed_argv(value, self.cx.system_shell).map_err(error)?,
+            ));
+          }
+        }
+        "title" => {
+          here.label =
+            LayerField::of((!value.is_empty()).then(|| value.to_string()))
+        }
+        "cwd" => {
+          here.cwd = if value.is_empty() {
+            Clear
+          } else {
+            Set(cx.parse_path(value).map_err(error)?)
+          }
+        }
+        "type" => here.kind = Set(kind),
+        "restart" => {
+          here.autorestart =
+            Set(RestartMode::from_name(value).expect("a restart option"))
+        }
+        "autostart" => here.autostart = Set(field.on()),
+        "deps" => here.deps = Set(Deps::new(self.words(setting))),
+        "tags" => here.tags = Set(self.words(setting)),
+        "ready" => here.ready = self.ready()?,
+        "stop" => {
+          let signal = self.stop()?;
+          here.stop.edit_parts(|stop| stop.signal = Set(signal));
+        }
+        "stop.timeout" => {
+          let timeout = LayerField::of(self.duration(setting)?);
+          here.stop.edit_parts(|stop| stop.timeout = timeout);
+        }
+        _ => unreachable!("every setting has a field"),
+      }
     }
-    if self.changed("restart") {
-      let restart = self.value("restart");
-      spec.set(
-        "autorestart",
-        (restart != "never" || spec.get("autorestart").is_some())
-          .then(|| Value::String(restart)),
+    // Not in the form for a job. One the base has goes with the type.
+    if !kind.takes_ready() && here.ready.value().is_some() {
+      here.ready = Inherit;
+    }
+    let path = self.path().map_err(|err| (Some("path"), err))?;
+    self.env(&mut here)?;
+    here
+      .on(&self.base)
+      .validate_settings()
+      .map_err(|(key, message)| {
+        let id = if key == "autorestart" { "restart" } else { key };
+        (Some(id), message.into())
+      })?;
+    Ok((path, here))
+  }
+
+  fn duration(&self, id: &'static str) -> FormResult<Option<Duration>> {
+    let value = self.value(id);
+    if value.is_empty() {
+      return Ok(None);
+    }
+    parse_duration(&value)
+      .map(Some)
+      .map_err(|err| (Some(id), err.to_string()))
+  }
+
+  fn ready(&self) -> FormResult<LayerField<ReadyConfig>> {
+    let (check, said, _) = READY[self.ready_check()];
+    if check == "none" {
+      return Ok(LayerField::Clear);
+    }
+    let value = self.value("ready.value");
+    let error = |err| (Some("ready.value"), err);
+    if value.is_empty() {
+      return Err(error(format!("ready when {said}?")));
+    }
+    let check = if check == "log" {
+      ReadyCheck::Log(value)
+    } else {
+      let probe = match check {
+        "tcp" => {
+          let (host, port) = parse_tcp(&value).map_err(error)?;
+          Probe::Tcp { host, port }
+        }
+        "http" => Probe::Http(parse_http_url(&value).map_err(error)?),
+        "cmd" => Probe::Cmd {
+          argv: split_argv(&value).map_err(|err| error(err.to_string()))?,
+        },
+        "file" => Probe::File { path: value.into() },
+        _ => unreachable!("a ready option"),
+      };
+      ReadyCheck::Probe {
+        probe,
+        interval: self.duration("ready.interval")?.unwrap_or(DEFAULT_INTERVAL),
+      }
+    };
+    Ok(LayerField::Set(ReadyConfig {
+      check,
+      timeout: self.duration("ready.timeout")?,
+    }))
+  }
+
+  fn stop(&self) -> FormResult<StopSignal> {
+    let value = self.value("stop.value");
+    let error = |err: anyhow::Error| (Some("stop.value"), err.to_string());
+    match self.value("stop").as_str() {
+      STOP_KEYS => {
+        if value.is_empty() {
+          return Err((Some("stop.value"), "which keys to type?".into()));
+        }
+        let keys = value
+          .split_whitespace()
+          .map(Key::parse)
+          .collect::<anyhow::Result<_>>()
+          .map_err(error)?;
+        Ok(StopSignal::Keys(keys))
+      }
+      STOP_CMD if value.is_empty() => {
+        Err((Some("stop.value"), "what to run?".into()))
+      }
+      STOP_CMD => Ok(StopSignal::Cmd(split_argv(&value).map_err(error)?)),
+      signal => {
+        // Who gets the signal is not in the form: keep it as it was.
+        let was = self.here.stop.over(&self.base.stop);
+        let group = !matches!(
+          was.value().and_then(|stop| stop.signal.value()),
+          Some(StopSignal::Signal { group: false, .. })
+        );
+        let sig = Sig::from_name(signal).expect("a signal option");
+        Ok(StopSignal::Signal { sig, group })
+      }
+    }
+  }
+
+  /// Sets the variables the form gives, and unsets those of the base that
+  /// no row has any more.
+  fn env(&self, here: &mut TaskLayer) -> FormResult<()> {
+    if !self.env_rows().any(|row| row.touched) {
+      return Ok(());
+    }
+    let mut env = here.env.parts().unwrap_or_default();
+    let based = self.base.env.value();
+    let touched = || self.env_rows().filter(|row| row.touched);
+    for row in touched() {
+      let Some(name) = row.id.strip_prefix(ENV_VAR) else {
+        continue;
+      };
+      env.0.shift_remove(name);
+      let gone = !self
+        .env_rows()
+        .any(|row| env_name(row.value().trim()) == name);
+      if !row.inherited
+        && gone
+        && based.is_some_and(|env| env.get(name).is_some())
+      {
+        env.0.insert(name.to_string(), LayerField::Clear);
+      }
+    }
+    for row in touched().filter(|row| !row.inherited) {
+      let text = row.value().trim();
+      if text.is_empty() {
+        continue;
+      }
+      let name = env_name(text);
+      if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err((None, format!("env: '{text}' is not NAME=value")));
+      }
+      let value = LayerField::of(
+        text.split_once('=').map(|(_, value)| value.to_string()),
       );
+      env.0.insert(name.to_string(), value);
     }
-    if self.changed("autostart") {
-      // Said either way: `defaults` may say otherwise.
-      let on = self.form.field("autostart").is_some_and(Field::on);
-      spec.set("autostart", Some(Value::Bool(on)));
-    }
-    if self.env_changed() {
-      let mut env = Mapping::new();
-      for row in self.env_rows() {
-        let (name, value) = match row.split_once('=') {
-          Some((name, value)) => (name.trim(), Value::from(value)),
-          None => (row.as_str(), Value::Null),
-        };
-        if name.is_empty() || name.contains(char::is_whitespace) {
-          return Err((None, format!("env: '{row}' is not NAME=value")));
-        }
-        env.insert(Value::from(name), value);
-      }
-      spec.set("env", (!env.is_empty()).then_some(Value::Mapping(env)));
-    }
-    if self.changed("deps") {
-      spec.set_deps(self.words("deps"));
-    }
-    if self.changed("tags") {
-      spec.set_strings("tags", self.words("tags"));
-    }
-    if !self.kind().takes_ready() {
-      if spec.get("ready").is_some() {
-        spec.set("ready", None);
-      }
-    } else if ["ready", "ready.value", "ready.interval", "ready.timeout"]
-      .iter()
-      .any(|id| self.changed(id))
-    {
-      let (check, said, _) = READY[self.ready_check()];
-      let value = self.value("ready.value");
-      let ready = match check {
-        "none" => None,
-        check => {
-          if value.is_empty() {
-            return Err(field("ready.value", format!("ready when {said}?")));
-          }
-          let mut ready = spec
-            .get("ready")
-            .and_then(Value::as_mapping)
-            .cloned()
-            .unwrap_or_default();
-          for (key, ..) in &READY[1..] {
-            ready.remove(*key);
-          }
-          let value = match (check, value.parse::<u16>()) {
-            ("tcp", Ok(port)) => Value::from(port),
-            ("cmd", _) => {
-              argv_value(&value).map_err(|err| field("ready.value", err))?
-            }
-            _ => Value::String(value),
-          };
-          ready.insert(Value::from(check), value);
-          for (key, id) in
-            [("interval", "ready.interval"), ("timeout", "ready.timeout")]
-          {
-            match self.value(id).as_str() {
-              _ if key == "interval" && check == "log" => ready.remove(key),
-              "" => ready.remove(key),
-              value => ready.insert(key.into(), Value::from(value)),
-            };
-          }
-          Some(Value::Mapping(ready))
-        }
-      };
-      spec.set("ready", ready);
-    }
-    if ["stop", "stop.value", "stop.timeout"]
-      .iter()
-      .any(|id| self.changed(id))
-    {
-      let mut stop = match spec.get("stop") {
-        Some(Value::Mapping(stop)) => stop.clone(),
-        Some(Value::String(signal)) => {
-          Mapping::from_iter([("signal".into(), Value::from(signal.as_str()))])
-        }
-        _ => Mapping::new(),
-      };
-      if self.changed("stop") || self.changed("stop.value") {
-        for key in ["signal", "keys", "cmd"] {
-          stop.remove(key);
-        }
-        let value = self.value("stop.value");
-        match self.value("stop").as_str() {
-          STOP_KEYS => {
-            let keys: Vec<Value> =
-              value.split_whitespace().map(Value::from).collect();
-            if keys.is_empty() {
-              return Err(field("stop.value", "which keys to type?".into()));
-            }
-            stop.remove("group");
-            stop.insert("keys".into(), Value::Sequence(keys));
-          }
-          STOP_CMD => {
-            if value.is_empty() {
-              return Err(field("stop.value", "what to run?".into()));
-            }
-            let cmd =
-              argv_value(&value).map_err(|err| field("stop.value", err))?;
-            stop.remove("group");
-            stop.insert("cmd".into(), cmd);
-          }
-          signal => {
-            stop.insert("signal".into(), Value::from(signal));
-          }
-        }
-      }
-      match self.value("stop.timeout").as_str() {
-        "" => stop.remove("timeout"),
-        timeout => stop.insert("timeout".into(), Value::from(timeout)),
-      };
-      spec.set("stop", (!stop.is_empty()).then_some(Value::Mapping(stop)));
-    }
+    here.env = LayerField::from_parts(env);
+    Ok(())
+  }
 
-    // As the kernel keeps it, so an edit that changes nothing is none.
-    let spec = spec
-      .normalized(&path, &self.cx.root)
-      .map_err(|err| (None, format!("{err:#}")))?;
-    Ok((path, spec))
+  fn busy(&self) -> bool {
+    !matches!(self.submission, Submission::Idle)
   }
 
   fn submit(&mut self) -> ModalResult {
@@ -733,7 +998,7 @@ impl TaskDialog {
       field.error = None;
     }
     self.error = None;
-    let (path, spec) = match self.build() {
+    let (path, here) = match self.build() {
       Ok(built) => built,
       Err((Some(id), err)) => {
         if let Some(field) = self.form.field_mut(id) {
@@ -748,31 +1013,40 @@ impl TaskDialog {
       }
     };
     let start = self.form.field("start").is_some_and(Field::on);
+    let mut submission = Submission::Saving;
     let commands = match &self.mode {
-      // The whole entry: it opened on the `defaults` it gets.
-      TaskDialogMode::Add { after, .. } => vec![Command::Add {
+      // Made from the same entry as the task, `!js` values and all, with
+      // what the dialog sets.
+      TaskDialogMode::Duplicate { source } => vec![Command::Duplicate {
+        target: Target::glob(source.as_str()),
+        name: None,
+        path: Some(Target::glob(&path)),
+        changes: Some(here.changes()),
+        start,
+      }],
+      TaskDialogMode::Add { after } => vec![Command::Add {
         target: Target::glob(&path),
-        spec,
+        spec: here.changes(),
         place: after.clone().map_or(Place::Keep, Place::After),
         start,
-        defaults: false,
-        origin: None,
       }],
       TaskDialogMode::Edit {
         path: old, running, ..
       } => {
         let mut commands = Vec::new();
-        self.sent = None;
-        if spec != self.spec {
-          self.sent = Some(spec.clone());
+        let moving = path != *old;
+        if here != self.here {
           commands.push(Command::Update {
             target: Target::glob(old),
-            spec,
-            was: Some(self.spec.clone()),
+            changes: here.changes(),
+            was: Some(self.here.changes()),
             restart: *running && start,
           });
+          if moving {
+            submission = Submission::UpdatingThenMoving(Box::new(here));
+          }
         }
-        if path != *old {
+        if moving {
           commands.push(Command::Move {
             target: Target::glob(old),
             to: Some(Target::glob(&path)),
@@ -785,73 +1059,36 @@ impl TaskDialog {
         commands
       }
     };
-    self.busy = true;
+    self.submission = submission;
     ModalResult::Issue(commands)
   }
 }
 
-/// A value as one line for a field.
-fn show(value: &Value) -> String {
-  match value {
-    Value::Null => String::new(),
-    Value::Sequence(items) => {
-      join_argv(&items.iter().map(show).collect::<Vec<_>>())
-    }
-    value => show_value(Some(value)),
+/// A variable as a row has it: `NAME=value`, or `NAME` to unset it.
+fn env_row(name: &str, value: &LayerField<String>) -> String {
+  match value.value() {
+    None => name.to_string(),
+    Some(value) => format!("{name}={value}"),
   }
 }
 
-/// How a task's `stop` shows: the way it stops (a signal, `keys`, or
-/// `command`), what to type or run, and the timeout.
-fn stop_of(stop: Option<&Value>) -> (String, String, String) {
-  let default = SIGNALS[0].to_string();
-  match stop {
-    Some(Value::String(signal)) => {
-      (signal.clone(), String::new(), String::new())
-    }
-    Some(Value::Mapping(stop)) => {
-      let timeout = stop.get("timeout").map(show).unwrap_or_default();
-      if let Some(keys) = stop.get("keys") {
-        // Keys are words of their own, not a command line to quote.
-        let keys = match keys {
-          Value::Sequence(keys) => {
-            keys.iter().map(show).collect::<Vec<_>>().join(" ")
-          }
-          keys => show(keys),
-        };
-        (STOP_KEYS.to_string(), keys, timeout)
-      } else if let Some(cmd) = stop.get("cmd") {
-        (STOP_CMD.to_string(), show(cmd), timeout)
-      } else {
-        let signal = stop.get("signal").map_or(default, show);
-        (signal, String::new(), timeout)
-      }
-    }
-    _ => (default, String::new(), String::new()),
-  }
+/// The variable a row is of.
+fn env_name(row: &str) -> &str {
+  row.split_once('=').map_or(row, |(name, _)| name).trim()
 }
 
-/// A command line as the argv a config holds.
-fn argv_value(line: &str) -> Result<Value, String> {
-  let argv =
-    crate::parse_shell::split_argv(line).map_err(|err| err.to_string())?;
-  Ok(Value::Sequence(
-    argv.into_iter().map(Value::String).collect(),
-  ))
-}
-
-fn field_value(field: &Field) -> String {
-  match &field.kind {
-    FieldKind::Toggle(on) | FieldKind::Section { open: on } => on.to_string(),
-    FieldKind::Text { .. } | FieldKind::Choice { .. } => {
-      field.value().to_string()
-    }
-  }
+fn stop_options() -> Vec<String> {
+  let options = SIGNALS.into_iter().chain([STOP_KEYS, STOP_CMD]);
+  options.map(String::from).collect()
 }
 
 impl Modal for TaskDialog {
   fn handle_key(&mut self, key: &Key) -> ModalResult {
-    if self.busy {
+    if self.busy() {
+      return ModalResult::Keep;
+    }
+    if (key.code, key.mods) == (KeyCode::Char('r'), KeyMods::CONTROL) {
+      self.reset();
       return ModalResult::Keep;
     }
     let event = self.form.handle_key(key);
@@ -864,7 +1101,7 @@ impl Modal for TaskDialog {
   }
 
   fn handle_mouse(&mut self, mouse: &MouseEvent) -> ModalResult {
-    if self.busy {
+    if self.busy() {
       return ModalResult::Keep;
     }
     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -882,7 +1119,7 @@ impl Modal for TaskDialog {
   }
 
   fn handle_paste(&mut self, text: &str) -> ModalResult {
-    if !self.busy {
+    if !self.busy() {
       self.form.paste(text);
       self.update();
     }
@@ -892,10 +1129,8 @@ impl Modal for TaskDialog {
   /// Closes on a click outside, unless that would drop what was typed or
   /// what is being saved.
   fn click_outside(&mut self) -> ModalResult {
-    let edited = self.initial.iter().any(|(id, then)| {
-      self.form.field(id).map(field_value).as_ref() != Some(then)
-    });
-    if self.busy || edited {
+    let edited = self.form.fields.iter().any(|field| field.touched);
+    if self.busy() || edited {
       ModalResult::Keep
     } else {
       ModalResult::Close
@@ -903,16 +1138,35 @@ impl Modal for TaskDialog {
   }
 
   fn issued(&mut self, result: Result<(), IssueError>) -> ModalResult {
-    self.busy = false;
+    let submission = std::mem::take(&mut self.submission);
     match result {
       Ok(()) => ModalResult::Close,
       Err(IssueError { done, message }) => {
         // The edit went in: saving again only moves it.
-        if let Some(spec) = self.sent.take().filter(|_| done > 0) {
-          self.spec = spec;
+        if let Submission::UpdatingThenMoving(here) = submission
+          && done > 0
+        {
+          self.here = *here;
+          self.replace_env(&self.here.on(&self.base));
+          for field in &mut self.form.fields {
+            if setting_of(&field.id).is_some() {
+              field.touched = false;
+            }
+          }
+          self.form.focus("path");
+          self.update();
         }
         self.error = Some(message);
         ModalResult::Keep
+      }
+    }
+  }
+
+  fn defaults(&mut self, defaults: &TaskEntryYaml) {
+    if let TaskDialogMode::Add { .. } = self.mode {
+      match TaskLayer::from_flat(defaults) {
+        Ok(base) => self.rebase(Arc::new(base)),
+        Err(err) => log::warn!("Can't read the runner's defaults: {err:#}"),
       }
     }
   }
@@ -940,7 +1194,7 @@ impl Modal for TaskDialog {
     grid.cursor_style = CursorStyle::BlinkingBar;
 
     let mut row = buttons_row;
-    let action = if self.busy {
+    let action = if self.busy() {
       format!("[ {}… ]", self.action())
     } else {
       format!("[ {} ]", self.action())
@@ -964,6 +1218,9 @@ impl Modal for TaskDialog {
 
     let submit = self.action().to_lowercase();
     let mut hints = vec![("<Tab>", "next")];
+    if self.form.focused().is_some_and(|f| f.mask().is_some()) {
+      hints.push(("<Space>", "show the value"));
+    }
     let enter = match self.form.focused().map(|f| &f.kind) {
       Some(FieldKind::Text { complete, .. })
         if !matches!(complete, Completion::None) =>
@@ -979,6 +1236,13 @@ impl Modal for TaskDialog {
       Some(FieldKind::Section { open: false }) => "show",
       _ => submit.as_str(),
     };
+    let resets = self
+      .form
+      .focused()
+      .is_some_and(|field| setting_of(&field.id).is_some() && !field.inherited);
+    if resets {
+      hints.push(("<C-r>", "reset"));
+    }
     hints.extend([("<CR>", enter), ("<Esc>", "cancel")]);
     draw_hints(grid, area, &hints, &style);
   }
@@ -987,7 +1251,8 @@ impl Modal for TaskDialog {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::term::key::{KeyCode, KeyMods};
+  use serde_yaml::Value;
+  use std::path::Path;
 
   fn cx() -> DialogContext {
     DialogContext {
@@ -1007,6 +1272,12 @@ mod tests {
     }
   }
 
+  /// Focuses the row of a variable and shows its value.
+  fn reveal(dialog: &mut TaskDialog, id: &str) {
+    dialog.form.focus(id);
+    dialog.handle_key(&key(KeyCode::Char(' ')));
+  }
+
   fn issued(result: ModalResult) -> Vec<Command> {
     match result {
       ModalResult::Issue(commands) => commands,
@@ -1019,9 +1290,9 @@ mod tests {
     let mut dialog = TaskDialog::new(
       TaskDialogMode::Add {
         after: Some(TaskPath::new("web/api").unwrap()),
-        copy: false,
       },
-      TaskSpec::default(),
+      Arc::default(),
+      TaskLayer::default(),
       cx(),
       "web/".into(),
     );
@@ -1060,11 +1331,9 @@ mod tests {
   #[test]
   fn refuses_a_taken_path_and_a_bad_command_in_place() {
     let mut dialog = TaskDialog::new(
-      TaskDialogMode::Add {
-        after: None,
-        copy: false,
-      },
-      TaskSpec::default(),
+      TaskDialogMode::Add { after: None },
+      Arc::default(),
+      TaskLayer::default(),
       cx(),
       String::new(),
     );
@@ -1076,11 +1345,9 @@ mod tests {
     assert!(dialog.form.field("cmd").unwrap().error.is_some());
 
     let mut dialog = TaskDialog::new(
-      TaskDialogMode::Add {
-        after: None,
-        copy: false,
-      },
-      TaskSpec::default(),
+      TaskDialogMode::Add { after: None },
+      Arc::default(),
+      TaskLayer::default(),
       cx(),
       String::new(),
     );
@@ -1106,7 +1373,8 @@ mod tests {
         running: true,
         origin: None,
       },
-      spec.clone(),
+      Arc::new(layer(&spec)),
+      TaskLayer::default(),
       cx(),
       "web/api".into(),
     );
@@ -1118,7 +1386,7 @@ mod tests {
     ));
     dialog.form.focus("title");
     typed(&mut dialog, "API");
-    dialog.form.focus("env.1");
+    dialog.form.focus("env.new.0");
     typed(&mut dialog, "B=2");
     dialog.form.focus("path");
     dialog.handle_key(&Key::new(KeyCode::Char('u'), KeyMods::CONTROL));
@@ -1127,7 +1395,7 @@ mod tests {
     let [
       Command::Update {
         target,
-        spec: new,
+        changes: new,
         was: Some(was),
         restart: true,
       },
@@ -1136,19 +1404,49 @@ mod tests {
     else {
       panic!("{commands:?}")
     };
-    // Made from what the task had when the dialog opened.
-    assert_eq!(*was, spec);
+    // Made from what was set when the dialog opened: nothing.
+    assert_eq!(*was, TaskEntryYaml::default());
     assert_eq!(target.to_string(), "web/api");
     assert_eq!(to.to_string(), "api");
-    assert_eq!(new.label(), Some("API"));
-    assert_eq!(
-      new.get("env").unwrap(),
-      &serde_yaml::from_str::<Value>("{A: '1', B: '2'}").unwrap()
+    // What was touched, and nothing else.
+    assert_eq!(*new, changes("{label: API, env: {B: '2'}}"));
+  }
+
+  /// A duplicate is one command: a copy of the task that has what the
+  /// dialog says.
+  #[test]
+  fn a_duplicate_is_a_copy_with_what_the_dialog_says() {
+    let mut dialog = TaskDialog::new(
+      TaskDialogMode::Duplicate {
+        source: TaskPath::new("web/api").unwrap(),
+      },
+      Arc::new(layer(&canonical("{cmd: [api]}"))),
+      TaskLayer {
+        label: crate::spec::field::Field::Set("api 2".into()),
+        ..TaskLayer::default()
+      },
+      cx(),
+      "web/api_2".into(),
     );
-    // Untouched keys keep how they were written.
-    assert_eq!(new.get("autorestart"), spec.get("autorestart"));
-    assert_eq!(new.get("log"), spec.get("log"));
-    assert_eq!(new.get("cwd"), spec.get("cwd"));
+    typed(&mut dialog, " --v2");
+    let commands = issued(dialog.handle_key(&key(KeyCode::Enter)));
+    let [
+      Command::Duplicate {
+        target,
+        name: None,
+        path: Some(path),
+        changes: Some(here),
+        start: true,
+      },
+    ] = &commands[..]
+    else {
+      panic!("{commands:?}")
+    };
+    assert_eq!(
+      (target.to_string(), path.to_string()),
+      ("web/api".into(), "web/api_2".into())
+    );
+    assert_eq!(*here, changes("{cmd: [api, --v2], label: api 2}"));
   }
 
   /// An edit that went in before its move failed is not sent again:
@@ -1177,12 +1475,82 @@ mod tests {
     );
   }
 
-  /// A spec as the kernel keeps one, which the dialog edits.
-  fn canonical(yaml: &str) -> TaskSpec {
-    serde_yaml::from_str::<TaskSpec>(yaml)
+  #[test]
+  fn a_failed_move_keeps_both_sides_of_an_env_rename() {
+    let mut dialog = edit("{cmd: [api], env: {A: a}}");
+    reveal(&mut dialog, "env.var.A");
+    dialog.handle_key(&Key::new(KeyCode::Char('u'), KeyMods::CONTROL));
+    typed(&mut dialog, "B=b");
+    dialog.set_text("path", "api");
+    let commands = issued(dialog.submit());
+    assert!(matches!(
+      &commands[..],
+      [Command::Update { .. }, Command::Move { .. }]
+    ));
+    let failed = IssueError {
+      done: 1,
+      message: "move failed".into(),
+    };
+    assert!(matches!(dialog.issued(Err(failed)), ModalResult::Keep));
+    assert_eq!(dialog.value("env.var.A"), "A");
+    assert_eq!(dialog.value("env.var.B"), "B=b");
+    assert_eq!(dialog.form.focused().unwrap().id, "path");
+
+    dialog.form.focus("env.new.0");
+    dialog.handle_key(&Key::new(KeyCode::Char('r'), KeyMods::CONTROL));
+    assert_eq!(dialog.value("env.var.A"), "A=a");
+    let commands = issued(dialog.submit());
+    let [
+      Command::Update {
+        changes: here,
+        was: Some(was),
+        ..
+      },
+      Command::Move { .. },
+    ] = &commands[..]
+    else {
+      panic!("{commands:?}");
+    };
+    assert_eq!(*was, changes("{env: {A: null, B: b}}"));
+    assert_eq!(*here, TaskEntryYaml::default());
+  }
+
+  #[test]
+  fn a_failed_update_can_be_retried_without_losing_edits() {
+    let mut dialog = edit("{cmd: [api]}");
+    typed(&mut dialog, " --v2");
+    dialog.set_text("path", "api");
+    let first = issued(dialog.submit());
+    assert!(matches!(
+      dialog.handle_key(&key(KeyCode::Enter)),
+      ModalResult::Keep
+    ));
+    let failed = IssueError {
+      done: 0,
+      message: "update failed".into(),
+    };
+    assert!(matches!(dialog.issued(Err(failed)), ModalResult::Keep));
+    let retry = issued(dialog.submit());
+    assert_eq!(first, retry);
+  }
+
+  fn layer(flat: &TaskEntryYaml) -> TaskLayer {
+    TaskLayer::from_flat(flat).unwrap()
+  }
+
+  /// What is set here, as it is kept.
+  fn changes(yaml: &str) -> TaskEntryYaml {
+    let here = serde_yaml::from_str::<TaskEntryYaml>(yaml).unwrap();
+    let here = TaskLayer::from_changes(&here, Path::new("/proj")).unwrap();
+    here.changes()
+  }
+
+  /// All that an entry gives, as it is kept.
+  fn canonical(yaml: &str) -> TaskEntryYaml {
+    let spec = serde_yaml::from_str::<TaskEntryYaml>(yaml).unwrap();
+    TaskLayer::from_entry(&spec, Path::new("/proj"))
       .unwrap()
-      .normalized("web/api", Path::new("/proj"))
-      .unwrap()
+      .entry()
   }
 
   /// A paste goes into the field with the focus, on one line; a click
@@ -1199,24 +1567,31 @@ mod tests {
   }
 
   fn edit(spec: &str) -> TaskDialog {
+    edit_over(spec, "{}")
+  }
+
+  /// The dialog on a task with `here` set over `base`.
+  fn edit_over(base: &str, here: &str) -> TaskDialog {
+    let here = serde_yaml::from_str::<TaskEntryYaml>(here).unwrap();
     TaskDialog::new(
       TaskDialogMode::Edit {
         path: "web/api".into(),
         running: false,
         origin: None,
       },
-      canonical(spec),
+      Arc::new(layer(&canonical(base))),
+      TaskLayer::from_changes(&here, Path::new("/proj")).unwrap(),
       cx(),
       "web/api".into(),
     )
   }
 
-  fn saved(dialog: &mut TaskDialog) -> TaskSpec {
+  fn saved(dialog: &mut TaskDialog) -> TaskEntryYaml {
     let commands = issued(dialog.handle_key(&key(KeyCode::Enter)));
-    let [Command::Update { spec, .. }] = &commands[..] else {
+    let [Command::Update { changes: here, .. }] = &commands[..] else {
       panic!("{commands:?}")
     };
-    spec.clone()
+    here.clone()
   }
 
   fn choose(dialog: &mut TaskDialog, id: &str, option: &str) {
@@ -1234,6 +1609,77 @@ mod tests {
   fn shown(dialog: &TaskDialog, id: &str) -> bool {
     let index = dialog.form.fields.iter().position(|f| f.id == id).unwrap();
     dialog.form.shown(index)
+  }
+
+  #[test]
+  fn an_equivalent_edit_needs_no_update() {
+    let mut dialog = edit_over(
+      "{cmd: [api]}",
+      "{cwd: /proj/web, deps: [cache, db], stop: {timeout: 1m}}",
+    );
+    for (id, value) in [
+      ("cwd", "./tmp/../web"),
+      ("deps", "db cache db"),
+      ("stop.timeout", "60s"),
+    ] {
+      let field = dialog.form.field_mut(id).unwrap();
+      field.set_text(value);
+      field.touch();
+    }
+    assert!(matches!(dialog.submit(), ModalResult::Close));
+  }
+
+  #[test]
+  fn editing_a_signal_keeps_the_group_and_unshown_settings() {
+    let mut dialog = edit_over(
+      "{cmd: [api], stop: {signal: SIGINT, group: false}}",
+      "{pty: false, stop: {timeout: 3s}, log: {enabled: true}}",
+    );
+    choose(&mut dialog, "stop", "SIGTERM");
+    assert_eq!(
+      saved(&mut dialog),
+      changes(
+        "{pty: false, stop: {signal: SIGTERM, group: false, timeout: 3s}, \
+         log: {enabled: true}}"
+      ),
+    );
+  }
+
+  #[test]
+  fn invalid_edits_point_to_the_field() {
+    for (id, value, reason) in [
+      ("script", "web.sh", ".js or .mjs"),
+      ("tags", "web dynamic", "runner's tag"),
+      ("cwd", "<CONFIG_DIR>/web", "not supported"),
+      ("stop.timeout", "25h", "longer than 24h"),
+    ] {
+      let mut dialog = edit("{script: /proj/web.js}");
+      let field = dialog.form.field_mut(id).unwrap();
+      field.set_text(value);
+      field.touch();
+      let (field, message) = dialog.build().unwrap_err();
+      assert_eq!(field, Some(id));
+      assert!(message.contains(reason), "{message}");
+    }
+  }
+
+  #[test]
+  fn editing_a_ready_timeout_preserves_the_check() {
+    for check in [
+      "log: listening",
+      "tcp: '[::1]:5432', interval: 250ms",
+      "http: http://localhost:3000/health",
+      "cmd: [check, 'two words']",
+      "file: ./web.ready",
+    ] {
+      let mut dialog = edit(&format!("{{cmd: [api], ready: {{{check}}}}}"));
+      dialog.form.focus("ready.timeout");
+      typed(&mut dialog, "30s");
+      assert_eq!(
+        saved(&mut dialog),
+        changes(&format!("{{ready: {{{check}, timeout: 30s}}}}")),
+      );
+    }
   }
 
   #[test]
@@ -1274,44 +1720,143 @@ mod tests {
     );
   }
 
-  /// A new task's dialog opens on the `defaults` it gets, and adds the
-  /// whole entry: what is cleared there stays cleared.
+  /// A new task's dialog sends what was typed and no more: the runner
+  /// adds `defaults`, and the dialog says so.
   #[test]
-  fn a_new_task_shows_its_defaults_and_can_leave_them() {
+  fn a_new_task_sends_only_what_was_typed() {
     let mut dialog = TaskDialog::new(
-      TaskDialogMode::Add {
-        after: None,
-        copy: false,
-      },
-      serde_yaml::from_str(
-        "{autostart: true, cwd: /proj/sub, env: {RUST_LOG: debug}}",
-      )
-      .unwrap(),
+      TaskDialogMode::Add { after: None },
+      Arc::default(),
+      TaskLayer::default(),
       cx(),
       String::new(),
     );
-    assert_eq!(dialog.value("cwd"), "sub");
-    assert_eq!(dialog.value("env.0"), "RUST_LOG=debug");
-    assert!(dialog.form.field("autostart").is_some_and(Field::on));
+    assert!(dialog.note().unwrap().contains("`defaults`"));
     typed(&mut dialog, "pg");
-    for id in ["cwd", "env.0"] {
-      dialog.form.focus(id);
-      dialog.handle_key(&Key::new(KeyCode::Char('u'), KeyMods::CONTROL));
-    }
     let commands = issued(dialog.handle_key(&key(KeyCode::Enter)));
-    let [
-      Command::Add {
-        spec,
-        defaults: false,
-        ..
-      },
-    ] = &commands[..]
-    else {
+    let [Command::Add { spec, .. }] = &commands[..] else {
       panic!("{commands:?}")
     };
-    assert_eq!(spec.get("cwd"), None);
-    assert_eq!(spec.get("env"), None);
-    assert_eq!(spec.get("autostart"), Some(&Value::Bool(true)));
+    assert_eq!(*spec, canonical("{cmd: [pg]}"));
+  }
+
+  /// Emptied is none, whatever the entry says; reset is what it says,
+  /// shown dim. Setting a field to what the entry says sets it all the
+  /// same.
+  #[test]
+  fn a_field_is_set_emptied_or_reset() {
+    let reset = |dialog: &mut TaskDialog, id: &str| {
+      dialog.form.focus(id);
+      dialog.handle_key(&Key::new(KeyCode::Char('r'), KeyMods::CONTROL));
+    };
+    let empty = |dialog: &mut TaskDialog, id: &str| {
+      dialog.form.focus(id);
+      dialog.handle_key(&Key::new(KeyCode::Char('u'), KeyMods::CONTROL));
+    };
+    let base = "{cmd: [api], label: API, cwd: /proj/a, deps: [db], tags: [t]}";
+    let mut dialog = edit(base);
+    assert!(dialog.form.fields.iter().all(|f| {
+      f.inherited || setting_of(&f.id).is_none() || f.id == "env.new.0"
+    }));
+    for id in ["title", "cwd", "deps", "tags"] {
+      empty(&mut dialog, id);
+      assert!(!dialog.form.field(id).unwrap().inherited);
+    }
+    let none = "{label: null, cwd: null, deps: [], tags: []}";
+    assert_eq!(saved(&mut dialog), changes(none));
+
+    let mut dialog = edit_over(base, "{cmd: [mine], label: Mine, cwd: null}");
+    assert_eq!(dialog.value("title"), "Mine");
+    assert_eq!(dialog.value("cwd"), "");
+    assert!(!dialog.form.field("cwd").unwrap().inherited);
+    for id in ["cmd", "title", "cwd"] {
+      reset(&mut dialog, id);
+      assert!(dialog.form.field(id).unwrap().inherited);
+    }
+    assert_eq!(dialog.value("cwd"), "a");
+    assert_eq!(saved(&mut dialog), TaskEntryYaml::default());
+
+    let mut dialog = edit("{cmd: [api], autostart: true}");
+    dialog.form.focus("autostart");
+    dialog.handle_key(&key(KeyCode::Char(' ')));
+    dialog.handle_key(&key(KeyCode::Char(' ')));
+    assert_eq!(saved(&mut dialog), changes("{autostart: true}"));
+  }
+
+  /// Each variable is set, unset, or reset by itself; the empty row
+  /// resets them all.
+  #[test]
+  fn each_variable_is_a_field_of_its_own() {
+    let ctrl = |c| Key::new(KeyCode::Char(c), KeyMods::CONTROL);
+    let base = "{cmd: [api], env: {A: a, B: b, C: c}}";
+    let mut dialog = edit(base);
+    reveal(&mut dialog, "env.var.A");
+    dialog.handle_key(&ctrl('u'));
+    reveal(&mut dialog, "env.var.B");
+    typed(&mut dialog, "2");
+    let here = "{env: {A: null, B: b2}}";
+    assert_eq!(saved(&mut dialog), changes(here));
+
+    // Opened again, the one unset has a row that says so.
+    let mut dialog = edit_over(base, here);
+    assert_eq!(dialog.env_rows().count(), 4);
+    assert_eq!(dialog.value("env.var.A"), "A");
+    dialog.form.focus("env.var.A");
+    dialog.handle_key(&ctrl('r'));
+    assert_eq!(dialog.value("env.var.A"), "A=a");
+    assert_eq!(saved(&mut dialog), changes("{env: {B: b2}}"));
+
+    let mut dialog = edit_over(base, here);
+    dialog.form.focus("env.new.0");
+    dialog.handle_key(&ctrl('r'));
+    assert_eq!(saved(&mut dialog), TaskEntryYaml::default());
+
+    let mut dialog = edit_over(base, "{env: {FUTURE: null}}");
+    reveal(&mut dialog, "env.var.B");
+    typed(&mut dialog, "2");
+    assert_eq!(saved(&mut dialog), changes("{env: {FUTURE: null, B: b2}}"));
+  }
+
+  #[test]
+  fn new_rows_do_not_collide_with_variable_names() {
+    let mut dialog = edit("{cmd: [api], env: {new.0: old}}");
+    dialog.form.focus("env.new.0");
+    typed(&mut dialog, "OTHER=added");
+    reveal(&mut dialog, "env.var.new.0");
+    typed(&mut dialog, "2");
+    assert_eq!(
+      saved(&mut dialog),
+      changes("{env: {new.0: old2, OTHER: added}}"),
+    );
+  }
+
+  /// A new task shows the project's `defaults` once the runner says them,
+  /// under what was typed by then, and sets none of them.
+  #[test]
+  fn a_new_task_shows_the_defaults() {
+    let mut dialog = TaskDialog::new(
+      TaskDialogMode::Add { after: None },
+      Arc::default(),
+      TaskLayer::default(),
+      cx(),
+      String::new(),
+    );
+    typed(&mut dialog, "pg");
+    dialog.form.focus("env.new.0");
+    typed(&mut dialog, "B=2");
+    let defaults = "{autostart: true, stop: SIGINT, env: {A: a}}";
+    dialog.defaults(&serde_yaml::from_str(defaults).unwrap());
+    assert_eq!(dialog.form.focused().unwrap().id, "env.new.0");
+    assert_eq!(dialog.value("cmd"), "pg");
+    assert_eq!(dialog.value("stop"), "SIGINT");
+    assert!(dialog.form.field("autostart").unwrap().on());
+    let rows: Vec<&str> = dialog.env_rows().map(Field::value).collect();
+    assert_eq!(rows, ["A=a", "B=2", ""]);
+    let commands = issued(dialog.handle_key(&key(KeyCode::Enter)));
+    let [Command::Add { spec, .. }] = &commands[..] else {
+      panic!("{commands:?}")
+    };
+    assert_eq!(*spec, canonical("{cmd: [pg], env: {B: '2'}}"));
   }
 
   #[test]
@@ -1326,7 +1871,65 @@ mod tests {
     let spec = saved(&mut dialog);
     assert_eq!(spec.get("type"), Some(&Value::from("job")));
     assert_eq!(spec.get("autorestart"), Some(&Value::from("on-failure")));
+    // Not set: made a service again, it has the entry's check.
     assert_eq!(spec.get("ready"), None);
+  }
+
+  /// A value of the task shows once asked for, and takes no keys before;
+  /// one typed here is in sight.
+  #[test]
+  fn values_of_variables_are_hidden_until_shown() {
+    let drawn = |dialog: &mut TaskDialog| {
+      let size = crate::term::Size {
+        width: 80,
+        height: 40,
+      };
+      let mut grid = Grid::new(size, 0);
+      dialog.render(&mut grid, &Keymap::default(), &Theme::dark());
+      (0..40)
+        .map(|row| grid.row_text(row) + "\n")
+        .collect::<String>()
+    };
+    let mut dialog = edit("{cmd: [api], env: {TOKEN: secret}}");
+    dialog.form.focus("env.var.TOKEN");
+    let text = drawn(&mut dialog);
+    assert!(text.contains("TOKEN=••••"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+    typed(&mut dialog, "x");
+    dialog.handle_paste("y");
+    assert!(matches!(dialog.submit(), ModalResult::Close));
+
+    reveal(&mut dialog, "env.var.TOKEN");
+    assert!(drawn(&mut dialog).contains("TOKEN=secret"));
+    typed(&mut dialog, "2");
+    assert_eq!(saved(&mut dialog), changes("{env: {TOKEN: secret2}}"));
+  }
+
+  /// `defaults` that come while a list is open add rows before it.
+  #[test]
+  fn defaults_leave_an_open_list_where_it_is() {
+    let mut dialog = TaskDialog::new(
+      TaskDialogMode::Add { after: None },
+      Arc::default(),
+      TaskLayer::default(),
+      cx(),
+      String::new(),
+    );
+    dialog.form.focus("stop");
+    dialog.handle_key(&key(KeyCode::Char(' ')));
+    let defaults = "{env: {A: a, B: b}}";
+    dialog.defaults(&serde_yaml::from_str(defaults).unwrap());
+    let mut grid = Grid::new(
+      crate::term::Size {
+        width: 80,
+        height: 40,
+      },
+      0,
+    );
+    dialog.render(&mut grid, &Keymap::default(), &Theme::dark());
+    dialog.handle_key(&key(KeyCode::Char('j')));
+    dialog.handle_key(&key(KeyCode::Enter));
+    assert_eq!(dialog.value("stop"), "SIGINT");
   }
 
   #[test]
@@ -1352,9 +1955,22 @@ mod tests {
     choose(&mut dialog, "stop", "SIGINT");
     dialog.form.focus("stop.timeout");
     dialog.handle_key(&Key::new(KeyCode::Char('u'), KeyMods::CONTROL));
+    // Emptied, it is the limit of nobody: not the entry's 5s.
     assert_eq!(
       saved(&mut dialog).get("stop").unwrap(),
-      &serde_yaml::from_str::<Value>("{signal: SIGINT}").unwrap()
+      &serde_yaml::from_str::<Value>("{signal: SIGINT, timeout: null}")
+        .unwrap()
+    );
+  }
+
+  #[test]
+  fn changing_the_stop_timeout_keeps_a_cleared_method() {
+    let mut dialog = edit_over("{cmd: [up], stop: SIGINT}", "{stop: null}");
+    dialog.form.focus("stop.timeout");
+    typed(&mut dialog, "9s");
+    assert_eq!(
+      saved(&mut dialog),
+      changes("{stop: {signal: null, timeout: 9s}}")
     );
   }
 }

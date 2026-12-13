@@ -1,6 +1,5 @@
 //! The project a runner runs: its config as last loaded, the base a
-//! reload and a write-back compare the config on disk and the tasks
-//! with, and a watch on the files the config on disk is read from.
+//! reload compares the config on disk and the tasks with, and a watch on the files the config on disk is read from.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
 use crate::config::{config::Config, watch::ConfigWatch};
-use crate::spec::{Base, Source, TaskSpec};
+use crate::spec::Base;
 use crate::task::config_tasks::config_base;
 
 pub struct Project {
@@ -40,7 +39,7 @@ impl Project {
     })
   }
 
-  /// Held by a reload or a write-back carried out, and by what reads the
+  /// Held by a reload carried out, and by what reads the
   /// tasks with the base: one at a time, each against what the last one
   /// left.
   pub async fn syncing(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -99,7 +98,7 @@ impl Project {
     self.state().base.clone()
   }
 
-  /// The base of tasks restored from a save (`saved_base`).
+  /// The base of tasks restored from a save.
   pub fn set_base(&self, base: Base) {
     self.state().base = base;
     self.changed();
@@ -107,26 +106,6 @@ impl Project {
 
   fn changed(&self) {
     self.changes.send_modify(|n| *n = n.wrapping_add(1));
-  }
-
-  /// Entries written into `config`, the config on disk, as they read
-  /// back: each says what it says now, or is gone from it. A new one goes
-  /// where `config` has it.
-  pub fn record(
-    &self,
-    config: &Config,
-    entries: Vec<(Source, Option<TaskSpec>)>,
-  ) {
-    let order = config.sources();
-    let mut state = self.state();
-    for (source, spec) in entries {
-      match spec {
-        Some(spec) => state.base.set(source, spec, &order),
-        None => state.base.remove(&source),
-      }
-    }
-    drop(state);
-    self.changed();
   }
 
   /// Loads the config on disk as the runner loaded it, with the
@@ -165,50 +144,5 @@ pub fn relative_path(path: &Path, dir: &Path) -> String {
     Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
     Ok(rest) => crate::spec::written_path(rest),
     Err(_) => crate::spec::written_path(path),
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-  use crate::config::task::TaskConfig;
-  use crate::test_util::source;
-
-  fn config(keys: &[&str]) -> Config {
-    let mut config = Config::make_default();
-    config.tasks = keys
-      .iter()
-      .map(|key| TaskConfig {
-        path: (*key).into(),
-        source: Some(source(key)),
-        ..TaskConfig::default()
-      })
-      .collect();
-    config
-  }
-
-  fn keys(project: &Project) -> Vec<String> {
-    project.base().sources().map(|s| s.key.clone()).collect()
-  }
-
-  /// An entry written takes its place in the base where the config has
-  /// it; one renamed or removed leaves it, and the rest stay as they are.
-  #[test]
-  fn an_entry_written_takes_its_place_in_the_base() {
-    let project = Project::new(Arc::new(config(&["api", "db", "old"])));
-    // `api` renamed in the file, and a task of the runner's own saved
-    // first.
-    let now = config(&["mine", "web/api", "db"]);
-    let spec = Some(TaskSpec::with_cmd(vec!["api".into()]));
-    project
-      .record(&now, vec![(source("web/api"), spec), (source("api"), None)]);
-    assert_eq!(keys(&project), ["web/api", "db", "old"]);
-    project.record(&now, vec![(source("mine"), Some(TaskSpec::default()))]);
-    assert_eq!(keys(&project), ["mine", "web/api", "db", "old"]);
-    let base = project.base();
-    assert_eq!(
-      base.get(&source("web/api")).and_then(TaskSpec::argv),
-      Some(vec!["api".into()])
-    );
   }
 }

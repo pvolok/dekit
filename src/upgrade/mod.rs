@@ -151,7 +151,7 @@ mod unix {
       live_fd: runner.live_fd,
       listener_fd: runner.listener_fd,
       connections,
-      ..snap::Snapshot::new(&runner.spec, kernel, config_base)
+      ..snap::Snapshot::new(&runner.spec, kernel, &config_base)
     }
   }
 

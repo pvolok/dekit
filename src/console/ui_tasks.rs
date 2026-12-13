@@ -38,24 +38,6 @@ pub fn render_tasks(
   if state.quitting {
     block.title(" QUITTING ", style.alert);
   }
-  // Changes here not in the config, in the color of the marks on the
-  // tasks they are on; a click offers to write them back.
-  // Where it was drawn last, for the hover.
-  let hovered = state
-    .unsaved_hit
-    .take()
-    .zip(state.hover)
-    .is_some_and(|(hit, (x, y))| hit.contains(x, y));
-  let unsaved = state.config.unsaved();
-  if unsaved > 0 {
-    let text = format!(" \u{2022} {unsaved} unsaved ");
-    let mut bg = theme.block.bg;
-    if hovered {
-      bg = bg.blend(theme.block.text, 24);
-    }
-    let attrs = Style::default().bg(bg.into()).fg(theme.block.key.into());
-    state.unsaved_hit = block.title_right(&text, attrs);
-  }
   let inner = block.inner();
   let accent = Style::default()
     .bg(theme.block.bg.into())
@@ -150,13 +132,8 @@ pub fn render_tasks(
       }
       Node::Group(_) => (path.name(), "/"),
     };
-    // A config task or folder changed here and not written back.
-    let edited = match node {
-      Node::Task(task) => state.config.edited.contains(&task.id),
-      Node::Group(group) => group
-        .folder
-        .is_some_and(|id| state.config.edited.contains(&id)),
-    };
+    // A config task with settings changed here.
+    let edited = matches!(node, Node::Task(task) if task.changed_here());
     // A task (or a collapsed group holding one) that signalled while unseen.
     let attention = match node {
       Node::Task(task) => task.attention,
@@ -384,7 +361,10 @@ mod tests {
       wanted,
       live,
       spec: None,
+      changes: None,
+      base: None,
       origin: None,
+      moved: false,
       attention: false,
       progress: None,
     };
@@ -495,7 +475,10 @@ mod tests {
         wanted: true,
         live: true,
         spec: None,
+        changes: None,
+        base: None,
         origin: None,
+        moved: false,
         attention: false,
         progress: None,
       },
@@ -513,7 +496,6 @@ mod tests {
       pending: Default::default(),
       quitting: false,
       header: Default::default(),
-      unsaved_hit: None,
       hover: None,
       toast: None,
       config: ConfigStatus::default(),
@@ -580,7 +562,10 @@ mod tests {
         wanted: true,
         live: true,
         spec: None,
+        changes: None,
+        base: None,
         origin: None,
+        moved: false,
         attention: false,
         progress: Some(Progress::Normal(42)),
       },
@@ -597,7 +582,6 @@ mod tests {
       pending: Default::default(),
       quitting: false,
       header: Default::default(),
-      unsaved_hit: None,
       hover: None,
       toast: None,
       config: ConfigStatus::default(),

@@ -58,7 +58,7 @@ task acts on the selected one, as from a key; given `task: $event`, it
 acts on the task the event happened to: `{action: restart-task, task:
 $event}`. `start-task`, `stop-task`, `kill-task`, `veto-task`,
 `restart-task`, `force-restart-task`, `rename-task`, `duplicate-task`,
-`save-to-config`, and `attention` take `task`.
+and `attention` take `task`.
 
 Each console attached to the runner runs its bindings: with two open,
 `restart-task` restarts the task twice.
@@ -129,20 +129,6 @@ In the console, `<P>` lists the runner in focus, then the projects, then
 the other running runners. Picking one switches the console to it
 (starting its runner if it is not up), or selects its group when
 all-projects mode is on.
-
-## Agent
-
-The console can hand a write-back the file editor can't do safely to a
-coding agent: it runs the agent as a task, with a prompt that lists the
-changes as its last argument, and once the task ends, checks that the
-config reads back as asked (|start/runners|).
-
-:::fields kind=config
-- key: agent.cmd
-  type: "string | string[]"
-  default: "[claude] when it is installed"
-  desc: The agent's command; the prompt is added after it.
-:::
 
 ## Keymap
 
@@ -288,7 +274,8 @@ In `term_copy`: `<Esc>` copy-mode-leave, `v` copy-mode-end, `c`
 copy-mode-copy, `h` `j` `k` `l` or the arrows copy-mode-move, and
 the same scroll keys. Other actions: focus-tasks, focus-term, restart-all,
 force-restart-all, veto-task, close-current-modal, duplicate-task (a
-copy without the dialog), bell, notify (as in |config/user#events|), show-reload, show-write-back, save-to-config,
+copy without the dialog), bell, notify (as in |config/user#events|), show-reload
+(the config changes),
 show-main-menu (the
 menu under the `dekit` badge, also by clicking it), detach, quit (stops
 the runner without saving, like |cli/runner/stop|),

@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::kernel_message::{MakeCopy, Place, ScreenHandle, TaskSelector};
 use super::task_key::TaskSpaceId;
 use super::task_path::TaskPath;
-use crate::spec::{Source, TaskSpec};
+use crate::spec::{Def, Source, TaskSpec};
 
 #[derive(
   Clone,
@@ -88,7 +89,7 @@ impl TaskCmd {
 /// log.
 #[derive(Clone, Debug)]
 pub struct Run {
-  pub spec: TaskSpec,
+  pub spec: Arc<TaskSpec>,
   pub path: Option<TaskPath>,
 }
 
@@ -99,7 +100,25 @@ pub struct NextRun {
   pub kind: TaskKind,
   pub ready: ReadyMode,
   pub stop_timeout: Duration,
-  pub spec: Option<TaskSpec>,
+  pub def: Option<Def>,
+}
+
+impl NextRun {
+  /// What runs of `def` start from.
+  pub fn of(def: Def) -> NextRun {
+    let spec = def.spec();
+    NextRun {
+      kind: spec.kind,
+      ready: match &spec.ready {
+        Some(ready) => ReadyMode::Reported {
+          timeout: ready.timeout,
+        },
+        None => ReadyMode::Immediate,
+      },
+      stop_timeout: spec.stop_timeout,
+      def: Some(def),
+    }
+  }
 }
 
 impl fmt::Debug for TaskCmd {
@@ -503,10 +522,10 @@ pub struct TaskHandle {
   pub label: Option<String>,
   pub vt: Option<ScreenHandle>,
   pub tags: Vec<String>,
-  /// The definition as written that its current or last run started
-  /// from, without its deps: they are the task's edges.
-  pub spec: Option<TaskSpec>,
-  /// The config entry it is written in; none for the runner's own.
+  /// The definition its current or last run started from. Its deps are
+  /// the task's edges, whatever it says.
+  pub def: Option<Def>,
+  /// Where it comes from: what it has otherwise was changed here.
   pub origin: Option<Source>,
   /// Makes a copy of it from its definition.
   pub make_copy: Option<MakeCopy>,
@@ -520,15 +539,15 @@ impl TaskHandle {
     self.kind = next.kind;
     self.ready = next.ready;
     self.stop_timeout = next.stop_timeout;
-    self.spec = next.spec;
+    self.def = next.def;
     changed
   }
 
-  /// The definition as written that its next run starts from.
-  pub fn def_spec(&self) -> Option<&TaskSpec> {
+  /// The definition its next run starts from.
+  pub fn def(&self) -> Option<&Def> {
     match &self.next {
-      Some(next) => next.spec.as_ref(),
-      None => self.spec.as_ref(),
+      Some(next) => next.def.as_ref(),
+      None => self.def.as_ref(),
     }
   }
 
@@ -629,8 +648,8 @@ pub struct TaskDef {
   pub restart: RestartMode,
   /// How long a stop may take before the hard kill.
   pub stop_timeout: Duration,
-  /// Resolved at registration; each selector must match at least one
-  /// registered task, so the graph stays acyclic by construction.
+  /// Tasks that must be there at registration. A task made from a
+  /// definition has the edges its deps say, here or not.
   pub deps: Vec<TaskSelector>,
   /// Pinned at registration, so it starts at once.
   pub pinned: bool,
@@ -645,8 +664,8 @@ pub struct TaskDef {
   pub place: Place,
   pub vt: Option<ScreenHandle>,
   pub tags: Vec<String>,
-  /// The definition as written: the kernel keeps it but for its deps.
-  pub spec: Option<TaskSpec>,
+  /// Its definition; the kernel keeps the task's edges as its deps say.
+  pub def: Option<Def>,
   pub origin: Option<Source>,
   /// What the next run starts from, for a task restored with a run that
   /// started from an older definition (`kind`, `ready`, `stop_timeout`
@@ -671,7 +690,7 @@ impl Default for TaskDef {
       place: Place::Last,
       vt: None,
       tags: Vec::new(),
-      spec: None,
+      def: None,
       origin: None,
       next: None,
       make_copy: None,

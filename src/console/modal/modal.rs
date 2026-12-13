@@ -12,12 +12,10 @@ pub enum ModalResult {
   Issue(Vec<Command>),
   /// Close the modal and carry the reload out as chosen.
   ApplyReload(Box<crate::reload::Plan>),
-  /// Close the modal and write back the items at the paths `chosen`,
-  /// with the runner's own tasks `include`d.
-  WriteBack {
-    include: Vec<crate::kernel::task::TaskId>,
-    chosen: Vec<String>,
-    how: super::write_back::How,
+  /// Keep the modal open, and put the text on the clipboard.
+  Copy {
+    text: String,
+    toast: &'static str,
   },
 }
 
@@ -66,6 +64,10 @@ pub trait Modal: Send {
       Err(_) => ModalResult::Keep,
     }
   }
+
+  /// What the runner gives a task added now where its entry says
+  /// nothing.
+  fn defaults(&mut self, _defaults: &crate::spec::TaskEntryYaml) {}
 
   fn area(&self, frame: Rect) -> Rect {
     let (w, h) = self.size(frame);

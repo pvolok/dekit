@@ -1,7 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use serde_yaml::Value;
 
 use crate::cfg::{CfgCx, CfgNode, FromCfg};
 
@@ -45,22 +44,6 @@ impl TaskLogConfig {
 
   pub fn mode(&self) -> LogMode {
     self.mode.unwrap_or(LogMode::Append)
-  }
-
-  /// The log of a copy of the task. A file named the same for every task
-  /// stays the original's: the copy logs under its own name in the
-  /// directory, or nowhere without one.
-  pub fn for_copy(&self) -> TaskLogConfig {
-    match &self.file {
-      Some(file) if !names_each_task(&file.to_string_lossy()) => {
-        TaskLogConfig {
-          enabled: self.dir.as_ref().map_or(Some(false), |_| self.enabled),
-          file: None,
-          ..self.clone()
-        }
-      }
-      _ => self.clone(),
-    }
   }
 
   pub fn merged(&self, child: &TaskLogConfig) -> TaskLogConfig {
@@ -110,7 +93,8 @@ impl TaskLogConfig {
 }
 
 /// Whether a log file template gives each task a file of its own.
-fn names_each_task(file: &str) -> bool {
+pub fn names_each_task(file: &Path) -> bool {
+  let file = file.to_string_lossy();
   ["{name}", "{id}", "{pid}"].iter().any(|t| file.contains(t))
 }
 
@@ -133,74 +117,12 @@ pub fn default_log_filename(name: &str) -> String {
   }
 }
 
-impl FromCfg for TaskLogConfig {
-  fn from_cfg(node: &CfgNode<'_>, cx: &CfgCx) -> Result<Self> {
-    Ok(parse_log_config(node, cx)?.unwrap_or_else(TaskLogConfig::disabled))
-  }
-}
-
 impl FromCfg for LogMode {
   fn from_cfg(node: &CfgNode<'_>, _cx: &CfgCx) -> Result<Self> {
     match node.as_str()? {
       "append" => Ok(LogMode::Append),
       "truncate" => Ok(LogMode::Truncate),
       _ => Err(node.error("Expected `append` or `truncate`")),
-    }
-  }
-}
-
-fn parse_log_config(
-  node: &CfgNode<'_>,
-  cx: &CfgCx,
-) -> Result<Option<TaskLogConfig>> {
-  match node.raw() {
-    Value::Null => Ok(None),
-    Value::Bool(false) => Ok(Some(TaskLogConfig::disabled())),
-    Value::Bool(true) => Ok(Some(TaskLogConfig {
-      enabled: Some(true),
-      dir: None,
-      file: None,
-      mode: None,
-    })),
-    Value::String(_) => Ok(Some(TaskLogConfig::with_dir(cx.path(node)?))),
-    Value::Mapping(_) => {
-      let obj = node.as_obj()?;
-      obj.known_keys(&["enabled", "dir", "file", "mode", "append"])?;
-
-      let enabled = obj.default("enabled", true, cx)?;
-
-      let dir = match obj.get("dir") {
-        Some(dir) if !dir.is_null() => Some(cx.path(&dir)?),
-        _ => None,
-      };
-
-      let file = match obj.get("file") {
-        Some(file) if !file.is_null() => Some(cx.path(&file)?),
-        _ => None,
-      };
-
-      let mode = match (obj.get("mode"), obj.get("append")) {
-        (Some(_), Some(append)) => {
-          return Err(append.error("Use either `mode` or `append`, not both"));
-        }
-        (Some(mode), None) => Some(mode.parse::<LogMode>(cx)?),
-        (None, Some(append)) => Some(if append.as_bool()? {
-          LogMode::Append
-        } else {
-          LogMode::Truncate
-        }),
-        (None, None) => None,
-      };
-
-      Ok(Some(TaskLogConfig {
-        enabled: Some(enabled),
-        dir,
-        file,
-        mode,
-      }))
-    }
-    Value::Number(_) | Value::Sequence(_) | Value::Tagged(_) => {
-      Err(node.error("Expected bool, string, object, or null"))
     }
   }
 }

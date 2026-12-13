@@ -20,9 +20,10 @@ pub mod runner;
 mod spec;
 pub mod target;
 mod task;
+mod tasks_diff;
+mod tasks_dump;
 pub mod term;
 mod term_driver;
 #[cfg(test)]
 mod test_util;
 mod upgrade;
-mod write_back;

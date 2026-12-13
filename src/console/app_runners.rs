@@ -3,7 +3,7 @@
 //! list shows every runner; the others on this machine found as they
 //! start; and what the config of each would change, kept current.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use crate::console::{
   app::{EventWhat, TaskEvent},
   keymap::Ran,
   link::{Link, RunnerEvent, is_code, socket_connector},
+  modal::reload::change_counts,
   state::ConfigStatus,
   task_tree::Node,
   task_view::TaskView,
@@ -27,12 +28,12 @@ use crate::kernel::{
   task_path::{TaskPath, path_name, unique},
 };
 use crate::protocol::{
-  RpcRequest, RpcState, RpcTaskInfo, codes,
-  rpc::{RpcListed, WriteBackResult},
+  RpcRequest, RpcState, RpcTaskInfo, codes, rpc::RpcListed,
 };
-use crate::reload::ReloadResult;
+use crate::reload::{Plan, ReloadResult};
 use crate::runner::{RunnerSpec, lockfile};
 use crate::target::Target;
+use crate::tasks_diff::TasksDiff;
 
 use super::{App, AppMsg, list_path};
 
@@ -105,17 +106,6 @@ impl Order {
     (self.0.iter())
       .find(|(_, listed)| **listed == after)
       .map(|(id, _)| *id)
-  }
-}
-
-impl Runner {
-  /// Its id for a task or folder the list has.
-  pub fn remote_of(&self, local: TaskId) -> Option<TaskId> {
-    self
-      .local
-      .iter()
-      .find(|(_, id)| **id == local)
-      .map(|(remote, _)| *remote)
   }
 }
 
@@ -418,6 +408,7 @@ impl App {
     let remote_after = after;
     let after = self.local_after(runner, after);
     let local = self.alloc();
+    let moved = is_moved(&info);
     let view = TaskView {
       id: local,
       runner: id,
@@ -429,6 +420,9 @@ impl App {
       wanted: info.state.wanted,
       live: info.state.live,
       spec: info.spec,
+      changes: info.changes,
+      base: info.base,
+      moved,
       origin: info.origin,
       attention: false,
       progress: info.progress.map(Into::into),
@@ -506,7 +500,10 @@ impl App {
     let local = *local;
     let mut redefined = false;
     self.state.tasks.update(local, |task| {
+      task.moved = is_moved(&info);
       redefined = task.spec != info.spec
+        || task.changes != info.changes
+        || task.base != info.base
         || task.origin != info.origin
         || task.label != info.label;
       task.label = info.label;
@@ -515,6 +512,8 @@ impl App {
       task.wanted = info.state.wanted;
       task.live = info.state.live;
       task.spec = info.spec;
+      task.changes = info.changes;
+      task.base = info.base;
       task.origin = info.origin;
       task.progress = info.progress.map(Into::into);
     });
@@ -619,18 +618,16 @@ impl App {
     }
   }
 
-  fn status_in(&mut self, id: RunnerId, status: anyhow::Result<RemoteStatus>) {
-    let Some(runner) = self.runner(id) else {
-      return;
-    };
-    let local = |remote: &TaskId| runner.local.get(remote).copied();
+  fn status_in(
+    &mut self,
+    id: RunnerId,
+    status: anyhow::Result<(usize, usize)>,
+  ) {
     let status = match status {
-      Ok(status) => ConfigStatus {
+      Ok((changes, here)) => ConfigStatus {
         broken: false,
-        changes: status.changes,
-        edited: status.edited.iter().filter_map(local).collect(),
-        removed: status.removed,
-        own: HashSet::new(),
+        changes,
+        here,
       },
       Err(err) => {
         if !is_code(&err, codes::BAD_CONFIG) {
@@ -649,28 +646,13 @@ impl App {
     self.sync_status();
   }
 
-  /// The status shown: the marks of every runner, and the counts of the
-  /// one in focus.
+  /// The status shown: that of the runner in focus.
   pub(super) fn sync_status(&mut self) {
-    let own = (self.state.tasks.iter())
-      .filter(|task| task.origin.is_none() && task.spec.is_some())
-      .filter(|task| {
-        self
-          .runner(task.runner)
-          .is_some_and(|runner| runner.link.runner().is_some())
-      })
-      .map(|task| task.id)
-      .collect();
-    let edited = (self.runners.iter())
-      .flat_map(|runner| runner.status.edited.iter().copied())
-      .collect();
     let focused = self.focused();
     self.state.config = ConfigStatus {
       broken: focused.is_some_and(|runner| runner.status.broken),
       changes: focused.map_or(0, |runner| runner.status.changes),
-      removed: focused.map_or(0, |runner| runner.status.removed),
-      edited,
-      own,
+      here: focused.map_or(0, |runner| runner.status.here),
     };
     self.dirty = true;
   }
@@ -805,42 +787,31 @@ fn list_key(link: &Link) -> (String, Option<&Path>) {
   (base_name(link).to_lowercase(), root)
 }
 
-/// What a runner's config would change, by its ids.
-struct RemoteStatus {
-  changes: usize,
-  edited: Vec<TaskId>,
-  removed: usize,
+/// Whether the task is at another path than its config entry.
+fn is_moved(info: &RpcTaskInfo) -> bool {
+  let origin = info.origin.as_ref();
+  origin.is_some_and(|origin| !origin.is_at(Some(&info.path)))
 }
 
-/// Asks a runner what a reload would change, and what writing back would
-/// write; only reads.
-async fn status(link: &Link) -> anyhow::Result<RemoteStatus> {
-  let reload = link.request(RpcRequest::Reload {
+/// How many changes the config has, and how many were made here; only
+/// reads.
+async fn status(link: &Link) -> anyhow::Result<(usize, usize)> {
+  let (plan, diff) = config_changes(link).await?;
+  Ok(change_counts(&plan, &diff))
+}
+
+/// What a reload has to offer, and what the tasks have otherwise than the
+/// config; only reads.
+pub(super) async fn config_changes(
+  link: &Link,
+) -> anyhow::Result<(Plan, TasksDiff)> {
+  let dry = RpcRequest::Reload {
     apply: false,
     plan: None,
-  });
-  let written = link.request(RpcRequest::WriteBack {
-    include: Vec::new(),
-    paths: None,
-    prompt: false,
-    plan: None,
-  });
-  let reload: ReloadResult = serde_json::from_value(reload.await?)?;
-  // As many as the reload dialog lists.
-  let changes = reload.plan.len();
-  let written: WriteBackResult = serde_json::from_value(written.await?)?;
-  let edited = (written.items.iter())
-    .filter(|item| item.kind == "changed")
-    .filter_map(|item| item.task)
-    .collect();
-  let removed = (written.items.iter())
-    .filter(|item| item.kind == "removed")
-    .count();
-  Ok(RemoteStatus {
-    changes,
-    edited,
-    removed,
-  })
+  };
+  let reload: ReloadResult = serde_json::from_value(link.request(dry).await?)?;
+  let diff = link.request(RpcRequest::TasksDiff {}).await?;
+  Ok((reload.plan, serde_json::from_value(diff)?))
 }
 
 enum Listed {
@@ -1044,8 +1015,6 @@ mod tests {
       spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
       place,
       start: false,
-      defaults: true,
-      origin: None,
     };
 
     run(add("alpha", Place::Keep)).await;
@@ -1232,8 +1201,6 @@ mod tests {
       spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
       place: Place::Keep,
       start: false,
-      defaults: true,
-      origin: None,
     };
     let mut kernels = Vec::new();
     let mut links = Vec::new();
@@ -1325,8 +1292,6 @@ mod tests {
       spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
       place: Place::Keep,
       start: false,
-      defaults: true,
-      origin: None,
     };
     let mut kernels = Vec::new();
     let mut links = Vec::new();
@@ -1439,8 +1404,6 @@ mod tests {
       spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
       place: Place::Keep,
       start: false,
-      defaults: true,
-      origin: None,
     };
     execute(&pc, &config, &add).await.unwrap();
     let open = async |root: Option<&str>| {
@@ -1593,8 +1556,6 @@ mod tests {
             spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
             place: Place::Keep,
             start: false,
-            defaults: true,
-            origin: None,
           };
           execute(&pc, &config, &add).await.unwrap();
         }
@@ -1682,6 +1643,8 @@ mod tests {
           live: false,
         },
         spec: None,
+        changes: None,
+        base: None,
         origin: None,
         progress: None,
         run: 0,

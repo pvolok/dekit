@@ -1,208 +1,77 @@
-//! A task's definition as written: an entry of `tasks:` in dekit.yaml
-//! with `defaults` applied and every path made absolute. Runtime tasks
-//! have one too, built from what `add` was given. The kernel keeps it
-//! next to the task so it can be shown, edited, saved, compared with the
-//! config, and written back to it.
+//! Task definitions (`layer`) and their YAML representation ([`TaskEntryYaml`]).
+//! [`Source`] identifies an entry in the config. [`Base`] records the entries
+//! the runner last loaded.
 
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use crate::cfg::{CfgCx, CfgDoc};
-use crate::config::stop_signal::StopSignal;
-use crate::config::task::{CmdConfig, TASK_KEYS, TaskConfig, task_from_cfg};
-use crate::config::task_log::{LogMode, TaskLogConfig};
-use crate::config::writer;
-use crate::kernel::task::TaskKind;
 use crate::parse_shell::split_argv;
-use crate::task::ready::{DEFAULT_INTERVAL, Probe, ReadyCheck};
 
+pub mod field;
+pub mod flow;
+pub mod layer;
+
+pub use layer::{Def, TaskLayer, TaskSpec};
+
+/// A YAML mapping for a task entry under `tasks:`.
+/// The runner and console also use this shape for defaults and partial
+/// overrides. [`TaskLayer`] holds the parsed task settings.
 #[derive(
   Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize,
 )]
 #[serde(transparent)]
-pub struct TaskSpec(pub Mapping);
+pub struct TaskEntryYaml {
+  pub values: Mapping,
+}
 
-impl TaskSpec {
+impl From<Mapping> for TaskEntryYaml {
+  fn from(values: Mapping) -> Self {
+    Self { values }
+  }
+}
+
+impl TaskEntryYaml {
   /// A task that runs this argv.
-  pub fn with_cmd(argv: Vec<String>) -> TaskSpec {
-    let mut spec = TaskSpec::default();
+  pub fn with_cmd(argv: Vec<String>) -> TaskEntryYaml {
+    let mut spec = TaskEntryYaml::default();
     spec.set_strings("cmd", argv);
     spec
   }
 
-  /// The entry a task config reads back as.
-  pub fn from_config(cfg: &TaskConfig) -> TaskSpec {
-    let mut spec = TaskSpec::default();
-    let s = |text: &str| Value::String(text.to_string());
-    let strings = |items: &[String]| {
-      Value::Sequence(items.iter().map(|item| s(item)).collect())
-    };
-    if let Some(label) = &cfg.label {
-      spec.set("label", Some(s(label)));
-    }
-    if cfg.kind == TaskKind::Job {
-      spec.set("type", Some(s("job")));
-    }
-    match &cfg.cmd {
-      Some(CmdConfig::Cmd { cmd }) => spec.set("cmd", Some(strings(cmd))),
-      Some(CmdConfig::Script { script }) => {
-        spec.set("script", Some(s(&written_path(script))))
-      }
-      None => (),
-    }
-    spec.set_deps(cfg.deps.clone());
-    spec.set_strings("tags", cfg.tags.clone());
-    if let Some(ready) = &cfg.ready {
-      let mut map = Mapping::new();
-      match &ready.check {
-        ReadyCheck::Log(text) => {
-          map.insert(s("log"), s(text));
-        }
-        ReadyCheck::SdNotify => {
-          map.insert(s("sd_notify"), Value::Bool(true));
-        }
-        ReadyCheck::Probe { probe, interval } => {
-          let (key, value) = match probe {
-            Probe::Tcp { host: None, port } => ("tcp", Value::from(*port)),
-            Probe::Tcp {
-              host: Some(host),
-              port,
-            } => {
-              let host = if host.contains(':') {
-                format!("[{host}]")
-              } else {
-                host.clone()
-              };
-              ("tcp", s(&format!("{host}:{port}")))
-            }
-            Probe::Http(url) => ("http", s(&url.url)),
-            Probe::Cmd { argv } => ("cmd", strings(argv)),
-            Probe::File { path } => ("file", s(&written_path(path))),
-          };
-          map.insert(s(key), value);
-          if *interval != DEFAULT_INTERVAL {
-            map.insert(s("interval"), s(&format_duration(*interval)));
-          }
-        }
-      }
-      if let Some(timeout) = ready.timeout {
-        map.insert(s("timeout"), s(&format_duration(timeout)));
-      }
-      spec.set("ready", Some(Value::Mapping(map)));
-    }
-    if let Some(cwd) = &cfg.cwd {
-      spec.set("cwd", Some(s(&written_path(Path::new(cwd)))));
-    }
-    if let Some(env) = &cfg.env {
-      let map = env
-        .iter()
-        .map(|(k, v)| (s(k), v.as_deref().map_or(Value::Null, s)))
-        .collect();
-      spec.set("env", Some(Value::Mapping(map)));
-    }
-    if let Some(add_path) = &cfg.add_path {
-      let items = add_path.iter().map(|path| s(&written_path(path))).collect();
-      spec.set("add_path", Some(Value::Sequence(items)));
-    }
-    if let Some(pty) = cfg.pty {
-      spec.set("pty", Some(Value::Bool(pty)));
-    }
-    if let Some(user) = &cfg.user {
-      spec.set("user", Some(s(user)));
-    }
-    if let Some(session) = cfg.session {
-      spec.set("session", Some(s(session.name())));
-    }
-    if let Some(autostart) = cfg.autostart {
-      spec.set("autostart", Some(Value::Bool(autostart)));
-    }
-    if let Some(restart) = cfg.autorestart {
-      spec.set("autorestart", Some(s(restart.name())));
-    }
-    if let Some(stop) = &cfg.stop {
-      let mut map = Mapping::new();
-      match &stop.signal {
-        Some(StopSignal::Signal { sig, group }) => {
-          map.insert(s("signal"), s(sig.name()));
-          if !group {
-            map.insert(s("group"), Value::Bool(false));
-          }
-        }
-        Some(StopSignal::Keys(keys)) => {
-          let keys = keys.iter().map(|key| s(&key.spec().to_string()));
-          map.insert(s("keys"), Value::Sequence(keys.collect()));
-        }
-        Some(StopSignal::Cmd(argv)) => {
-          map.insert(s("cmd"), strings(argv));
-        }
-        None => (),
-      }
-      if let Some(timeout) = stop.timeout {
-        map.insert(s("timeout"), s(&format_duration(timeout)));
-      }
-      if !map.is_empty() {
-        spec.set("stop", Some(Value::Mapping(map)));
-      }
-    }
-    spec.set_log(cfg.log.as_ref());
-    if let Some(n) = cfg.scrollback_len {
-      spec.set("scrollback_len", Some(Value::from(n as u64)));
-    }
-    if let Some(n) = cfg.mouse_scroll_speed {
-      spec.set("mouse_scroll_speed", Some(Value::from(n as u64)));
-    }
-    spec
-  }
-
-  /// Reads the entry as dekit.yaml would, at `path`. Relative paths in it
-  /// resolve from `dir`.
-  pub fn parse(&self, path: &str, dir: &Path) -> Result<TaskConfig> {
-    let cx = CfgCx::new(dir.to_path_buf());
-    let doc = CfgDoc::from_value(Value::Mapping(self.0.clone()));
-    task_from_cfg(path.to_string(), &doc.root(), &cx)
-  }
-
-  /// The entry as `parse` reads it and `from_config` writes it again:
-  /// absolute paths, a string `cmd` split, keys in order.
-  pub fn normalized(&self, path: &str, dir: &Path) -> Result<TaskSpec> {
-    Ok(TaskSpec::from_config(&self.parse(path, dir)?))
-  }
-
   pub fn get(&self, key: &str) -> Option<&Value> {
-    self.0.get(key)
+    self.values.get(key)
   }
 
   /// Sets or, with `None`, removes a key, keeping the keys in order.
   pub fn set(&mut self, key: &str, value: Option<Value>) {
     let key = Value::String(key.to_string());
     let Some(value) = value else {
-      self.0.retain(|k, _| *k != key);
+      self.values.retain(|k, _| *k != key);
       return;
     };
     let rank = |key: &Value| {
       key
         .as_str()
-        .and_then(|key| TASK_KEYS.iter().position(|k| *k == key))
+        .and_then(|key| TaskLayer::KEYS.iter().position(|k| *k == key))
         .unwrap_or(usize::MAX)
     };
     // One there keeps its place, and one ranked last goes last.
-    let in_order = self.0.contains_key(&key)
+    let in_order = self.values.contains_key(&key)
       || self
-        .0
+        .values
         .keys()
         .last()
         .is_none_or(|last| rank(last) <= rank(&key));
-    self.0.insert(key, value);
+    self.values.insert(key, value);
     if !in_order {
       let mut entries: Vec<(Value, Value)> =
-        std::mem::take(&mut self.0).into_iter().collect();
+        std::mem::take(&mut self.values).into_iter().collect();
       entries.sort_by_key(|(key, _)| rank(key));
-      self.0 = entries.into_iter().collect();
+      self.values = entries.into_iter().collect();
     }
   }
 
@@ -212,13 +81,6 @@ impl TaskSpec {
 
   pub fn set_label(&mut self, label: Option<&str>) {
     self.set("label", label.map(|label| Value::String(label.to_string())));
-  }
-
-  pub fn kind(&self) -> TaskKind {
-    match self.get("type").and_then(Value::as_str) {
-      Some("job") => TaskKind::Job,
-      _ => TaskKind::Service,
-    }
   }
 
   pub fn strings(&self, key: &str) -> Vec<String> {
@@ -237,51 +99,6 @@ impl TaskSpec {
     self.set(key, value);
   }
 
-  pub fn deps(&self) -> Vec<String> {
-    self.strings("deps")
-  }
-
-  pub fn set_deps(&mut self, mut deps: Vec<String>) {
-    deps.sort();
-    deps.dedup();
-    self.set_strings("deps", deps);
-  }
-
-  pub fn set_log(&mut self, log: Option<&TaskLogConfig>) {
-    let s = |text: &str| Value::String(text.to_string());
-    let log = log.map(|log| {
-      let mut map = Mapping::new();
-      if let Some(enabled) = log.enabled {
-        map.insert(s("enabled"), Value::Bool(enabled));
-      }
-      if let Some(dir) = &log.dir {
-        map.insert(s("dir"), s(&written_path(dir)));
-      }
-      if let Some(file) = &log.file {
-        map.insert(s("file"), s(&written_path(file)));
-      }
-      if let Some(mode) = log.mode {
-        let mode = match mode {
-          LogMode::Append => "append",
-          LogMode::Truncate => "truncate",
-        };
-        map.insert(s("mode"), s(mode));
-      }
-      Value::Mapping(map)
-    });
-    self.set("log", log);
-  }
-
-  /// The definition for a copy of the task at `path`, its log as
-  /// `TaskLogConfig::for_copy` makes it.
-  pub fn for_copy(&self, path: &str, dir: &Path) -> TaskSpec {
-    let mut spec = self.clone();
-    if let Ok(TaskConfig { log: Some(log), .. }) = self.parse(path, dir) {
-      spec.set_log(Some(&log.for_copy()));
-    }
-    spec
-  }
-
   pub fn argv(&self) -> Option<Vec<String>> {
     match self.get("cmd")? {
       Value::Sequence(_) => Some(self.strings("cmd")),
@@ -297,166 +114,74 @@ impl TaskSpec {
     }
     Some(join_argv(&self.argv()?))
   }
-
-  /// Each key that differs, with `env` compared variable by variable:
-  /// `cmd`, `env.RUST_LOG`.
-  pub fn changed_keys(&self, other: &TaskSpec) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::new();
-    let mut seen = Vec::new();
-    for key in self.0.keys().chain(other.0.keys()) {
-      let Some(name) = key.as_str() else {
-        continue;
-      };
-      if seen.contains(&name) {
-        continue;
-      }
-      seen.push(name);
-      let (a, b) = (self.0.get(key), other.0.get(key));
-      if a == b {
-        continue;
-      }
-      match (name, a, b) {
-        ("env", a, b) => {
-          let empty = Mapping::new();
-          let a = a.and_then(Value::as_mapping).unwrap_or(&empty);
-          let b = b.and_then(Value::as_mapping).unwrap_or(&empty);
-          let mut vars: Vec<String> = Vec::new();
-          for var in a.keys().chain(b.keys()) {
-            let Some(var) = var.as_str() else { continue };
-            if a.get(var) != b.get(var) && !vars.iter().any(|v| v == var) {
-              vars.push(var.to_string());
-            }
-          }
-          keys.extend(vars.into_iter().map(|var| format!("env.{var}")));
-        }
-        _ => keys.push(name.to_string()),
-      }
-    }
-    keys.sort_by_key(|key| {
-      let top = key.split('.').next().unwrap_or(key);
-      TASK_KEYS
-        .iter()
-        .position(|k| *k == top)
-        .unwrap_or(usize::MAX)
-    });
-    keys
-  }
-
-  /// The value at a key `changed_keys` names.
-  pub fn value_at(&self, key: &str) -> Option<&Value> {
-    match key.split_once('.') {
-      Some(("env", var)) => self.get("env")?.as_mapping()?.get(var),
-      _ => self.get(key),
-    }
-  }
-
-  /// Sets the value at a key `changed_keys` names; `None` removes it.
-  pub fn set_at(&mut self, key: &str, value: Option<Value>) {
-    match key.split_once('.') {
-      Some(("env", var)) => {
-        let mut env = self
-          .get("env")
-          .and_then(Value::as_mapping)
-          .cloned()
-          .unwrap_or_default();
-        match value {
-          Some(value) => {
-            env.insert(Value::String(var.to_string()), value);
-          }
-          None => {
-            env.retain(|k, _| k.as_str() != Some(var));
-          }
-        }
-        self.set("env", (!env.is_empty()).then_some(Value::Mapping(env)));
-      }
-      _ => self.set(key, value),
-    }
-  }
 }
 
-/// The config as the runner last took it in: each task entry with what
-/// it said, in the config's order. A reload and a write-back compare the
-/// config on disk and the tasks with it; a reload carried out and a
-/// write-back read back are what change it.
+/// A folder's settings as recorded in the config base and upgrade snapshots.
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+)]
+pub struct FolderSpec {
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub collapsed: bool,
+}
+
+/// The config's entries as the runner last took them in, by path and in
+/// the config's order. What a task's entry said is the task's
+/// ([`Def::base`]), so only a folder's is here. A reload carried out is
+/// what changes it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Base(IndexMap<Source, TaskSpec>);
+pub struct Base(IndexMap<String, BaseEntry>);
+
+/// Where an entry is, and for a folder what it said.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BaseEntry {
+  #[serde(flatten)]
+  pub source: Source,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub spec: Option<FolderSpec>,
+}
 
 impl Base {
-  /// What the entry said.
-  pub fn get(&self, source: &Source) -> Option<&TaskSpec> {
-    self.0.get(source)
+  /// Whether there was an entry at the path, a folder's ending in `/`.
+  pub fn contains(&self, path: &str) -> bool {
+    self.0.contains_key(path)
   }
 
-  pub fn contains(&self, source: &Source) -> bool {
-    self.0.contains_key(source)
+  /// What the entry of the folder at the path said.
+  pub fn folder(&self, path: &str) -> Option<&FolderSpec> {
+    self.0.get(path)?.spec.as_ref()
   }
 
   /// The entries, in order.
-  pub fn sources(&self) -> impl Iterator<Item = &Source> {
-    self.0.keys()
+  pub fn entries(&self) -> impl Iterator<Item = &BaseEntry> {
+    self.0.values()
   }
 
-  /// What the entry says now; a new one goes after the nearest entry
-  /// before it in `order`, the config's.
-  pub fn set(&mut self, source: Source, spec: TaskSpec, order: &[Source]) {
-    if let Some(at) = self.0.get_mut(&source) {
-      *at = spec;
-      return;
-    }
-    let before = order
-      .iter()
-      .position(|s| *s == source)
-      .map_or(&[][..], |i| &order[..i]);
-    let at = before
-      .iter()
-      .rev()
-      .find_map(|s| self.0.get_index_of(s))
-      .map_or(0, |at| at + 1);
-    let (index, _) = self.0.insert_full(source, spec);
-    self.0.move_index(index, at);
+  /// The entries' paths, in order, a folder's ending in `/`.
+  pub fn paths(&self) -> impl Iterator<Item = &str> {
+    self.0.keys().map(String::as_str)
   }
 
-  pub fn remove(&mut self, source: &Source) {
-    self.0.shift_remove(source);
+  pub fn remove(&mut self, path: &str) {
+    self.0.shift_remove(path);
   }
 
-  /// The entries with what they said, in order.
-  pub fn iter(&self) -> impl Iterator<Item = (&Source, &TaskSpec)> {
-    self.0.iter()
+  /// As a snapshot saves it.
+  pub fn saved(&self) -> Vec<BaseEntry> {
+    self.entries().cloned().collect()
   }
-}
 
-/// A `Base` entry as saved: where it is, and what it said.
-#[derive(Deserialize, Serialize)]
-struct BaseEntry {
-  #[serde(flatten)]
-  source: Source,
-  spec: TaskSpec,
-}
-
-impl Serialize for Base {
-  fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
-    let entries = self.0.iter().map(|(source, spec)| BaseEntry {
-      source: source.clone(),
-      spec: spec.clone(),
-    });
-    out.collect_seq(entries)
-  }
-}
-
-impl<'de> Deserialize<'de> for Base {
-  fn deserialize<D: serde::Deserializer<'de>>(
-    input: D,
-  ) -> Result<Self, D::Error> {
-    let entries = Vec::<BaseEntry>::deserialize(input)?;
-    Ok(entries.into_iter().map(|e| (e.source, e.spec)).collect())
+  /// As a snapshot saved it.
+  pub fn of_saved(entries: &[BaseEntry]) -> Base {
+    entries.iter().cloned().collect()
   }
 }
 
 /// Entries in that order.
-impl FromIterator<(Source, TaskSpec)> for Base {
-  fn from_iter<I: IntoIterator<Item = (Source, TaskSpec)>>(entries: I) -> Self {
-    Base(entries.into_iter().collect())
+impl FromIterator<BaseEntry> for Base {
+  fn from_iter<I: IntoIterator<Item = BaseEntry>>(entries: I) -> Self {
+    let entries = entries.into_iter();
+    Base(entries.map(|e| (e.source.entry_path(), e)).collect())
   }
 }
 
@@ -487,6 +212,20 @@ impl Source {
   pub fn path(&self) -> String {
     let key = self.key.strip_suffix('/').unwrap_or(&self.key);
     crate::kernel::task_path::join(&self.mount, key)
+  }
+
+  /// The same, a folder's ending in `/`: a task and a folder are never
+  /// the same entry.
+  pub fn entry_path(&self) -> String {
+    match self.is_folder() {
+      true => format!("{}/", self.path()),
+      false => self.path(),
+    }
+  }
+
+  /// Whether this path is the one the entry is at.
+  pub fn is_at(&self, path: Option<&str>) -> bool {
+    path == Some(self.path().as_str())
   }
 
   /// Whether it is a folder's entry: its key ends in `/`.
@@ -556,13 +295,26 @@ pub fn join_argv(argv: &[String]) -> String {
     .join(" ")
 }
 
+/// What shows in place of a variable's value.
+pub const HIDDEN_VALUE: &str = "••••";
+
+/// Hides the value of a variable, `env.NAME`: what it is set to can be a
+/// secret. One that is unset, or not there, still shows as such.
+pub fn hide_env(key: &str, value: &mut Option<Value>) {
+  if key.starts_with("env.")
+    && let Some(value) = value.as_mut().filter(|value| !value.is_null())
+  {
+    *value = HIDDEN_VALUE.into();
+  }
+}
+
 /// The value as a short line for a diff: a string as it is, anything
-/// else as the writer writes it in flow style, `[sh, -c, "a b"]`.
+/// else in flow style, `[sh, -c, "a b"]`.
 pub fn show_value(value: Option<&Value>) -> String {
   match value {
     None => "—".to_string(),
     Some(Value::String(text)) => text.clone(),
-    Some(value) => writer::flow(value).unwrap_or_default(),
+    Some(value) => flow::flow(value),
   }
 }
 
@@ -571,53 +323,26 @@ mod tests {
   use super::*;
 
   #[test]
-  fn a_copy_does_not_share_a_log_file() {
-    let copy = |log: &str| {
-      let spec: TaskSpec =
-        serde_yaml::from_str(&format!("{{cmd: [x], log: {log}}}")).unwrap();
-      spec
-        .for_copy("api", Path::new("/p"))
-        .get("log")
-        .cloned()
-        .unwrap()
-    };
-    let yaml = |text: &str| serde_yaml::from_str::<Value>(text).unwrap();
-    assert_eq!(
-      copy("{file: /p/api.log, mode: truncate}"),
-      yaml("{mode: truncate, enabled: false}")
-    );
-    assert_eq!(
-      copy("{dir: /p/logs, file: api.log}"),
-      yaml("{enabled: true, dir: /p/logs}")
-    );
-    assert_eq!(
-      copy("{file: '/p/{name}.log'}"),
-      yaml("{enabled: true, file: '/p/{name}.log'}")
-    );
-  }
-
-  #[test]
   fn removing_a_key_keeps_the_others_in_order() {
     // In the order a spec lists keys, so only the removal moves any.
-    let mut spec: TaskSpec = serde_yaml::from_str(
+    let mut spec: TaskEntryYaml = serde_yaml::from_str(
       "{cmd: [a], deps: [x], tags: [t], cwd: /x, env: {A: '1', B: '2', C: '3'}}",
     )
     .unwrap();
     spec.set("cmd", None);
-    let keys: Vec<&str> = spec.0.keys().filter_map(Value::as_str).collect();
+    let keys: Vec<&str> =
+      spec.values.keys().filter_map(Value::as_str).collect();
     assert_eq!(keys, ["deps", "tags", "cwd", "env"]);
-    spec.set_at("env.A", None);
-    let env = spec.get("env").and_then(Value::as_mapping).unwrap();
-    let vars: Vec<&str> = env.keys().filter_map(Value::as_str).collect();
-    assert_eq!(vars, ["B", "C"]);
   }
 
-  fn round_trip(yaml: &str) -> TaskSpec {
-    let spec: TaskSpec = serde_yaml::from_str(yaml).unwrap();
-    let cfg = spec.parse("web", Path::new("/proj")).unwrap();
-    let written = TaskSpec::from_config(&cfg);
-    let again =
-      TaskSpec::from_config(&written.parse("web", Path::new("/x")).unwrap());
+  fn round_trip(yaml: &str) -> TaskEntryYaml {
+    let entry: TaskEntryYaml = serde_yaml::from_str(yaml).unwrap();
+    let written = TaskLayer::from_entry(&entry, Path::new("/proj"))
+      .unwrap()
+      .entry();
+    let again = TaskLayer::from_entry(&written, Path::new("/x"))
+      .unwrap()
+      .entry();
     assert_eq!(written, again, "{yaml}");
     written
   }
@@ -642,13 +367,13 @@ scrollback_len: 5000
 ",
     );
     assert_eq!(spec.get("cwd").unwrap(), "/proj/web");
-    assert_eq!(spec.deps(), ["cache", "db"]);
+    assert_eq!(spec.strings("deps"), ["cache", "db"]);
     assert_eq!(
       spec.argv().unwrap(),
       ["npm", "run", "my script"].map(String::from)
     );
     assert_eq!(spec.cmd_line().unwrap(), "npm run 'my script'");
-    assert_eq!(spec.kind(), TaskKind::Job);
+    assert_eq!(spec.get("type").unwrap(), "job");
 
     for yaml in [
       "cmd: x\nready: {log: listening, timeout: 1m}",
@@ -672,25 +397,15 @@ scrollback_len: 5000
   }
 
   #[test]
-  fn keys_stay_in_order_and_diffs_name_env_vars() {
-    let mut a: TaskSpec = serde_yaml::from_str("cmd: [x]").unwrap();
+  fn keys_stay_in_order() {
+    let mut a: TaskEntryYaml = serde_yaml::from_str("cmd: [x]").unwrap();
     a.set(
       "env",
       Some(serde_yaml::from_str("{A: '1', B: '2'}").unwrap()),
     );
     a.set_label(Some("X"));
-    let keys: Vec<&str> = a.0.keys().filter_map(Value::as_str).collect();
+    let keys: Vec<&str> = a.values.keys().filter_map(Value::as_str).collect();
     assert_eq!(keys, ["label", "cmd", "env"]);
-
-    let mut b = a.clone();
-    b.set_at("env.B", Some(Value::from("3")));
-    b.set_at("env.C", Some(Value::from("4")));
-    b.set("cmd", Some(serde_yaml::from_str("[y]").unwrap()));
-    assert_eq!(a.changed_keys(&b), ["cmd", "env.B", "env.C"]);
-    b.set_at("env.A", None);
-    b.set_at("env.B", None);
-    b.set_at("env.C", None);
-    assert_eq!(b.get("env"), None);
   }
 
   #[test]

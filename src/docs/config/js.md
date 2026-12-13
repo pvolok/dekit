@@ -1,7 +1,7 @@
 ---
 title: JavaScript values
 summary: Compute a value in dekit.yaml with !js, and share values between them with vars.
-related: [config, config/load, js/path, cli/reload]
+related: [config, config/load, js/path, js/env, cli/reload]
 order: 25
 ---
 
@@ -28,10 +28,9 @@ takes an array or a string, and `autostart` a boolean. Any value can be
 `!js`, in dekit.yaml and in fragments (|config/load|), but for `kernel`,
 which picks the dekit that evaluates it. A key can't be.
 
-An expression has no effects. It sees `ctx` and `std.path`, and nothing
-that reads files or the environment, runs programs, or talks to the
-runner. It runs synchronously, so it can't `await`, and for a second at
-most. Loading the config twice gives the same values.
+An expression sees `ctx`, `std.path`, and `std.env`. It can't read files,
+run programs, or talk to the runner. It runs synchronously, so it can't
+`await`, and for a second at most.
 
 ## ctx
 
@@ -53,6 +52,23 @@ most. Loading the config twice gives the same values.
 `ctx` can't be changed. `std.path` is the one scripts have (|js/path|),
 without `resolve`, which reads the working directory; join onto `ctx.dir`
 instead.
+
+## Environment variables
+
+`std.env.get(name)` reads the environment of the runner loading the
+config (|js/env|). A task's `env:` sets the environment for its child
+process. When a variable is missing, `get` returns `undefined`, so use
+`??` to supply a fallback.
+
+```yaml
+tasks:
+  server:
+    cmd: [./serve]
+    cwd: !js 'std.env.get("APP_WORK_DIR") ?? ctx.dir'
+```
+
+A reload uses the running runner's environment. If you change a variable
+in your shell, start a new runner from that shell before reloading.
 
 ## Vars {#vars}
 
@@ -78,12 +94,14 @@ A value every task's environment needs is simpler in `defaults: {env:
 
 ## When it runs
 
-dekit evaluates `!js` when a runner starts fresh, and again for each
-|cli/reload|, which then shows the values that changed. A restart, `down`
-and `up`, and an upgrade bring the tasks back as they were, values and
-all. When the console writes a task back to dekit.yaml, it leaves a task
-with a `!js` value to the coding agent (|config/user|), so the
-expression is never replaced by what it computed.
+dekit evaluates `!js` each time it loads the config, including on
+|cli/reload|. Tasks and hooks then use the results like any other
+values. Running a hook or restarting a task uses the values already
+loaded. An upgrade restores the saved values.
+
+What a task was changed to is kept as plain values. Changes made by a
+hook or kept during a reload can include resolved values in the
+runner's saved tasks. Keep secrets out of those changes.
 
 ## Writing one
 

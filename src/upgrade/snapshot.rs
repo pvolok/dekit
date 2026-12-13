@@ -1,27 +1,20 @@
-//! The snapshot a runner writes before it execs its replacement.
+//! The snapshot a runner writes before it execs its replacement, or for
+//! its next start.
 //!
-//! `v1` grows by addition only. A new field carries
-//! `#[serde(default, skip_serializing_if = ...)]` with a default equal to
-//! the state an older runner had, so it is written only when a value the
-//! old code cannot reproduce is in use; every type refuses unknown
-//! fields, so an older binary accepts a newer snapshot exactly when none
-//! of that state is in use. A new variant is added freely; an older
-//! binary refuses it by name. An integer field widens freely: a value
-//! that does not fit an older reader's type is refused like an unknown
-//! field, so bits for state it does not know go above its range.
-//! Removing, renaming, narrowing, or changing the meaning of a field is
-//! a new version: `v2` next to `v1` plus a pure
-//! `v1 -> v2` conversion, and `decode` walks the chain to the current
-//! version. The header fields checked in `decode` never change meaning.
+//! A dekit reads the snapshots of its own `CURRENT_VERSION` and refuses
+//! all others, older ones too: those tasks are then registered from the
+//! config. A field added later keeps the version if it carries
+//! `#[serde(default)]`, with a default equal to what was so before it.
+//! Any other change (a field removed, renamed or meaning something else,
+//! or an entry key no longer taken) raises it. Each type refuses unknown
+//! fields, so a binary refuses what it does not know rather than drop it.
+//! The header fields checked in `decode` never change meaning.
 //!
-//! `spec`, `run_spec`, and `config_base` hold task entries as `TaskSpec`
-//! keeps them: free mappings a reader parses as dekit.yaml would. So a
-//! key the entry parser stops taking, or reads another way, is a new
-//! version too, with a conversion for the entries older runners saved;
-//! a live upgrade refuses a saved entry it cannot read, by name. Beside
-//! each entry the task's resolved fields (`tags`, `restart`, the process
-//! `spec`, `stop`, `ready_probe`) are still written, for a reader that
-//! has no entry; a writer derives both from the same definition.
+//! `base`, `changes`, `run_spec`, and `config_base` hold entries as
+//! dekit.yaml writes them, paths whole: free mappings parsed as
+//! dekit.yaml is, with expressions already evaluated. What a task is
+//! comes from its `base` and `changes` alone; the rest is what happened to
+//! it.
 
 use anyhow::{Context, bail};
 
@@ -31,13 +24,11 @@ use crate::kernel::{
 };
 
 pub const FORMAT: &str = "dekit-snapshot";
-pub const CURRENT_VERSION: u32 = 1;
+pub const CURRENT_VERSION: u32 = 2;
 
-pub use v1::*;
+pub use v2::*;
 
-pub mod v1 {
-  use std::collections::BTreeMap;
-
+pub mod v2 {
   use serde::{Deserialize, Serialize};
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -60,10 +51,9 @@ pub mod v1 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<Folder>,
     pub connections: Vec<Connection>,
-    /// The config as the runner last took it in (`crate::spec::Base`);
-    /// an older runner kept none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_base: Option<crate::spec::Base>,
+    /// The config's entries as the runner last took them in
+    /// (`crate::spec::Base`).
+    pub config_base: Vec<crate::spec::BaseEntry>,
   }
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -80,21 +70,7 @@ pub mod v1 {
     pub space: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
     pub pinned: bool,
-    #[serde(default)]
-    pub deps: Vec<usize>,
-    pub restart: Restart,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub job: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready_timeout_ms: Option<u64>,
-    /// None is the default grace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_timeout_ms: Option<u64>,
     pub state: TaskState,
     pub vetoed: bool,
     pub killed: bool,
@@ -110,8 +86,7 @@ pub mod v1 {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_start_secs_ago: Option<u64>,
-    /// Runs started; an older runner counted none.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Runs started.
     pub runs: u64,
     /// How the last run that ended did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,19 +94,24 @@ pub mod v1 {
     /// Remaining stop-grace, backoff, or ready-timeout time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timer_ms: Option<u64>,
-    /// The definition as written (`crate::spec::TaskSpec`); an older
-    /// runner kept none. A reader with it builds the task from it, and
-    /// takes the resolved fields beside it only when it is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spec: Option<crate::spec::TaskSpec>,
-    /// The definition the run under way started from, when the task was
+    /// What the task has from its entry and `defaults`
+    /// (`crate::spec::Def`).
+    pub base: crate::spec::TaskEntryYaml,
+    /// What was changed here: its keys over those of `base`.
+    #[serde(default, skip_serializing_if = "is_empty")]
+    pub changes: crate::spec::TaskEntryYaml,
+    /// All that the run under way started with, when the task was
     /// redefined since: the run goes on as it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_spec: Option<crate::spec::TaskSpec>,
+    pub run_spec: Option<crate::spec::TaskEntryYaml>,
     /// The config entry the task is written in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::spec::Source>,
-    pub kind: TaskKind,
+    pub process: ProcessTask,
+  }
+
+  fn is_empty(entry: &crate::spec::TaskEntryYaml) -> bool {
+    entry.values.is_empty()
   }
 
   /// A folder (`crate::kernel::kernel_message::FolderDef`).
@@ -153,15 +133,6 @@ pub mod v1 {
 
   #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
   #[serde(deny_unknown_fields)]
-  #[serde(rename_all = "snake_case")]
-  pub enum Restart {
-    Never,
-    OnFailure,
-    Always,
-  }
-
-  #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
   #[serde(tag = "state", rename_all = "snake_case")]
   pub enum TaskState {
     Idle {},
@@ -169,8 +140,7 @@ pub mod v1 {
     Running {},
     Ready {},
     Stopping {},
-    /// The exit it backs off from; an older runner wrote none, which
-    /// reads as an exit with no detail.
+    /// The exit it backs off from.
     Backoff(ExitInfo),
     Done(ExitInfo),
     Exited(ExitInfo),
@@ -197,112 +167,17 @@ pub mod v1 {
     pub asked: bool,
   }
 
-  fn is_zero(n: &u64) -> bool {
-    *n == 0
-  }
-
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  #[serde(tag = "kind", rename_all = "snake_case")]
-  pub enum TaskKind {
-    Process(ProcessTask),
-    Console {
-      /// Each group the console listed, by path, and whether it was
-      /// collapsed.
-      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-      groups: BTreeMap<String, bool>,
-    },
-  }
-
+  /// What a task carries over besides its definition.
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
   #[serde(deny_unknown_fields)]
   pub struct ProcessTask {
-    pub spec: ProcessSpec,
-    pub stop: StopSignal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log: Option<LogSpec>,
-    /// The `log` ready check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready_log: Option<String>,
-    /// A polled ready check; never together with `ready_log`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready_probe: Option<ReadyProbe>,
     /// The socket of an sd_notify check, once a run with the check
     /// started; inherited with the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sd_notify: Option<SdNotifySocket>,
-    pub scrollback_len: usize,
-    pub mouse_scroll_speed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<Instance>,
     pub screen: Screen,
-  }
-
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  pub struct ReadyProbe {
-    pub check: ReadyCheck,
-    pub interval_ms: u64,
-  }
-
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  #[serde(tag = "check", rename_all = "snake_case")]
-  pub enum ReadyCheck {
-    Tcp {
-      #[serde(default, skip_serializing_if = "Option::is_none")]
-      host: Option<String>,
-      port: u16,
-    },
-    Http {
-      url: String,
-    },
-    Cmd {
-      argv: Vec<String>,
-    },
-    File {
-      path: String,
-    },
-  }
-
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  pub struct ProcessSpec {
-    pub prog: String,
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: Vec<(String, Option<String>)>,
-  }
-
-  /// `program` is a program run without a shell (`stop: {cmd}`). Older
-  /// binaries wrote `cmd`, a line for the system shell (`/bin/sh -c`,
-  /// PowerShell on Windows), and `shutdown` and `kill`: SIGTERM and
-  /// SIGKILL to the group.
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  #[serde(tag = "stop", rename_all = "snake_case")]
-  pub enum StopSignal {
-    Shutdown {},
-    Kill {},
-    Signal { sig: String, group: bool },
-    SendKeys { keys: Vec<crate::term::key::Key> },
-    Cmd { cmd: String },
-    Program { argv: Vec<String> },
-  }
-
-  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-  #[serde(deny_unknown_fields)]
-  pub struct LogSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    pub truncate: bool,
   }
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -324,9 +199,6 @@ pub mod v1 {
     /// A stop was sent: no ready check runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_sent: bool,
-    /// Base64.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub ready_line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
   }
@@ -718,28 +590,6 @@ impl From<RunEnd> for crate::kernel::task::RunEnd {
   }
 }
 
-impl From<crate::kernel::task::RestartMode> for Restart {
-  fn from(mode: crate::kernel::task::RestartMode) -> Self {
-    use crate::kernel::task::RestartMode;
-    match mode {
-      RestartMode::Never => Restart::Never,
-      RestartMode::OnFailure => Restart::OnFailure,
-      RestartMode::Always => Restart::Always,
-    }
-  }
-}
-
-impl From<Restart> for crate::kernel::task::RestartMode {
-  fn from(restart: Restart) -> Self {
-    use crate::kernel::task::RestartMode;
-    match restart {
-      Restart::Never => RestartMode::Never,
-      Restart::OnFailure => RestartMode::OnFailure,
-      Restart::Always => RestartMode::Always,
-    }
-  }
-}
-
 impl Task {
   /// Where the task was, refused when its space or path does not read.
   pub fn key(&self) -> anyhow::Result<Option<TaskKey>> {
@@ -822,7 +672,7 @@ impl Snapshot {
   pub fn new(
     runner: &crate::runner::RunnerSpec,
     kernel: crate::kernel::kernel_message::KernelSnapshot,
-    config_base: crate::spec::Base,
+    config_base: &crate::spec::Base,
   ) -> Snapshot {
     Snapshot {
       format: FORMAT.to_string(),
@@ -841,7 +691,7 @@ impl Snapshot {
       tasks: kernel.tasks,
       folders: kernel.folders,
       connections: Vec::new(),
-      config_base: Some(config_base),
+      config_base: config_base.saved(),
     }
   }
 }
@@ -854,25 +704,33 @@ struct Header {
   source_version: String,
 }
 
-/// Decodes any supported snapshot version into the current one.
+/// Reads a snapshot of the current version.
 pub fn decode(bytes: &[u8]) -> anyhow::Result<Snapshot> {
   let header: Header =
     serde_json::from_slice(bytes).context("unreadable snapshot header")?;
   if header.format != FORMAT {
     bail!("not a dekit snapshot (format '{}')", header.format);
   }
-  match header.version {
-    1 => serde_json::from_slice::<v1::Snapshot>(bytes).with_context(|| {
-      format!(
-        "cannot read the v1 snapshot written by dekit {} with dekit {}",
-        header.source_version,
-        env!("CARGO_PKG_VERSION")
-      )
-    }),
-    version => bail!(
-      "snapshot version {version} is newer than this binary supports ({CURRENT_VERSION})"
-    ),
+  if header.version != CURRENT_VERSION {
+    let age = match header.version < CURRENT_VERSION {
+      true => "older",
+      false => "newer",
+    };
+    bail!(
+      "snapshot version {}, written by dekit {}, is {age} than the one dekit \
+       {} reads ({CURRENT_VERSION})",
+      header.version,
+      header.source_version,
+      env!("CARGO_PKG_VERSION")
+    );
   }
+  serde_json::from_slice(bytes).with_context(|| {
+    format!(
+      "cannot read the snapshot written by dekit {} with dekit {}",
+      header.source_version,
+      env!("CARGO_PKG_VERSION")
+    )
+  })
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -888,13 +746,11 @@ pub fn encode(
 pub fn fds(snapshot: &Snapshot) -> Vec<i32> {
   let mut fds = vec![snapshot.lock_fd, snapshot.live_fd, snapshot.listener_fd];
   for task in &snapshot.tasks {
-    if let TaskKind::Process(process) = &task.kind {
-      if let Some(instance) = &process.instance {
-        fds.push(instance.master_fd);
-      }
-      if let Some(sd_notify) = &process.sd_notify {
-        fds.push(sd_notify.fd);
-      }
+    if let Some(instance) = &task.process.instance {
+      fds.push(instance.master_fd);
+    }
+    if let Some(sd_notify) = &task.process.sd_notify {
+      fds.push(sd_notify.fd);
     }
   }
   for conn in &snapshot.connections {
@@ -917,18 +773,23 @@ pub fn from_base64(text: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
   use super::*;
 
+  /// A snapshot as this version writes it: read and written back
+  /// unchanged.
   #[test]
-  fn golden_v1_decodes() {
-    let bytes = include_bytes!("fixtures/v1.json");
-    let snapshot = decode(bytes).unwrap();
-    assert_eq!(snapshot.version, 1);
-    assert_eq!(snapshot.tasks.len(), 2);
+  fn golden_v2_round_trips() {
+    for bytes in [
+      &include_bytes!("fixtures/v2.json")[..],
+      &include_bytes!("fixtures/v2-orchestration.json")[..],
+      &include_bytes!("fixtures/v2-definitions.json")[..],
+    ] {
+      let snapshot = decode(bytes).unwrap();
+      let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+      assert_eq!(serde_json::to_value(&snapshot).unwrap(), fixture);
+    }
+    let snapshot = decode(include_bytes!("fixtures/v2.json")).unwrap();
     assert_eq!(snapshot.connections.len(), 3);
     // Frozen before the client's hello arrived.
     assert_eq!(snapshot.connections[2].hello, None);
-    let mut reencoded = Vec::new();
-    encode(&snapshot, &mut reencoded).unwrap();
-    assert_eq!(decode(&reencoded).unwrap(), snapshot);
   }
 
   /// Every object in the fixture, as a path of keys and indexes.
@@ -978,12 +839,15 @@ mod tests {
   #[test]
   fn unknown_field_is_refused_everywhere() {
     for bytes in [
-      &include_bytes!("fixtures/v1.json")[..],
-      &include_bytes!("fixtures/v1-orchestration.json")[..],
+      &include_bytes!("fixtures/v2.json")[..],
+      &include_bytes!("fixtures/v2-orchestration.json")[..],
     ] {
       let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
       let mut paths = Vec::new();
       objects(&fixture, Vec::new(), &mut paths);
+      // An entry is read as dekit.yaml is, not here.
+      paths
+        .retain(|path| !path.iter().any(|key| key == "spec" || key == "base"));
       assert!(paths.len() > 20, "{}", paths.len());
       for path in paths {
         let mut planted = fixture.clone();
@@ -995,140 +859,41 @@ mod tests {
           .err()
           .unwrap_or_else(|| panic!("accepted an unknown field at {path:?}"))
           .to_string();
-        assert!(err.contains("written by dekit 0.9.6"), "{err}");
+        assert!(err.contains("written by dekit 0.12.0"), "{err}");
       }
     }
   }
 
-  /// The writer emits no key the first v1 fixture lacks: every field
-  /// added since is skipped at its default.
+  /// A task keeps what is set here over its base, what its run started
+  /// with, and its entry.
   #[test]
-  fn golden_v1_reencodes_without_new_keys() {
-    let fixture: serde_json::Value =
-      serde_json::from_slice(include_bytes!("fixtures/v1.json")).unwrap();
-    let snapshot = decode(include_bytes!("fixtures/v1.json")).unwrap();
-    let reencoded: serde_json::Value = serde_json::to_value(&snapshot).unwrap();
-    let mut paths = Vec::new();
-    objects(&reencoded, Vec::new(), &mut paths);
-    let mut fixture = fixture;
-    for path in paths {
-      let expected = at_path(&mut fixture, &path).as_object().unwrap().clone();
-      let mut reencoded = reencoded.clone();
-      for key in at_path(&mut reencoded, &path).as_object().unwrap().keys() {
-        assert!(expected.contains_key(key), "new key {key} at {path:?}");
-      }
-    }
-  }
-
-  /// A task's definitions, where its config entry is, and the config as
-  /// the runner last took it in, as this binary writes them: read and
-  /// written back unchanged.
-  #[test]
-  fn golden_v1_definitions_round_trip() {
-    let bytes = include_bytes!("fixtures/v1-definitions.json");
+  fn a_task_keeps_its_definitions_and_its_entry() {
+    let bytes = include_bytes!("fixtures/v2-definitions.json");
     let snapshot = decode(bytes).unwrap();
-    let web = snapshot
-      .tasks
-      .iter()
-      .find(|task| task.path.as_deref() == Some("web"))
-      .unwrap();
-    let argv = |spec: &Option<crate::spec::TaskSpec>| {
-      spec.as_ref().and_then(crate::spec::TaskSpec::argv)
+    let mut tasks = snapshot.tasks.iter();
+    let web = tasks.find(|t| t.path.as_deref() == Some("web")).unwrap();
+    let argv = |words: &[&str]| {
+      let words = words.iter().map(|word| word.to_string());
+      Some(words.collect::<Vec<_>>())
     };
-    assert_eq!(
-      argv(&web.spec),
-      Some(vec!["npm".into(), "run".into(), "dev".into()])
-    );
-    assert_eq!(
-      argv(&web.run_spec),
-      Some(vec!["npm".into(), "start".into()])
-    );
+    assert_eq!(web.changes.argv(), argv(&["npm", "run", "dev"]));
+    assert_eq!(web.base.argv(), argv(&["npm", "start"]));
+    let run = web.run_spec.as_ref().unwrap();
+    assert_eq!(run.argv(), argv(&["npm", "start"]));
     assert_eq!(web.origin.as_ref().map(|o| o.key.as_str()), Some("web"));
-    let base = snapshot.config_base.as_ref().unwrap();
-    let keys: Vec<(&str, &str)> = base
-      .sources()
-      .map(|s| (s.file.as_str(), s.mount.as_str()))
+    let keys: Vec<(&str, &str)> = snapshot
+      .config_base
+      .iter()
+      .map(|e| (e.source.file.as_str(), e.source.mount.as_str()))
       .collect();
     assert_eq!(keys, [("dekit.yaml", ""), ("web/tasks.yaml", "web")]);
-    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(serde_json::to_value(&snapshot).unwrap(), fixture);
-  }
-
-  /// The fields added for task orchestration (ORCHESTRATION.md
-  /// "Snapshot"), each in use, read and write back unchanged.
-  #[test]
-  fn golden_v1_orchestration_round_trips() {
-    let bytes = include_bytes!("fixtures/v1-orchestration.json");
-    let snapshot = decode(bytes).unwrap();
-    let [db, migrate, api, web, worker] = &snapshot.tasks[..] else {
-      panic!("five tasks");
-    };
-    assert!(db.start_failed);
-    assert_eq!(
-      (db.ready_timeout_ms, db.stop_timeout_ms),
-      (Some(30_000), Some(2_000))
-    );
-    assert!(migrate.job);
-    assert!(worker.saved_pin && !worker.pinned);
-    assert_eq!(
-      api.state,
-      TaskState::Backoff(ExitInfo {
-        code: Some(0),
-        signal: None,
-        ready_timeout: true,
-      })
-    );
-    assert_eq!(
-      web.state,
-      TaskState::Exited(ExitInfo {
-        code: None,
-        signal: Some(15),
-        ready_timeout: true,
-      })
-    );
-    let process = |task: &Task| match &task.kind {
-      TaskKind::Process(process) => process.clone(),
-      TaskKind::Console { .. } => panic!("a process"),
-    };
-    let StopSignal::Program { .. } = process(db).stop else {
-      panic!("db stops with a program");
-    };
-    assert!(process(db).instance.is_some_and(|i| i.stop_sent));
-    let checks: Vec<ReadyCheck> = [db, api, web, worker]
-      .into_iter()
-      .map(|task| process(task).ready_probe.unwrap().check)
-      .collect();
-    let [
-      ReadyCheck::Tcp { .. },
-      ReadyCheck::Http { .. },
-      ReadyCheck::Cmd { .. },
-      ReadyCheck::File { .. },
-    ] = &checks[..]
-    else {
-      panic!("one check of each kind: {checks:?}");
-    };
-    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(serde_json::to_value(&snapshot).unwrap(), fixture);
-    // An older runner's backoff: an exit with no detail, written back as
-    // it was.
-    let older = serde_json::json!({"state": "backoff"});
-    let state: TaskState = serde_json::from_value(older.clone()).unwrap();
-    assert_eq!(state, TaskState::Backoff(ExitInfo::default()));
-    assert_eq!(serde_json::to_value(state).unwrap(), older);
   }
 
   #[test]
   fn an_sd_notify_socket_is_inherited_with_its_task() {
-    let mut snapshot = decode(include_bytes!("fixtures/v1.json")).unwrap();
+    let mut snapshot = decode(include_bytes!("fixtures/v2.json")).unwrap();
     assert!(!fds(&snapshot).contains(&42));
-    let index = snapshot
-      .tasks
-      .iter()
-      .position(|task| matches!(task.kind, TaskKind::Process(_)))
-      .unwrap();
-    let TaskKind::Process(process) = &mut snapshot.tasks[index].kind else {
-      unreachable!()
-    };
+    let process = &mut snapshot.tasks[0].process;
     assert_eq!(process.sd_notify, None);
     let sd_notify = SdNotifySocket {
       path: "/run/user/1/dekit/x.sd_notify/3.sock".to_string(),
@@ -1138,81 +903,20 @@ mod tests {
     assert!(fds(&snapshot).contains(&42));
     let json = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(
-      json["tasks"][index]["kind"]["sd_notify"],
+      json["tasks"][0]["process"]["sd_notify"],
       serde_json::json!({"path": sd_notify.path, "fd": 42})
     );
     let back = decode(&serde_json::to_vec(&json).unwrap()).unwrap();
-    let TaskKind::Process(process) = &back.tasks[index].kind else {
-      unreachable!()
-    };
-    assert_eq!(process.sd_notify, Some(sd_notify));
-  }
-
-  #[test]
-  fn stop_forms_round_trip() {
-    assert_eq!(
-      serde_json::to_value(StopSignal::Cmd {
-        cmd: "podman compose down".to_string()
-      })
-      .unwrap(),
-      serde_json::json!({"stop": "cmd", "cmd": "podman compose down"})
-    );
-    assert_eq!(
-      serde_json::to_value(StopSignal::Program {
-        argv: vec!["podman".to_string(), "stop".to_string()]
-      })
-      .unwrap(),
-      serde_json::json!({"stop": "program", "argv": ["podman", "stop"]})
-    );
-    for stop in [
-      StopSignal::Shutdown {},
-      StopSignal::Kill {},
-      StopSignal::Signal {
-        sig: "SIGINT".to_string(),
-        group: false,
-      },
-      StopSignal::SendKeys {
-        keys: vec![crate::term::key::Key::parse("<C-c>").unwrap()],
-      },
-      StopSignal::Cmd {
-        cmd: "podman compose down".to_string(),
-      },
-      StopSignal::Program {
-        argv: vec!["podman".to_string(), "stop".to_string()],
-      },
-    ] {
-      let mut snapshot = decode(include_bytes!("fixtures/v1.json")).unwrap();
-      let TaskKind::Process(process) = &mut snapshot.tasks[1].kind else {
-        panic!("the fixture's second task is a process");
-      };
-      process.stop = stop;
-      let mut encoded = Vec::new();
-      encode(&snapshot, &mut encoded).unwrap();
-      assert_eq!(decode(&encoded).unwrap(), snapshot);
-    }
-  }
-
-  /// A snapshot from before `ready:` keeps its log check.
-  #[test]
-  fn ready_log_still_decodes() {
-    let mut fixture: serde_json::Value =
-      serde_json::from_slice(include_bytes!("fixtures/v1.json")).unwrap();
-    fixture["tasks"][1]["kind"]["ready_log"] = serde_json::json!("listening");
-    let snapshot = decode(&serde_json::to_vec(&fixture).unwrap()).unwrap();
-    let TaskKind::Process(process) = &snapshot.tasks[1].kind else {
-      panic!("the fixture's second task is a process");
-    };
-    assert_eq!(process.ready_log.as_deref(), Some("listening"));
-    assert_eq!(process.ready_probe, None);
+    assert_eq!(back.tasks[0].process.sd_notify, Some(sd_notify));
   }
 
   /// A carried wait is its set, what it waits for, and the time it had
   /// left; a task's given-up stop is written only when there is one.
   #[test]
   fn wait_connection_and_stop_timed_out_round_trip() {
-    let kind = super::v1::ConnectionKind::Wait {
+    let kind = super::v2::ConnectionKind::Wait {
       tasks: vec![3, 7],
-      cond: super::v1::WaitCond::Down,
+      cond: super::v2::WaitCond::Down,
       timeout_ms: Some(1500),
     };
     let json = serde_json::to_string(&kind).unwrap();
@@ -1221,15 +925,15 @@ mod tests {
       r#"{"kind":"wait","tasks":[3,7],"cond":"down","timeout_ms":1500}"#
     );
     assert_eq!(
-      serde_json::from_str::<super::v1::ConnectionKind>(&json).unwrap(),
+      serde_json::from_str::<super::v2::ConnectionKind>(&json).unwrap(),
       kind
     );
 
-    let mut snapshot = decode(include_bytes!("fixtures/v1.json")).unwrap();
+    let mut snapshot = decode(include_bytes!("fixtures/v2.json")).unwrap();
     let mut encoded = Vec::new();
     encode(&snapshot, &mut encoded).unwrap();
     assert!(!String::from_utf8_lossy(&encoded).contains("stop_timed_out"));
-    snapshot.tasks[1].stop_timed_out = true;
+    snapshot.tasks[0].stop_timed_out = true;
     let mut encoded = Vec::new();
     encode(&snapshot, &mut encoded).unwrap();
     assert_eq!(decode(&encoded).unwrap(), snapshot);
@@ -1239,7 +943,7 @@ mod tests {
   /// of its terminal, and says nothing new when it said nothing.
   #[test]
   fn attach_connection_carries_caps_and_cell_size() {
-    let kind = super::v1::ConnectionKind::Attach {
+    let kind = super::v2::ConnectionKind::Attach {
       task: 3,
       width: 80,
       height: 24,
@@ -1251,10 +955,10 @@ mod tests {
     assert!(json.contains(r#""cell_pixels":[10,20]"#), "{json}");
     assert!(json.contains(r#""caps":{"colors":"true-color""#), "{json}");
     assert_eq!(
-      serde_json::from_str::<super::v1::ConnectionKind>(&json).unwrap(),
+      serde_json::from_str::<super::v2::ConnectionKind>(&json).unwrap(),
       kind
     );
-    let plain = super::v1::ConnectionKind::Attach {
+    let plain = super::v2::ConnectionKind::Attach {
       task: 3,
       width: 80,
       height: 24,
@@ -1269,11 +973,19 @@ mod tests {
   }
 
   #[test]
-  fn unknown_version_is_refused() {
-    let err = decode(br#"{"format":"dekit-snapshot","version":999}"#)
-      .unwrap_err()
-      .to_string();
-    assert!(err.contains("999"), "{err}");
+  fn another_version_is_refused() {
+    for (version, age) in [(1, "older"), (999, "newer")] {
+      let header = format!(
+        r#"{{"format":"{FORMAT}","version":{version},"source_version":"0.11.0"}}"#
+      );
+      let err = decode(header.as_bytes()).unwrap_err().to_string();
+      assert!(
+        err.contains(&format!(
+          "version {version}, written by dekit 0.11.0, is {age}"
+        )),
+        "{err}"
+      );
+    }
   }
 
   #[test]
@@ -1285,13 +997,11 @@ mod tests {
   }
 
   /// Folders go back right after what they were listed after, or first
-  /// in their space; they and the console's groups read back as written.
+  /// in their space; they read back as written.
   #[test]
   fn folders_go_back_where_they_were_listed() {
-    let mut snapshot = decode(include_bytes!("fixtures/v1.json")).unwrap();
-    // The console, in its own space, and `web`.
-    let ids: Vec<usize> = snapshot.tasks.iter().map(|task| task.id).collect();
-    assert_eq!(ids, [1, 2]);
+    let mut snapshot = decode(include_bytes!("fixtures/v2.json")).unwrap();
+    assert_eq!(snapshot.tasks[0].id, 2);
     let folder = |id, path: &str, after| Folder {
       id,
       space: String::new(),
@@ -1313,12 +1023,7 @@ mod tests {
         Listed::Folder(folder) => format!("{}/", folder.path),
       })
       .collect();
-    assert_eq!(listed, ["1", "a/", "2", "b/", "b/c/"]);
-    for task in &mut snapshot.tasks {
-      if let TaskKind::Console { groups } = &mut task.kind {
-        groups.insert("b".to_string(), true);
-      }
-    }
+    assert_eq!(listed, ["a/", "2", "b/", "b/c/"]);
     let json = serde_json::to_vec(&snapshot).unwrap();
     assert_eq!(decode(&json).unwrap(), snapshot);
   }

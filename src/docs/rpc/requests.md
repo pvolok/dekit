@@ -28,11 +28,13 @@ the same.
 - cmd: attach
   desc: "Params `{target, width, height, cell_width?, cell_height?, until_exit?, caps?}`; result `{}`, then the connection is in session mode (|rpc/attach|)."
 - cmd: reload
-  desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?, edited_here}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, base, here, config, conflict, take}`; `reason`, why it is off unless asked, is `removed-here`, `conflict`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` and its fields' `take` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left (feature `reload-plan`). The config on disk not loading is `bad_config`."
-- cmd: write_back
-  desc: "Params `{include?, paths?, prompt?, plan?}`; result `{items?, failed?, prompt?, plan?}`: what changed here, written back to the config (|start/runners|); see |rpc/requests#write-back|."
+  desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, was, config, kept?}`: what the config said and says now, and `kept` when the task has something else set on it, which stays. `reason`, why it is off unless asked, is `removed-here`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left. The config on disk not loading is `bad_config`."
+- cmd: tasks_diff
+  desc: "No params; result `{tasks}`: how the tasks differ from the config as last loaded (|cli/tasks-diff|), each `{kind, path, file?, at?, keys?}`, a key `{key, config?, here?}`. The values of environment variables are in it: a client hides them."
 - cmd: upgrade
   desc: "Params `{binary}`; result `{version}` from the new binary once it has taken over."
+- cmd: defaults
+  desc: "No params; result `{defaults}`: what a task added now has where its entry says nothing, as an entry."
 - cmd: wait
   desc: "Params `{target?, command?, for?, timeout_ms?}`; result `{}`, or `{matched}` for a command, then the connection is a wait session (|rpc/requests#waits|). Feature `wait`."
 - cmd: logs
@@ -49,14 +51,13 @@ sent to a kernel; a malformed target is `bad_target`.
 Every mutation is one `command` request whose params are the command
 itself: a `command` tag plus its fields. Task-directed verbs (`start`,
 `stop`, `kill`, `veto`, `restart`, `force-restart`, `remove`, `rename`,
-`duplicate`, `set-origin`) carry a `target`, act on the matches
-atomically in the kernel, and reply with `{matched}`, the count of tasks
+`duplicate`) carry a `target`, act on the matches atomically in the kernel, and reply with `{matched}`, the count of tasks
 acted on; `remove` counts the folders it takes too. A task registered
 concurrently
 is either fully included or fully excluded. Zero matches is a normal
 reply, not an error.
 
-`add {target, spec, place?, start?, defaults?, origin?}` registers a
+`add {target, spec, place?, start?}` registers a
 process task at an exact path, listed by `place` as for `move` (last
 unless it says), and starts it unless `start` is `false`. `spec` is its
 entry, with any key a task takes in |config/tasks|: `cmd` is an argv run
@@ -66,22 +67,39 @@ is a `.js` or `.mjs` file to run instead (|js|). `env` values of `null`
 unset a variable, each of `deps` is a task's exact path (`@space/path`
 in another space): a pattern or a tag is `bad_target`, and one that is
 not there is `no_match`. A taken path, or one above or under another
-task, is `path_taken`. The task takes the project's `defaults` except
-`autorestart`, which is `never`; with `defaults: false` the entry is
-whole instead. `origin` is the config entry the task is written in, a
-`{file, key, mount?}`; `set-origin {target, origin?}` sets it later.
-Both are what the runner's own reload and write-back use, and a task
-with one counts as the config's, not `+dynamic`.
+task, is `path_taken`. The task takes the project's `defaults` for what
+the entry leaves out, except `autorestart`, which is then `never`.
 
-`update {target, spec, was?, restart?}` redefines the task at an exact
-path in place: `spec` is its whole entry, which it runs from its next
-start, or at once with `restart`. With `was` it is refused (`changed`)
-when the task's definition is no longer that one. A task not made from a
-definition is `bad_target`.
+`update {target, changes, was?, restart?}` changes the task at an exact path
+in place, from its next start, or at once with `restart`. A task has what
+its config entry and `defaults` say, its base, and over that what was set
+on it in the runner: `changes` is all of that, in place of what was set
+before. It has the keys of an entry, none of them required:
+
+- a key with a value sets it, whatever the base says by then
+- `null`, or an empty list for `deps` and `tags`, sets it to none
+- a key left out is the base's again
+
+`env` sets each variable by itself: one left out is the base's, and `null`
+unsets it. The parts of `stop` and `log` also combine independently. A whole
+`null` clears every part, and for `env` every variable the base sets. With `was`, the update is refused (`changed`)
+when what is set on the task is no longer that. A task without a
+definition is `bad_target`. Deps the task did not have must be there, as
+for `add`.
+
+`duplicate {target, name?, path?, changes?, start?}` copies each match, with
+its deps and tags, right after it, labeled `name` if given. With `path`
+or `changes` the target is one task: the copy goes to `path`, and has `changes`
+set on it, as for `update`, instead of what the task has set; `changes`
+takes no `name` beside it. A fixed log file stays with
+the original unless `changes` explicitly sets the copy's file. The copy is a
+task of its own: it has the original's base, and nothing done to the
+original later changes it.
 
 `move {target, to?, place?}` moves a task, or a group with every task in
 it, to `to`, listed by `place`: `keep`, `first`, `last`, or
-`{after: path}`. A taken path is `path_taken`.
+`{after: path}`. A taken path is `path_taken`. The deps on a task that
+moves follow it.
 
 `up` takes no target. It pins and starts the tasks that were started when
 the tasks were last saved (their saved pin, which it clears) and the
@@ -121,12 +139,14 @@ cause?}`, `cause` being absent when it ended on its own, `stop` when it
 was asked to (a stop, kill, restart, or quit, or its deps let go), and
 `ready_timeout` when it was stopped for not getting ready in time.
 Task-info is `{id, path, label?, kind, state, exit_code?, signal?,
-reason?, wanted?, live?, run?, last?, spec?, origin?}` where `path` is the space-qualified target of
+reason?, wanted?, live?, run?, last?, spec?, changes?, base?, origin?}`
+where `path` is the space-qualified target of
 the task (`@space/path`, or just the path in the default space), `kind`
-is `service` or `job`, `spec` its definition as dekit.yaml writes an
-entry (absent for a task not made from one), and `origin` the config
-entry it is written in, `{file, key, mount?}` (absent for the runner's
-own).
+is `service` or `job`, `spec` all it has as dekit.yaml writes an
+entry (absent for a task not made from one), `changes` what was set on it in
+the runner and `base` what it has without that (both absent when nothing
+was), and `origin` the config entry it is written in,
+`{file, key, mount?}` (absent for the runner's own).
 
 ## Waits {#waits}
 
@@ -184,7 +204,7 @@ changes it.
 - `task-bell {id}`: a selected task's terminal signalled (bell or attention request).
 - `task-notify {id, title?, body?, urgency?}`: a selected task's terminal sent a desktop notification (`urgency`: `low`, `normal`, or `critical`, omitted when `normal`).
 - `task-progress {id, state?, value?}`: a selected task's OSC 9;4 progress indicator changed (`state`: `normal`, `error`, `indeterminate`, or `paused`; `value`: `0..=100`; `state` absent when cleared).
-- `config-changed {}`: a file the runner's config is read from changed, or what it last took in of it did (a reload, a write-back): a dry `reload` may answer otherwise now.
+- `config-changed {}`: a file the runner's config is read from changed, or what it last took in of it did (a reload): a dry `reload` may answer otherwise now.
 
 `after` is in the order of the whole list: with a target other than
 `**` it can name a task or folder the session never sends, which the
@@ -197,27 +217,6 @@ the `task` the change settles in; a client that wasn't watching, or
 fell behind, is not told them again, and has `run` and `last` instead. A client that stops
 reading is sent nothing more until it reads again; one that falls more
 than a few MiB behind is sent `tasks` in place of what it missed.
-
-## Write-back {#write-back}
-
-`write_back` writes back to the config what changed here: the config
-tasks changed or removed here, and the runner's own tasks in `include`
-(their ids). With neither `paths` nor `prompt` it only answers what it
-would write, as `items`: each `{path, source, kind, fields?, apply,
-note?, task?}`, `kind` being `changed`, `added` (a task of the runner's
-own), or `removed`, `fields` each `{key, was?, now?}`, `apply` whether it
-is chosen by default, `note` why the runner's writer can't do it (an
-agent can), and `task` the id of the task or folder it writes.
-
-With `paths` the runner edits the files for the items at those paths,
-and answers what it could not write, or what did not read back as
-written, as `failed`, each `{path, why}`. With `prompt: true` it writes
-nothing and answers a `prompt` for a coding agent to write those items
-(the default ones without `paths`), and the `plan` it is for. Once the
-agent is done, `{plan}` alone (with anything else it is
-`invalid_params`) has the runner record what reads back as written,
-answering `failed` the same way. The config not loading is
-`bad_config`; a plan the runner no longer has is `no_match`.
 
 ## Logs {#logs}
 

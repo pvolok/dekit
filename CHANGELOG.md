@@ -16,9 +16,33 @@
   `stop: {keys: ["<C-c>"]}`
 - Windows: empty arguments, and arguments with `"` or a trailing `\`,
   reach the program as written
+- dekit no longer writes to your config: the `show-write-back` and
+  `save-to-config` actions and `agent` in the user config are gone. What
+  you change in the console stays in the runner, over what the config
+  says; to keep it for good, put it in `dekit.yaml`
+- `dekit tasks-diff` shows how the tasks differ from the config, and
+  with `--agent` prints it for an agent that edits the files. The console
+  counts the tasks changed here in its header, and lists them with the
+  changes in the config
+- `dekit tasks-dump [target]` prints the tasks as they are now, as a
+  config
+- `dekit reload` keeps what you set on a task and takes the rest from the
+  config, with no conflicts to resolve
+- The `update` command, as in a hook, takes `changes`, the keys to set
+  over what the config says, instead of `spec`, the whole entry
+- Tasks and edits saved by an older version are not read: the first
+  `dekit up` after updating starts from the config. A runner still running
+  an older version can't be upgraded in place; restart it with `dekit
+  down` and `dekit up`
 - Letting go of a mouse drag in a task's terminal copies the selection
   (#258); after any copy, `copied N chars to clipboard` shows for a moment
   where the COPY badge was
+- The console marks a task that failed, rang the bell, or sent a
+  notification, and passes bells and notifications on to your terminal, as
+  `dekit attach` does. Progress a task reports shows in the console and in
+  `dekit ls`
+- `tui.on` in the user config runs console actions when a task exits,
+  rings the bell, or sends a notification
 
 ## 0.11.0 - 2026-12-03
 

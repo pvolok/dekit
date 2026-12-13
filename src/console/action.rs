@@ -123,15 +123,9 @@ pub enum Action {
   MoveTaskDown,
   /// Copy the selected task's command.
   CopyTaskCommand,
-  /// What the config on disk would change, to take or keep.
+  /// What the config on disk would change, to take or keep, and what was
+  /// changed here.
   ShowReload,
-  /// What changed here and is not in the config, to write back.
-  ShowWriteBack,
-  /// Write the selected task, the runner's own, into the config.
-  SaveToConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    task: Option<TaskRef>,
-  },
 
   CloseCurrentModal,
 
@@ -270,9 +264,7 @@ impl Action {
       Action::MoveTaskUp => "Move up".to_string(),
       Action::MoveTaskDown => "Move down".to_string(),
       Action::CopyTaskCommand => "Copy command".to_string(),
-      Action::ShowReload => "Reload the config".to_string(),
-      Action::ShowWriteBack => "Write changes back to the config".to_string(),
-      Action::SaveToConfig { .. } => "Save the task to the config".to_string(),
+      Action::ShowReload => "Config changes, and reload".to_string(),
       Action::CloseCurrentModal => "Close current modal".to_string(),
       Action::ScrollUp { n, unit } => scroll_desc("up", *n, *unit),
       Action::ScrollDown { n, unit } => scroll_desc("down", *n, *unit),

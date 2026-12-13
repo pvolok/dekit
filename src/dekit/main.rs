@@ -35,7 +35,10 @@ use crate::{
     read_default_binary, resolve_kernel_binary, set_default_binary,
     socket::connect_client_socket,
   },
+  spec::{HIDDEN_VALUE, hide_env},
   target::{Runner, Target, parse_runner},
+  tasks_diff::TasksDiff,
+  tasks_dump::TasksDump,
 };
 
 /// Render a wire state (token + optional exit detail) for humans.
@@ -517,6 +520,30 @@ pub fn print_warnings(warnings: &[String]) {
   }
 }
 
+/// The flag that shows what variables are set to.
+fn env_arg() -> Arg {
+  Arg::new("env")
+    .long("env")
+    .action(clap::ArgAction::SetTrue)
+    .help("Show the values of env variables, which are hidden otherwise")
+}
+
+/// Hides the values of the variables in the definitions of an `ls`.
+fn hide_task_env(list: &mut serde_json::Value) {
+  let tasks = list.get_mut("tasks").and_then(|tasks| tasks.as_array_mut());
+  for task in tasks.into_iter().flatten() {
+    for layer in ["spec", "changes", "base"] {
+      let env = task.get_mut(layer).and_then(|layer| layer.get_mut("env"));
+      let env = env.and_then(|env| env.as_object_mut());
+      for (_, value) in env.into_iter().flatten() {
+        if !value.is_null() {
+          *value = HIDDEN_VALUE.into();
+        }
+      }
+    }
+  }
+}
+
 /// A reload's plan, one line for each change.
 fn print_reload(result: &ReloadResult) {
   let ReloadResult {
@@ -530,18 +557,17 @@ fn print_reload(result: &ReloadResult) {
     (false, true, false) => "to take",
     (false, false, _) => "kept as is",
   };
-  if plan.changes.is_empty() && plan.order.is_none() {
-    if plan.edited_here.is_empty() {
-      println!("The tasks match the config.");
-    } else {
-      println!("Nothing new in the config.");
-    }
+  if plan.len() == 0 {
+    println!("Nothing new in the config.");
   }
   for change in &plan.changes {
     let mut line = format!("  {} {}", change.kind.mark(), change.path);
     if !change.fields.is_empty() {
-      let keys: Vec<&str> =
-        change.fields.iter().map(|f| f.key.as_str()).collect();
+      let field = |field: &crate::reload::Field| match field.kept {
+        true => format!("{} (yours stays)", field.key),
+        false => field.key.clone(),
+      };
+      let keys: Vec<String> = change.fields.iter().map(field).collect();
       line.push_str(&format!("  {}", keys.join(", ")));
     }
     let note = match (&change.reason, change.kind) {
@@ -557,12 +583,6 @@ fn print_reload(result: &ReloadResult) {
   if let Some(order) = &plan.order {
     let taken = taken(order.apply, false);
     println!("  ↕ the config reordered its tasks  [{taken}]");
-  }
-  if !plan.edited_here.is_empty() {
-    println!(
-      "Changed here and not in the config (kept): {}",
-      plan.edited_here.join(", ")
-    );
   }
   for error in errors {
     eprintln!("Error: {error}");
@@ -611,7 +631,7 @@ fn add_command(
       env.insert(k.into(), v.into());
     }
   }
-  let mut spec = crate::spec::TaskSpec::with_cmd(cmd);
+  let mut spec = crate::spec::TaskEntryYaml::with_cmd(cmd);
   spec.set_strings("deps", deps.iter().map(Target::to_string).collect());
   spec.set_strings("tags", tags);
   spec.set("cwd", Some(cwd.to_string_lossy().into_owned().into()));
@@ -623,8 +643,6 @@ fn add_command(
     spec,
     place: Default::default(),
     start: true,
-    defaults: true,
-    origin: None,
   })
 }
 
@@ -1042,8 +1060,25 @@ pub fn cli() -> ClapCommand {
             .long("yes")
             .short('y')
             .action(clap::ArgAction::SetTrue)
-            .help("Take the config's changes, keeping what changed here"),
+            .help("Take the config's changes, keeping what is set here"),
+        )
+        .arg(env_arg()),
+      ClapCommand::new("tasks-diff")
+        .about("Show what the tasks have otherwise than the config")
+        .arg(runner_ref_arg())
+        .arg(env_arg())
+        .arg(
+          Arg::new("agent")
+            .long("agent")
+            .action(clap::ArgAction::SetTrue)
+            .help(
+              "Print it for an agent that edits the config, env values included",
+            ),
         ),
+      ClapCommand::new("tasks-dump")
+        .about("Print the tasks as they are now, as a config")
+        .arg(target_arg("Task path, glob, or +tag (default: everything)"))
+        .arg(env_arg()),
       task_args(
         ClapCommand::new("spawn").about("Add a task at a path and start it"),
       ),
@@ -1052,7 +1087,8 @@ pub fn cli() -> ClapCommand {
       )),
       ClapCommand::new("ls")
         .about("List tasks")
-        .arg(target_arg("Task path, glob, or +tag (default: everything)")),
+        .arg(target_arg("Task path, glob, or +tag (default: everything)"))
+        .arg(env_arg()),
       wait_args(
         ClapCommand::new("start")
           .about("Start tasks matching a target")
@@ -1291,6 +1327,10 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         false,
       )
       .await?;
+      let mut result = result;
+      if !sub_m.get_flag("env") {
+        hide_task_env(&mut result);
+      }
       print_task_list(result, json)?;
     }
     Some((
@@ -1399,10 +1439,62 @@ pub async fn dekit_main() -> anyhow::Result<()> {
       let result =
         rpc_request(&runner, RpcRequest::Reload { apply, plan: None }, false)
           .await?;
+      let mut result: ReloadResult = serde_json::from_value(result)?;
+      if !sub_m.get_flag("env") {
+        for field in result.plan.changes.iter_mut().flat_map(|c| &mut c.fields)
+        {
+          hide_env(&field.key, &mut field.was);
+          hide_env(&field.key, &mut field.config);
+        }
+      }
       if json {
-        println!("{result}");
+        println!("{}", serde_json::to_string(&result)?);
       } else {
-        print_reload(&serde_json::from_value(result)?);
+        print_reload(&result);
+      }
+    }
+    Some(("tasks-diff", sub_m)) => {
+      let runner = arg_runner(&matches, sub_m)?;
+      let result =
+        rpc_request(&runner, RpcRequest::TasksDiff {}, false).await?;
+      let diff: TasksDiff = serde_json::from_value(result)?;
+      let agent = sub_m.get_flag("agent");
+      // An agent is to write the values.
+      let diff = match agent || sub_m.get_flag("env") {
+        true => diff,
+        false => diff.hidden(),
+      };
+      if json {
+        println!("{}", serde_json::to_string(&diff)?);
+      } else if agent {
+        print!("{}", diff.for_agent());
+      } else if diff.tasks.is_empty() {
+        println!("{}", TasksDiff::NOTHING);
+      } else {
+        print!("{}", diff.text());
+      }
+    }
+    Some(("tasks-dump", sub_m)) => {
+      let target = arg_target(sub_m)?;
+      let all = target.is_none();
+      let target = target.unwrap_or_else(|| Target::glob("**"));
+      let (runner, target) = resolve_target(&matches, target)?;
+      let request = RpcRequest::Ls {
+        target: Some(target.clone()),
+      };
+      let result = rpc_request(&runner, request, false).await?;
+      let list: TaskListResult = serde_json::from_value(result)?;
+      let mut dump = TasksDump::of(&list.tasks, &runner.root)?;
+      if dump.tasks.is_empty() && !all {
+        anyhow::bail!("no task a config can have matches '{target}'");
+      }
+      if !sub_m.get_flag("env") && dump.hide_env() {
+        eprintln!("The values of env variables are hidden; --env shows them.");
+      }
+      if json {
+        println!("{}", serde_json::to_string(&dump)?);
+      } else {
+        print!("{}", dump.text());
       }
     }
     Some(("down", sub_m)) => {
@@ -1840,6 +1932,8 @@ mod tests {
         live: true,
       },
       spec: None,
+      changes: None,
+      base: None,
       origin: None,
       progress,
       run: 0,

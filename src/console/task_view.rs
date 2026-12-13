@@ -5,7 +5,7 @@ use crate::kernel::{
   task::{ExitInfo, TaskId, TaskKind, TaskState},
   task_path::TaskPath,
 };
-use crate::spec::{Source, TaskSpec};
+use crate::spec::{Source, TaskEntryYaml};
 
 pub struct TaskView {
   /// Its id in the list.
@@ -25,9 +25,15 @@ pub struct TaskView {
   /// deps will get ready by themselves.
   pub live: bool,
   /// Its definition, when the runner says; an older one does not.
-  pub spec: Option<TaskSpec>,
+  pub spec: Option<TaskEntryYaml>,
+  /// What was changed here, over what it has without that; neither when
+  /// nothing was.
+  pub changes: Option<TaskEntryYaml>,
+  pub base: Option<TaskEntryYaml>,
   /// The config entry it is written in; none for the runner's own.
   pub origin: Option<Source>,
+  /// It is at another path than its entry.
+  pub moved: bool,
   /// Signalled (bell or notification) while not viewed in this console.
   pub attention: bool,
   /// Active OSC 9;4 progress indicator, when set.
@@ -35,6 +41,11 @@ pub struct TaskView {
 }
 
 impl TaskView {
+  /// Whether it is a config task with settings changed here.
+  pub fn changed_here(&self) -> bool {
+    self.origin.is_some() && (self.changes.is_some() || self.moved)
+  }
+
   pub fn name(&self) -> String {
     self
       .label

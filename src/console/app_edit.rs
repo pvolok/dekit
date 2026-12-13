@@ -1,7 +1,7 @@
 //! The console's part in changing tasks: the task dialog, the task
-//! menu, moving tasks by key and by drag, and the reload and write-back
-//! dialogs. Whatever has to wait on a runner runs in a spawned future,
-//! which posts back what to do on the console once it is done.
+//! menu, moving tasks by key and by drag, and the config changes dialog.
+//! Whatever has to wait on a runner runs in a spawned future, which posts
+//! back what to do on the console once it is done.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,34 +10,34 @@ use crate::command::Command;
 use crate::console::{
   action::Action,
   modal::{
-    checklist::Checklist,
     config_error::ConfigErrorModal,
     menu::{MenuItem, MenuModal},
     modal::{IssueError, Modal, ModalResult},
     reload::ReloadModal,
     remove_task::RemoveTaskModal,
     task_dialog::{DialogContext, TaskDialog, TaskDialogMode},
-    write_back::{How, WriteBack, WriteBackModal},
   },
-  state::{Drag, Drop, Scope, Toast},
+  state::{Drag, Drop, Toast},
   task_tree::{Group, Node},
 };
 use crate::kernel::{
   kernel_message::Place,
-  task::TaskId,
   task_path::{TaskPath, is_at_or_under},
 };
-use crate::protocol::{RpcRequest, WaitFor, rpc::WriteBackResult};
+use crate::protocol::{RpcRequest, rpc::DefaultsResult};
 use crate::reload::{Plan, ReloadResult};
-use crate::spec::TaskSpec;
+use crate::spec::{Def, TaskLayer, field::Field};
 use crate::target::Target;
 use crate::term::{
   grid::Rect,
   mouse::{MouseButton, MouseEvent, MouseEventKind},
 };
 
-use super::{App, AppMsg, RunnerId};
+use super::{App, AppMsg, RunnerId, runners::config_changes};
 use crate::console::ui_tasks::{INDENT, PAD};
+
+/// The menu item for what the config and the tasks differ in.
+pub(super) const CONFIG_ITEM: &str = "Config changes…";
 
 /// How long a toast stays.
 const TOAST: Duration = Duration::from_secs(4);
@@ -201,15 +201,9 @@ impl App {
           self.apply_reload(runner, *plan);
         }
       }
-      ModalResult::WriteBack {
-        include,
-        chosen,
-        how,
-      } => {
-        self.modal = None;
-        if let Some(runner) = runner {
-          self.write_back(runner, include, chosen, how);
-        }
+      ModalResult::Copy { text, toast } => {
+        self.yank(text);
+        self.toast(toast, false);
       }
     }
   }
@@ -235,7 +229,12 @@ impl App {
           result = Err(IssueError { done, message });
           break;
         }
-        if let Command::Add { target, .. } = command
+        let made = match command {
+          Command::Add { target, .. } => Some(target),
+          Command::Duplicate { path, .. } => path.as_ref(),
+          _ => None,
+        };
+        if let Some(target) = made
           && let Ok(key) = target.key()
           && let Some(path) = super::list_path(&name, key.path.as_str())
         {
@@ -313,14 +312,34 @@ impl App {
       }
       None => (String::new(), None),
     };
-    // The project's defaults are the runner's: it adds them.
     let dialog = TaskDialog::new(
-      TaskDialogMode::Add { after, copy: false },
-      TaskSpec::default(),
+      TaskDialogMode::Add { after },
+      Default::default(),
+      TaskLayer::default(),
       self.dialog_context(runner),
       group,
     );
     self.open_for(runner, Box::new(dialog));
+    let Some(link) = self.runner(runner).map(|r| r.link.clone()) else {
+      return;
+    };
+    // Shown once they come: typing starts right away.
+    let seq = self.modal_seq;
+    self.spawn(async move {
+      let result = async {
+        let value = link.request(RpcRequest::Defaults {}).await?;
+        anyhow::Ok(serde_json::from_value::<DefaultsResult>(value)?)
+      }
+      .await;
+      move |app: &mut App| match (result, &mut app.modal) {
+        (Ok(result), Some(modal)) if app.modal_seq == seq => {
+          modal.defaults(&result.defaults);
+          app.dirty = true;
+        }
+        (Ok(_), _) => (),
+        (Err(err), _) => log::warn!("Can't get the `defaults`: {err:#}"),
+      }
+    });
   }
 
   pub(super) fn show_edit_task(&mut self, purpose: Purpose) {
@@ -334,6 +353,17 @@ impl App {
     let origin = task.origin.clone();
     let label = task.label.clone();
     let path = self.remote_path(task).unwrap_or_default();
+    // With nothing set here, all it has is its base's.
+    let base = task.base.clone().unwrap_or_else(|| spec.clone());
+    let here = task.changes.clone().unwrap_or_default();
+    let root = self.root(runner);
+    let def = TaskLayer::from_flat(&base).and_then(|base| {
+      Def::new(Arc::new(base), TaskLayer::from_changes(&here, &root)?)
+    });
+    let def = match def {
+      Ok(def) => def,
+      Err(err) => return self.toast(format!("Can't read it: {err:#}"), true),
+    };
     match purpose {
       Purpose::Copy => match spec.cmd_line() {
         Some(line) => {
@@ -348,23 +378,31 @@ impl App {
           running: active,
           origin,
         };
-        let dialog =
-          TaskDialog::new(mode, spec, self.dialog_context(runner), path);
+        let dialog = TaskDialog::new(
+          mode,
+          def.base().clone(),
+          def.here().clone(),
+          self.dialog_context(runner),
+          path,
+        );
         self.open_for(runner, Box::new(dialog));
       }
       Purpose::Duplicate => {
-        let copy_path = self.unique_path(runner, &path);
-        let root = self.root(runner);
-        let mut spec = spec.for_copy(&path, &root);
+        let source = match TaskPath::new(path) {
+          Ok(source) => source,
+          Err(err) => {
+            return self.toast(format!("Can't duplicate task: {err}"), true);
+          }
+        };
+        let copy_path = self.unique_path(runner, source.as_str());
+        let mut here = def.for_copy();
         if let Some(label) = spec.label().map(String::from).or(label) {
-          spec.set_label(Some(&self.unique_label(runner, &label, None)));
+          here.label = Field::Set(self.unique_label(runner, &label, None));
         }
         let dialog = TaskDialog::new(
-          TaskDialogMode::Add {
-            after: TaskPath::new(path).ok(),
-            copy: true,
-          },
-          spec,
+          TaskDialogMode::Duplicate { source },
+          def.base().clone(),
+          here,
           self.dialog_context(runner),
           copy_path,
         );
@@ -422,8 +460,6 @@ impl App {
     let (title, items) = match selected {
       Some((path, Node::Task(task))) => {
         let active = task.status.is_active();
-        let own = self.state.config.own.contains(&task.id);
-        let edited = self.state.config.edited.contains(&task.id);
         let mut items = vec![
           if active {
             item("Stop", Action::StopTask { task: None })
@@ -440,14 +476,6 @@ impl App {
           item("Move down", Action::MoveTaskDown),
           item("Zoom", Action::Zoom).separated(),
         ];
-        if own {
-          items.push(item(
-            "Save to the config…",
-            Action::SaveToConfig { task: None },
-          ));
-        } else if edited {
-          items.push(item("Write back to the config…", Action::ShowWriteBack));
-        }
         items.push(item("Remove…", Action::ShowRemoveTask).separated());
         (path.to_string(), items)
       }
@@ -468,7 +496,7 @@ impl App {
         ];
         if of_runner {
           if self.has_project() {
-            items.push(item("Reload the config…", Action::ShowReload));
+            items.push(item(CONFIG_ITEM, Action::ShowReload));
           }
         } else {
           items.extend([
@@ -486,7 +514,7 @@ impl App {
       None => {
         let mut items = vec![item("Add a task…", Action::ShowAddTask)];
         if self.has_project() {
-          items.push(item("Reload the config…", Action::ShowReload));
+          items.push(item(CONFIG_ITEM, Action::ShowReload));
         }
         ("tasks".to_string(), items)
       }
@@ -543,9 +571,8 @@ impl App {
     );
   }
 
-  /// The reload dialog for the focused runner; with nothing in it to
-  /// pick, the reload at once, for what the config has besides its
-  /// tasks.
+  /// The config changes of the focused runner. With none in the config to
+  /// pick from, the reload at once, for what it has besides its tasks.
   pub(super) fn show_reload(&mut self) {
     let Some(runner) = self.focused() else { return };
     if runner.link.runner().is_none() {
@@ -555,27 +582,23 @@ impl App {
     let post = self.poster();
     let seq = self.modal_seq;
     self.spawn_modal(async move {
-      let dry = RpcRequest::Reload {
-        apply: false,
-        plan: None,
-      };
-      let result: ReloadResult =
-        serde_json::from_value(link.request(dry).await?)?;
-      let plan = result.plan;
-      if plan.len() > 0 {
-        post.post(move |app| {
-          if app.modal_seq == seq {
-            app.open_for(id, Box::new(ReloadModal::new(plan)));
-          }
-        });
-        return Ok(None);
+      let (plan, diff) = config_changes(&link).await?;
+      if plan.len() == 0 {
+        let apply = RpcRequest::Reload {
+          apply: true,
+          plan: None,
+        };
+        link.request(apply).await?;
+        if diff.tasks.is_empty() {
+          post.post(|app| app.toast("The tasks match the config.", false));
+          return Ok(None);
+        }
       }
-      let apply = RpcRequest::Reload {
-        apply: true,
-        plan: None,
-      };
-      link.request(apply).await?;
-      post.post(|app| app.toast(Plan::NOTHING, false));
+      post.post(move |app| {
+        if app.modal_seq == seq {
+          app.open_for(id, Box::new(ReloadModal::new(plan, diff)));
+        }
+      });
       Ok(None)
     });
   }
@@ -613,200 +636,6 @@ impl App {
         Err(err) => app.toast(format!("{err:#}"), true),
       }
     });
-  }
-
-  /// The write-back dialog for the focused runner; `include` adds the
-  /// runner's own tasks.
-  pub(super) fn show_write_back(&mut self, include: Vec<TaskId>) {
-    let runner = match include.first() {
-      Some(id) => self.state.tasks.task(*id).map(|task| task.runner),
-      None => self.focused().map(|runner| runner.id),
-    };
-    let Some(runner) = runner.and_then(|id| self.runner(id)) else {
-      return;
-    };
-    if runner.link.runner().is_none() {
-      return;
-    }
-    let (id, link) = (runner.id, runner.link.clone());
-    let include: Vec<TaskId> = include
-      .iter()
-      .filter_map(|local| runner.remote_of(*local))
-      .collect();
-    let agent = self.agent_name();
-    let post = self.poster();
-    let seq = self.modal_seq;
-    self.spawn_modal(async move {
-      let request = RpcRequest::WriteBack {
-        include: include.clone(),
-        paths: None,
-        prompt: false,
-        plan: None,
-      };
-      let result: WriteBackResult =
-        serde_json::from_value(link.request(request).await?)?;
-      let write_back = WriteBack {
-        items: result.items,
-        include,
-        agent,
-      };
-      post.post(move |app| {
-        if app.modal_seq == seq {
-          app.open_for(id, Box::new(WriteBackModal::new(write_back)));
-        }
-      });
-      Ok(None)
-    });
-  }
-
-  /// The agent's program: the one the user config names, or `claude`
-  /// when it is installed.
-  fn agent_cmd(&self) -> Option<Vec<String>> {
-    // Looked for once: a search of PATH on the console's loop.
-    static CLAUDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match &self.config.agent {
-      Some(cmd) => Some(cmd.clone()),
-      None => (*CLAUDE.get_or_init(|| which::which("claude").is_ok()))
-        .then(|| vec!["claude".to_string()]),
-    }
-  }
-
-  fn agent_name(&self) -> Option<String> {
-    self.agent_cmd().and_then(|cmd| cmd.first().cloned())
-  }
-
-  fn write_back(
-    &mut self,
-    runner: RunnerId,
-    include: Vec<TaskId>,
-    chosen: Vec<String>,
-    how: How,
-  ) {
-    let Some(link) = self.runner(runner).map(|r| r.link.clone()) else {
-      return;
-    };
-    let request = |prompt| RpcRequest::WriteBack {
-      include: include.clone(),
-      paths: Some(chosen.clone()),
-      prompt,
-      plan: None,
-    };
-    match how {
-      How::Write => {
-        let request = request(false);
-        self.spawn(async move {
-          let result = async {
-            let result: WriteBackResult =
-              serde_json::from_value(link.request(request).await?)?;
-            anyhow::Ok(result.failed)
-          }
-          .await;
-          move |app: &mut App| match result.as_deref() {
-            Ok([]) => app.toast("Written to the config.", false),
-            Ok(failed @ [first, ..]) => app.toast(
-              format!(
-                "{} not written ({}: {}); an agent can do it",
-                failed.len(),
-                first.path,
-                first.why
-              ),
-              true,
-            ),
-            Err(err) => app.toast(format!("{err:#}"), true),
-          }
-        });
-      }
-      How::Copy => {
-        let request = request(true);
-        self.spawn(async move {
-          let prompt = async {
-            let result: WriteBackResult =
-              serde_json::from_value(link.request(request).await?)?;
-            anyhow::Ok(result.prompt.unwrap_or_default())
-          }
-          .await;
-          move |app: &mut App| match prompt {
-            Ok(prompt) => {
-              app.yank(prompt);
-              app.toast("Copied a prompt for an agent.", false);
-            }
-            Err(err) => app.toast(format!("{err:#}"), true),
-          }
-        });
-      }
-      How::Agent => {
-        let Some(argv) = self.agent_cmd() else {
-          return self.toast(
-            "No agent: set `agent: {cmd: [...]}` in the user config.",
-            true,
-          );
-        };
-        let root = self.root(runner);
-        let path = self.unique_path(runner, "agent");
-        let local = self
-          .local_path(runner, &path)
-          .map(|path| path.to_string())
-          .unwrap_or_default();
-        self.toast("The agent is on it; dekit checks its edits.", false);
-        let request = request(true);
-        let post = self.poster();
-        self.spawn(async move {
-          let run = async {
-            let result: WriteBackResult =
-              serde_json::from_value(link.request(request).await?)?;
-            let (Some(prompt), Some(plan)) = (result.prompt, result.plan)
-            else {
-              anyhow::bail!("the runner wrote no prompt");
-            };
-            let mut argv = argv;
-            argv.push(prompt);
-            let mut spec = TaskSpec::with_cmd(argv);
-            spec.set_label(Some("agent: write back"));
-            spec.set("type", Some("job".into()));
-            spec.set("cwd", Some(root.to_string_lossy().into_owned().into()));
-            let add = Command::Add {
-              target: Target::glob(&path),
-              spec,
-              place: Default::default(),
-              start: true,
-              defaults: true,
-              origin: None,
-            };
-            link.request(RpcRequest::Command(add)).await?;
-            // Listed by now: its terminal takes the focus.
-            post.post(move |app| {
-              app.state.tasks.select_path(&local);
-              app.state.scope = Scope::Term;
-            });
-            // Its edits are checked once it ends, or is removed.
-            wait_exit(&link, Target::glob(&path)).await?;
-            let check = RpcRequest::WriteBack {
-              include: Vec::new(),
-              paths: None,
-              prompt: false,
-              plan: Some(plan),
-            };
-            let result: WriteBackResult =
-              serde_json::from_value(link.request(check).await?)?;
-            anyhow::Ok(result.failed)
-          };
-          let failed = run.await;
-          move |app: &mut App| match failed.as_deref() {
-            Err(err) => app.toast(format!("{err:#}"), true),
-            Ok([]) => app.toast("The agent's edits are in.", false),
-            Ok(failed @ [first, ..]) => app.toast(
-              format!(
-                "The agent left {} not written ({}: {})",
-                failed.len(),
-                first.path,
-                first.why
-              ),
-              true,
-            ),
-          }
-        });
-      }
-    }
   }
 
   /// Where a press, drag, and release on the task list go: a click picks
@@ -995,44 +824,6 @@ impl App {
         place,
       },
     );
-  }
-}
-
-/// Waits on a connection of its own until the task `target` names has
-/// ended, or is gone.
-async fn wait_exit(link: &super::Link, target: Target) -> anyhow::Result<()> {
-  use crate::protocol::{CtlMsg, Request};
-  let (mut sender, mut receiver, _) = link.session(Vec::new()).await?;
-  let (method, params) = RpcRequest::Wait {
-    target: Some(target),
-    command: None,
-    wait_for: Some(WaitFor::Exit),
-    timeout_ms: None,
-  }
-  .to_wire();
-  sender
-    .send_ctl(CtlMsg::Request(Request {
-      id: 1,
-      method,
-      params,
-    }))
-    .await?;
-  loop {
-    match receiver.recv_ctl().await {
-      Ok(CtlMsg::Response(response)) => {
-        if let Some(error) = response.error {
-          return Err(error.into());
-        }
-      }
-      Ok(CtlMsg::Event(event))
-        if event.name == crate::protocol::rpc::EVENT_WAIT_DONE =>
-      {
-        return Ok(());
-      }
-      Ok(_) => (),
-      // The wait closes after its verdict, or with the runner.
-      Err(_) => return Ok(()),
-    }
   }
 }
 

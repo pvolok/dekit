@@ -1,7 +1,7 @@
 {
   "format": "dekit-snapshot",
-  "version": 1,
-  "source_version": "0.9.6",
+  "version": 2,
+  "source_version": "0.12.0",
   "pid": 5100,
   "runner": {
     "kind": "project",
@@ -17,14 +17,7 @@
       "id": 1,
       "space": "",
       "path": "db",
-      "tags": [
-        "autostart"
-      ],
       "pinned": true,
-      "deps": [],
-      "restart": "on_failure",
-      "ready_timeout_ms": 30000,
-      "stop_timeout_ms": 2000,
       "state": {
         "state": "stopping"
       },
@@ -33,36 +26,32 @@
       "start_failed": true,
       "attempts": 1,
       "last_start_secs_ago": 31,
+      "runs": 1,
       "timer_ms": 1500,
-      "kind": {
-        "kind": "process",
-        "spec": {
-          "prog": "postgres",
-          "args": [
-            "-D",
-            ".data/db"
-          ],
-          "cwd": "/home/me/shop",
-          "env": []
+      "base": {
+        "cmd": [
+          "postgres",
+          "-D",
+          ".data/db"
+        ],
+        "ready": {
+          "tcp": 5432,
+          "timeout": "30s"
         },
+        "cwd": "/home/me/shop",
+        "autostart": true,
+        "autorestart": "on-failure",
         "stop": {
-          "stop": "program",
-          "argv": [
+          "cmd": [
             "pg_ctl",
             "stop",
             "-D",
             ".data/db"
-          ]
-        },
-        "ready_probe": {
-          "check": {
-            "check": "tcp",
-            "port": 5432
-          },
-          "interval_ms": 1000
-        },
-        "scrollback_len": 1000,
-        "mouse_scroll_speed": 5,
+          ],
+          "timeout": "2s"
+        }
+      },
+      "process": {
         "instance": {
           "pid": 5200,
           "master_fd": 12,
@@ -183,13 +172,7 @@
       "id": 2,
       "space": "",
       "path": "migrate",
-      "tags": [],
       "pinned": false,
-      "deps": [
-        1
-      ],
-      "restart": "never",
-      "job": true,
       "state": {
         "state": "done",
         "code": 0
@@ -198,20 +181,17 @@
       "killed": false,
       "attempts": 0,
       "last_start_secs_ago": 90,
-      "kind": {
-        "kind": "process",
-        "spec": {
-          "prog": "./migrate.sh",
-          "args": [],
-          "env": []
-        },
+      "runs": 1,
+      "base": {
+        "type": "job",
+        "cmd": [
+          "./migrate.sh"
+        ],
         "stop": {
-          "stop": "signal",
-          "sig": "SIGINT",
-          "group": true
-        },
-        "scrollback_len": 1000,
-        "mouse_scroll_speed": 5,
+          "signal": "SIGINT"
+        }
+      },
+      "process": {
         "screen": {
           "grid": {
             "width": 2,
@@ -325,16 +305,7 @@
       "id": 3,
       "space": "",
       "path": "api",
-      "tags": [
-        "autostart"
-      ],
       "pinned": true,
-      "deps": [
-        1,
-        2
-      ],
-      "restart": "on_failure",
-      "ready_timeout_ms": 5000,
       "state": {
         "state": "backoff",
         "code": 0,
@@ -344,32 +315,24 @@
       "killed": false,
       "attempts": 2,
       "last_start_secs_ago": 6,
+      "runs": 1,
       "timer_ms": 150,
-      "kind": {
-        "kind": "process",
-        "spec": {
-          "prog": "cargo",
-          "args": [
-            "run",
-            "-p",
-            "api"
-          ],
-          "env": []
+      "base": {
+        "cmd": [
+          "cargo",
+          "run",
+          "-p",
+          "api"
+        ],
+        "ready": {
+          "http": "http://localhost:3000/health",
+          "interval": "500ms",
+          "timeout": "5s"
         },
-        "stop": {
-          "stop": "signal",
-          "sig": "SIGTERM",
-          "group": true
-        },
-        "ready_probe": {
-          "check": {
-            "check": "http",
-            "url": "http://localhost:3000/health"
-          },
-          "interval_ms": 500
-        },
-        "scrollback_len": 1000,
-        "mouse_scroll_speed": 5,
+        "autostart": true,
+        "autorestart": "on-failure"
+      },
+      "process": {
         "screen": {
           "grid": {
             "width": 2,
@@ -483,11 +446,7 @@
       "id": 4,
       "space": "",
       "path": "web",
-      "tags": [],
       "pinned": true,
-      "deps": [],
-      "restart": "never",
-      "ready_timeout_ms": 10000,
       "state": {
         "state": "exited",
         "signal": 15,
@@ -497,37 +456,30 @@
       "killed": false,
       "attempts": 0,
       "last_start_secs_ago": 20,
-      "kind": {
-        "kind": "process",
-        "spec": {
-          "prog": "npm",
-          "args": [
-            "run",
-            "dev"
+      "runs": 1,
+      "base": {
+        "cmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "ready": {
+          "cmd": [
+            "curl",
+            "-sf",
+            "localhost:8080"
           ],
-          "env": []
+          "timeout": "10s"
         },
         "stop": {
-          "stop": "program",
-          "argv": [
+          "cmd": [
             "npm",
             "run",
             "stop"
           ]
-        },
-        "ready_probe": {
-          "check": {
-            "check": "cmd",
-            "argv": [
-              "curl",
-              "-sf",
-              "localhost:8080"
-            ]
-          },
-          "interval_ms": 1000
-        },
-        "scrollback_len": 1000,
-        "mouse_scroll_speed": 5,
+        }
+      },
+      "process": {
         "screen": {
           "grid": {
             "width": 2,
@@ -635,36 +587,13 @@
             }
           ]
         }
-      },
-      "spec": {
-        "label": "Web",
-        "cmd": [
-          "npm",
-          "run",
-          "dev"
-        ],
-        "cwd": "/home/me/shop/web"
-      },
-      "run_spec": {
-        "cmd": [
-          "npm",
-          "start"
-        ],
-        "cwd": "/home/me/shop/web"
-      },
-      "origin": {
-        "file": "dekit.yaml",
-        "key": "web"
       }
     },
     {
       "id": 5,
       "space": "",
       "path": "worker",
-      "tags": [],
       "pinned": false,
-      "deps": [],
-      "restart": "always",
       "state": {
         "state": "idle"
       },
@@ -672,27 +601,18 @@
       "killed": false,
       "saved_pin": true,
       "attempts": 0,
-      "kind": {
-        "kind": "process",
-        "spec": {
-          "prog": "./worker",
-          "args": [],
-          "env": []
+      "runs": 0,
+      "base": {
+        "cmd": [
+          "./worker"
+        ],
+        "ready": {
+          "file": "/tmp/worker.ready",
+          "interval": "250ms"
         },
-        "stop": {
-          "stop": "signal",
-          "sig": "SIGTERM",
-          "group": true
-        },
-        "ready_probe": {
-          "check": {
-            "check": "file",
-            "path": "/tmp/worker.ready"
-          },
-          "interval_ms": 250
-        },
-        "scrollback_len": 1000,
-        "mouse_scroll_speed": 5,
+        "autorestart": "always"
+      },
+      "process": {
         "screen": {
           "grid": {
             "width": 2,
@@ -804,29 +724,5 @@
     }
   ],
   "connections": [],
-  "config_base": [
-    {
-      "file": "dekit.yaml",
-      "key": "db",
-      "spec": {
-        "cmd": [
-          "postgres",
-          "-D",
-          ".data/db"
-        ]
-      }
-    },
-    {
-      "file": "web/tasks.yaml",
-      "key": "dev",
-      "mount": "web",
-      "spec": {
-        "cmd": [
-          "npm",
-          "run",
-          "dev"
-        ]
-      }
-    }
-  ]
+  "config_base": []
 }

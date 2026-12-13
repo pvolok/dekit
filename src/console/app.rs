@@ -48,7 +48,7 @@ use crate::{
     rpc::{RpcExitCause, RpcRunEnd},
     screen as wire_screen,
   },
-  spec::TaskSpec,
+  spec::TaskEntryYaml,
   target::Target,
   term::{
     CursorStyle, Geometry, Grid, NotifyUrgency, Screen, ScreenHandle,
@@ -170,7 +170,6 @@ pub fn start(setup: Setup) -> Started {
       pending: Pending::default(),
       quitting: false,
       header: Default::default(),
-      unsaved_hit: None,
       hover: None,
       toast: None,
       config: ConfigStatus::default(),
@@ -373,6 +372,7 @@ impl App {
         hover: self.state.hover,
         held: self.modal.as_ref().and_then(|modal| modal.unshaded()),
         config_changes: self.state.config.changes,
+        changed_here: self.state.config.here,
         config_error: self.state.config.broken,
       },
       theme,
@@ -521,7 +521,7 @@ impl App {
         let hits = self.state.header;
         if hits.logo.is_some_and(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowMainMenu);
-        } else if hits.reload.is_some_and(|hit| hit.contains(x, y)) {
+        } else if hits.config.iter().flatten().any(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowReload);
         } else if hits.runner.is_some_and(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowRunnerSelect {
@@ -541,12 +541,6 @@ impl App {
       | MouseEventKind::ScrollLeft
       | MouseEventKind::ScrollRight => false,
     };
-    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-      && self.state.unsaved_hit.is_some_and(|hit| hit.contains(x, y))
-    {
-      self.handle_action(Action::ShowWriteBack);
-      return;
-    }
     if term_area.contains(x, y) {
       if pressed && self.state.scope == Scope::Tasks {
         self.state.scope = Scope::Term;
@@ -672,10 +666,8 @@ impl App {
           ]);
         }
         if self.has_project() {
-          items.extend([
-            item("Reload the config…", Action::ShowReload).separated(),
-            item("Write back to the config…", Action::ShowWriteBack),
-          ]);
+          items
+            .extend([item(edit::CONFIG_ITEM, Action::ShowReload).separated()]);
         }
         items.push(item("Quit", Action::ShowQuit).separated());
         self.open(Box::new(MenuModal::new(anchor, items)));
@@ -759,13 +751,6 @@ impl App {
       Action::MoveTaskUp => self.move_selected(false),
       Action::MoveTaskDown => self.move_selected(true),
       Action::ShowReload => self.show_reload(),
-      Action::ShowWriteBack => self.show_write_back(Vec::new()),
-      Action::SaveToConfig { task } => {
-        if let Some(task) = self.subject(task, event) {
-          let id = task.id;
-          self.show_write_back(vec![id]);
-        }
-      }
       Action::AddTask { cmd, name } => {
         let Some(runner) = self.focused().map(|runner| runner.id) else {
           return;
@@ -777,7 +762,7 @@ impl App {
           crate::parse_shell::typed_argv(&cmd, self.config.system_shell);
         match (path.parse::<Target>(), argv) {
           (Ok(target), Ok(argv)) => {
-            let mut spec = TaskSpec::with_cmd(argv);
+            let mut spec = TaskEntryYaml::with_cmd(argv);
             spec.set_label(Some(&label));
             self.issue_on(
               runner,
@@ -786,8 +771,6 @@ impl App {
                 spec,
                 place: Default::default(),
                 start: true,
-                defaults: true,
-                origin: None,
               },
             )
           }
@@ -805,6 +788,7 @@ impl App {
               target: Target::Id(remote),
               name: Some(name),
               path: None,
+              changes: None,
               start: true,
             },
           );
@@ -964,7 +948,7 @@ impl App {
     });
   }
 
-  /// Whether a runner shown has a project to reload and write back to;
+  /// Whether a runner shown has a project to reload;
   /// `dekit mprocs` has none.
   fn has_project(&self) -> bool {
     self

@@ -101,7 +101,10 @@ tasks:
 
 Exactly one of `cmd` or `script` is required. The `defaults`
 section (|config|) takes the same settings, from `cwd` down, for every
-task; a task's own value wins. `log` combines key by key. `stop` combines
+task; a task's own value wins, and its `null` takes away what `defaults`
+give, as with `cwd: null`. `env` and `log` combine key by key: a task's
+`env: {NAME: null}` runs it without that variable, and `env: null` with
+none of those in `defaults`. `stop` combines
 in two parts: how to stop, which is the signal with its `group`, or
 `keys`, or `cmd`, and `timeout`. With `defaults: {stop: SIGINT}`, a
 task's `stop: {timeout: 60s}` still sends SIGINT; with `defaults: {stop:
@@ -327,7 +330,11 @@ A string is a directory: the output goes to a file named after the task,
 such as `api.log`. The object form sets `dir`, `file`, and `mode`
 (`append`, the default, or `truncate`); `{name}`, `{pid}`, and `{ts}` in
 `dir` or `file` are filled in on each run. `true` and `false` turn
-logging on or off, which is handy when `defaults` sets the directory.
+logging on or off, which is handy when `defaults` sets the directory. A
+task logs once it has `log`, unless `enabled: false` or `false` says
+otherwise; an object combines with `defaults` key by key, so under
+`defaults: {log: false}` a task's `log: {dir: logs}` stays off, and
+`log: logs` or `enabled: true` turns it on.
 
 A file has everything the task printed, escapes and all, for as long as
 you keep it. |cli/logs| shows the lines without a file: the last ones

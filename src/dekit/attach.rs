@@ -831,7 +831,7 @@ mod tests {
       &RunCx::of(&config),
       pc.alloc_id(),
       Some(TaskKey::default_space(TaskPath::new("oneshot").unwrap())),
-      serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+      crate::test_util::def("{cmd: [sh, -c, 'true']}"),
     )
     .unwrap();
     kernel.register_task_registration(task).unwrap();
@@ -1205,8 +1205,7 @@ mod tests {
       &RunCx::of(&config),
       pc.alloc_id(),
       Some(TaskKey::default_space(TaskPath::new("echo").unwrap())),
-      serde_yaml::from_str("{cmd: [sh, -c, 'echo hello-copy; sleep 30']}")
-        .unwrap(),
+      crate::test_util::def("{cmd: [sh, -c, 'echo hello-copy; sleep 30']}"),
     )
     .unwrap();
     task.def.pinned = true;
@@ -1272,10 +1271,9 @@ mod tests {
       &RunCx::of(&config),
       pc.alloc_id(),
       Some(TaskKey::default_space(TaskPath::new("sig").unwrap())),
-      serde_json::from_value(serde_json::json!({
-        "cmd": ["sh", "-c", script]
-      }))
-      .unwrap(),
+      crate::test_util::def(
+        &serde_json::json!({ "cmd": ["sh", "-c", script] }).to_string(),
+      ),
     )
     .unwrap();
     task.def.pinned = true;
@@ -1400,10 +1398,9 @@ mod tests {
       &RunCx::of(&config),
       task_id,
       Some(TaskKey::default_space(TaskPath::new("bg").unwrap())),
-      serde_json::from_value(serde_json::json!({
-        "cmd": ["sh", "-c", script]
-      }))
-      .unwrap(),
+      crate::test_util::def(
+        &serde_json::json!({ "cmd": ["sh", "-c", script] }).to_string(),
+      ),
     )
     .unwrap();
     task.def.pinned = true;

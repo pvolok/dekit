@@ -44,38 +44,26 @@ pub enum RpcRequest {
     caps: Option<TermCaps>,
   },
   /// Merge the config on disk into the tasks: with `apply`, carry out
-  /// the default choices, or with `plan` (feature `reload-plan`) the choices
+  /// the default choices, or with `plan` the choices
   /// it makes; either way, answer with the plan.
   Reload {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     apply: bool,
-    /// A plan a dry `reload` answered, with its changes and fields taken
-    /// or not: what the plan made now takes of each it lists.
+    /// A plan a dry `reload` answered, with its changes taken or not: what
+    /// the plan made now takes of each it lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
   },
+  /// What the tasks have otherwise than the config as last loaded, the
+  /// values of variables with it.
+  TasksDiff {},
   /// `ls` kept current for the rest of the connection (feature `watch`).
   Watch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<Target>,
   },
-  /// Write what changed here back to the config: with neither `paths`
-  /// nor `prompt`, answer what it would write. `include` adds the
-  /// runner's own tasks.
-  WriteBack {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    include: Vec<TaskId>,
-    /// The items at these paths, in place of those chosen by default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    paths: Option<Vec<String>>,
-    /// Answer a prompt for an agent to write them, and the `plan` it is
-    /// for, in place of writing them.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    prompt: bool,
-    /// Record what an agent wrote of a plan a `prompt` answered; alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    plan: Option<u64>,
-  },
+  /// What a task added now has where its entry says nothing.
+  Defaults {},
   /// Wait until tasks meet a condition, for the rest of the connection:
   /// `target` observes the tasks it matches; `command` carries out a
   /// verb, then waits on what it acted on, for what the verb implies.
@@ -131,7 +119,8 @@ const METHODS: &[&str] = &[
   "wait",
   "logs",
   "watch",
-  "write_back",
+  "defaults",
+  "tasks_diff",
 ];
 
 impl RpcRequest {
@@ -165,6 +154,12 @@ impl RpcRequest {
       Value::Null => Value::Object(serde_json::Map::new()),
       params => params,
     };
+    // dekit 0.11 adds a copy this way: with `defaults` laid under it, it
+    // would not be the task it was made from.
+    if params["command"] == "add" && params["defaults"] == false {
+      let message = "this console is of another dekit version; open it again";
+      return Err(RpcError::new(codes::INVALID_PARAMS, message));
+    }
     let mut wire = serde_json::Map::new();
     wire.insert("method".to_string(), method.into());
     wire.insert("params".to_string(), params);
@@ -195,6 +190,11 @@ pub struct QuitResult {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskListResult {
   pub tasks: Vec<RpcTaskInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DefaultsResult {
+  pub defaults: crate::spec::TaskEntryYaml,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,7 +243,14 @@ pub struct RpcTaskInfo {
   /// Its definition, as dekit.yaml writes an entry; absent for a task
   /// not made from one, and from an older runner.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub spec: Option<crate::spec::TaskSpec>,
+  pub spec: Option<crate::spec::TaskEntryYaml>,
+  /// What was changed here: what `update` gives in place of it. Absent,
+  /// as `base` is, when nothing was.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub changes: Option<crate::spec::TaskEntryYaml>,
+  /// What it has without that: what its config entry and `defaults` say.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub base: Option<crate::spec::TaskEntryYaml>,
   /// The config entry it is written in; absent for the runner's own.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub origin: Option<crate::spec::Source>,
@@ -466,10 +473,6 @@ pub struct RpcWhyDep {
 
 /// Feature `watch`: the server takes the `watch` method.
 pub const FEATURE_WATCH: &str = "watch";
-/// Feature `reload-plan`: `reload` takes the choices of a `plan`. An
-/// older runner would ignore them.
-pub const FEATURE_RELOAD_PLAN: &str = "reload-plan";
-
 /// Events of a watch session, server to client, beside `tasks` and
 /// `task-removed`: a task or a folder, new or as it is now, and where it
 /// is listed.
@@ -561,60 +564,6 @@ pub struct TaskProgressEvent {
   pub id: TaskId,
   #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
   pub progress: Option<RpcProgress>,
-}
-
-/// Result of `write_back`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct WriteBackResult {
-  /// What it would write; with none of `write`, `prompt` and `check`.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub items: Vec<RpcWriteItem>,
-  /// What was not written, or did not read back as written.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub failed: Vec<RpcWriteFailure>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub prompt: Option<String>,
-  /// The plan the prompt is for, to `check`.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub plan: Option<u64>,
-}
-
-/// One entry a write-back writes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RpcWriteItem {
-  /// The task's path here, or in the config for one removed here; a
-  /// folder's ends in `/`.
-  pub path: String,
-  /// The entry as the file has it.
-  pub source: crate::spec::Source,
-  /// `changed`, `added` (the runner's own), or `removed`.
-  pub kind: String,
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub fields: Vec<RpcWriteField>,
-  /// Chosen unless the user says otherwise.
-  pub apply: bool,
-  /// Why the writer can't do it; an agent can.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub note: Option<String>,
-  /// The task or folder here that it writes.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub task: Option<TaskId>,
-}
-
-/// What a write changes in an entry: what the file says, and will.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RpcWriteField {
-  pub key: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub was: Option<Value>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub now: Option<Value>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RpcWriteFailure {
-  pub path: String,
-  pub why: String,
 }
 
 /// Feature `logs`: the server takes the `logs` method.
@@ -726,12 +675,10 @@ mod tests {
         spec: Default::default(),
         place: Default::default(),
         start: true,
-        defaults: true,
-        origin: None,
       },
       Command::Update {
         target: Target::glob("a"),
-        spec: Default::default(),
+        changes: Default::default(),
         was: None,
         restart: false,
       },
@@ -751,11 +698,8 @@ mod tests {
         target: Target::glob("a"),
         name: None,
         path: None,
+        changes: None,
         start: true,
-      },
-      Command::SetOrigin {
-        target: Target::glob("a"),
-        origin: None,
       },
     ];
     for command in &commands {
@@ -776,8 +720,7 @@ mod tests {
         | Command::Move { .. }
         | Command::Remove { .. }
         | Command::Rename { .. }
-        | Command::Duplicate { .. }
-        | Command::SetOrigin { .. } => (),
+        | Command::Duplicate { .. } => (),
       }
       let json = serde_json::to_value(command).unwrap();
       let tag = json["command"].as_str().unwrap();
@@ -799,8 +742,6 @@ mod tests {
         .unwrap(),
         place: Default::default(),
         start: true,
-        defaults: true,
-        origin: None,
       }),
       RpcRequest::Command(Command::Down),
       RpcRequest::Reload {
@@ -887,6 +828,7 @@ mod tests {
         since_ms: None,
         after_seq: Some(42),
       },
+      RpcRequest::Defaults {},
       RpcRequest::Watch { target: None },
       RpcRequest::Watch {
         target: Some(Target::glob("web/*")),
@@ -897,30 +839,7 @@ mod tests {
           json!({"changes": [{"kind": "removed", "path": "old", "apply": false}]}),
         ),
       },
-      RpcRequest::WriteBack {
-        include: Vec::new(),
-        paths: None,
-        prompt: false,
-        plan: None,
-      },
-      RpcRequest::WriteBack {
-        include: vec![TaskId(4)],
-        paths: Some(vec!["api".to_string(), "web/".to_string()]),
-        prompt: false,
-        plan: None,
-      },
-      RpcRequest::WriteBack {
-        include: Vec::new(),
-        paths: Some(vec!["api".to_string()]),
-        prompt: true,
-        plan: None,
-      },
-      RpcRequest::WriteBack {
-        include: Vec::new(),
-        paths: None,
-        prompt: false,
-        plan: Some(3),
-      },
+      RpcRequest::TasksDiff {},
     ]
   }
 
@@ -967,17 +886,15 @@ mod tests {
         r#"{"follow":true,"since_ms":600000,"targets":["web/*","+db"]}"#,
       ),
       ("logs", r#"{"after_seq":42,"lines":50,"targets":["web"]}"#),
+      ("defaults", r#"null"#),
       ("watch", r#"null"#),
       ("watch", r#"{"target":"web/*"}"#),
-      // `reload-plan`: the choices of a plan a dry reload answered.
+      // The choices of a plan a dry reload answered.
       (
         "reload",
         r#"{"apply":true,"plan":{"changes":[{"apply":false,"kind":"removed","path":"old"}]}}"#,
       ),
-      ("write_back", r#"null"#),
-      ("write_back", r#"{"include":[4],"paths":["api","web/"]}"#),
-      ("write_back", r#"{"paths":["api"],"prompt":true}"#),
-      ("write_back", r#"{"plan":3}"#),
+      ("tasks_diff", r#"null"#),
     ];
     let samples = samples();
     assert_eq!(samples.len(), expected.len());
@@ -1016,6 +933,8 @@ mod tests {
           kind: None,
           state: ready.clone(),
           spec: None,
+          changes: None,
+          base: None,
           origin: None,
           progress: None,
           run: 0,
@@ -1028,6 +947,8 @@ mod tests {
           kind: None,
           state: exited.clone(),
           spec: None,
+          changes: None,
+          base: None,
           origin: None,
           progress: None,
           run: 0,
@@ -1099,6 +1020,8 @@ mod tests {
         live: false,
       },
       spec: None,
+      changes: None,
+      base: None,
       origin: None,
       progress: None,
       run: 0,
@@ -1299,6 +1222,21 @@ mod tests {
         .unwrap_or_else(|e| panic!("{method}: {e}"));
       assert_eq!(back, req);
     }
+  }
+
+  /// What an older console adds a copy with is refused, not laid over
+  /// `defaults`.
+  #[test]
+  fn an_add_without_defaults_is_refused() {
+    let add = |defaults| {
+      let params = json!({
+        "command": "add", "target": "api", "spec": {"cmd": ["api"]},
+        "defaults": defaults,
+      });
+      RpcRequest::from_wire("command", params)
+    };
+    assert_eq!(add(false).unwrap_err().code, codes::INVALID_PARAMS);
+    assert!(add(true).is_ok());
   }
 
   #[test]

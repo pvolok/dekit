@@ -54,12 +54,18 @@ impl CfgCx {
 
   /// The path `node` holds, relative to the config's directory.
   pub fn path(&self, node: &CfgNode<'_>) -> Result<PathBuf> {
-    let path = node.as_str()?;
+    self
+      .parse_path(node.as_str()?)
+      .map_err(|err| node.error(err))
+  }
+
+  /// A path supplied in a config or typed in the task dialog.
+  pub fn parse_path(&self, path: &str) -> Result<PathBuf> {
     if path.starts_with("<CONFIG_DIR>") {
-      bail!(node.error(
+      bail!(
         "'<CONFIG_DIR>' is not supported: a relative path is from the \
          file's directory already"
-      ));
+      );
     }
     Ok(self.resolve_path(path))
   }
@@ -68,7 +74,7 @@ impl CfgCx {
   /// `..` steps, taken as written, so a path compares equal however it is
   /// written: `.` is the directory itself, and `../api` from `web` is
   /// `api`.
-  fn resolve_path(&self, path: &str) -> PathBuf {
+  pub fn resolve_path(&self, path: impl AsRef<std::path::Path>) -> PathBuf {
     let path = self.config_dir.join(path);
     let mut resolved = PathBuf::new();
     for component in path.components() {
@@ -235,7 +241,7 @@ pub struct CfgObj<'a> {
 impl<'a> CfgObj<'a> {
   /// Look up a key, returning a [`CfgNode`] if present.
   pub fn get(&self, key: &str) -> Option<CfgNode<'a>> {
-    self.map.get(&Value::from(key)).map(|v| CfgNode {
+    self.map.get(Value::from(key)).map(|v| CfgNode {
       value: v,
       path: self.path.join(key),
     })
@@ -305,7 +311,7 @@ impl<'a> CfgObj<'a> {
     let mut unknown: Vec<&str> = Vec::new();
     for key in self.map.keys() {
       match key.as_str() {
-        Some(key) if !known.iter().any(|k| *k == key) => unknown.push(key),
+        Some(key) if !known.contains(&key) => unknown.push(key),
         None => {
           bail!("non-string key at {}", self.path);
         }
