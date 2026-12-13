@@ -136,6 +136,8 @@ struct Load {
   stack: Vec<PathBuf>,
   task_paths: HashSet<String>,
   js: js::Scope,
+  /// What dekit.yaml is to say, in place of what is in the file.
+  text: Option<String>,
 }
 
 /// An entry under `tasks:`.
@@ -217,8 +219,20 @@ impl Config {
   pub fn try_load(
     runner: &RunnerSpec,
   ) -> std::result::Result<Config, (anyhow::Error, Vec<Watched>)> {
+    Config::load_with(runner, None)
+  }
+
+  /// The config as it would be with this text as its dekit.yaml.
+  pub fn load_text(runner: &RunnerSpec, text: String) -> Result<Config> {
+    Config::load_with(runner, Some(text)).map_err(|(err, _)| err)
+  }
+
+  fn load_with(
+    runner: &RunnerSpec,
+    text: Option<String>,
+  ) -> std::result::Result<Config, (anyhow::Error, Vec<Watched>)> {
     let mut config = Config::make_default();
-    match config.read_dir(runner) {
+    match config.read_dir(runner, text) {
       Ok(()) => {
         config.runner = Some(runner.clone());
         Ok(config)
@@ -243,7 +257,11 @@ impl Config {
     })
   }
 
-  fn read_dir(&mut self, runner: &RunnerSpec) -> Result<()> {
+  fn read_dir(
+    &mut self,
+    runner: &RunnerSpec,
+    text: Option<String>,
+  ) -> Result<()> {
     // A broken personal config must not keep a runner from starting.
     if let Err(error) = self.load_presentation() {
       self
@@ -256,7 +274,7 @@ impl Config {
     let path = root.join("dekit.yaml");
     // One made later is the config too.
     self.watch_file(&path);
-    if !path.exists() {
+    if text.is_none() && !path.exists() {
       return Ok(());
     }
     let mut load = Load {
@@ -264,6 +282,7 @@ impl Config {
       stack: Vec::new(),
       task_paths: HashSet::new(),
       js: js::Scope::new(runner),
+      text,
     };
     self.load_file(&mut load, &path, "", true)?;
     let task_paths = load.task_paths;
@@ -388,8 +407,12 @@ impl Config {
     mount: &str,
     is_root: bool,
   ) -> Result<()> {
-    let path = dunce::canonicalize(path)
-      .with_context(|| format!("failed to load config {}", path.display()))?;
+    let path = match dunce::canonicalize(path) {
+      // Not made yet, but its text is given.
+      Err(_) if is_root && load.text.is_some() => path.to_path_buf(),
+      found => found
+        .with_context(|| format!("failed to load config {}", path.display()))?,
+    };
     if !is_root
       && path.file_name().and_then(|name| name.to_str()) == Some("dekit.yaml")
     {
@@ -441,7 +464,10 @@ impl Config {
   ) -> Result<Vec<(PathBuf, String)>> {
     let dir = path.parent().expect("config path has a parent");
     let cx = CfgCx::new(dir.to_path_buf());
-    let mut doc = CfgDoc::load(path)?;
+    let mut doc = match load.text.take_if(|_| is_root) {
+      Some(text) => CfgDoc::parse(&text)?,
+      None => CfgDoc::load(path)?,
+    };
     // The keys first, so a typo is named as one and not by what a `!js`
     // under it does.
     let obj = doc.root().as_obj()?;

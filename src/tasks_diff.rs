@@ -2,12 +2,12 @@
 //! project's terms: the tasks changed, removed, and added here. It only
 //! tells; nothing is written to a file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 
 use crate::project::relative_path;
 use crate::reload::Live;
@@ -88,13 +88,8 @@ pub fn tasks_diff(
 ) -> TasksDiff {
   let here = live.paths();
   let placed = live.placed(|path| base.contains(path));
-  let tasks: HashMap<String, _> = live
-    .tasks
-    .iter()
-    .filter_map(|task| {
-      Some((task.info.path.as_ref()?.to_string(), task.def.as_ref()?))
-    })
-    .collect();
+  let tasks = live.by_path();
+  let def = |at: &str| tasks.get(at).and_then(|task| task.def.as_ref());
   let keys = |from: &TaskLayer, to: &TaskLayer| -> Vec<KeyDiff> {
     let value = |layer: &TaskLayer, key: &str| {
       layer
@@ -123,7 +118,7 @@ pub fn tasks_diff(
           config: Some(path.as_str().into()),
           here: Some(at.as_str().into()),
         });
-        let set = tasks.get(at).map(|def| keys(def.base(), def.flat()));
+        let set = def(at).map(|def| keys(def.base(), def.flat()));
         let keys = moved.into_iter().chain(set.into_iter().flatten());
         (DiffKind::Changed, keys.collect())
       }
@@ -145,7 +140,7 @@ pub fn tasks_diff(
     base.paths().filter_map(|path| placed.get(path)).collect();
   let added = here.iter().filter(|path| !in_base.contains(path));
   let added = added.filter_map(|path| {
-    let keys = match tasks.get(path) {
+    let keys = match def(path) {
       Some(def) => keys(defaults, def.flat()),
       None if path.ends_with('/') => Vec::new(),
       // Not made from a definition: a config has no such task.
@@ -164,6 +159,14 @@ pub fn tasks_diff(
   }
 }
 
+/// The settings of an entry, the paths in them from the project root.
+pub fn relative_entry(values: &mut Mapping, root: &Path) {
+  for (key, value) in values {
+    let key = key.as_str().unwrap_or_default();
+    *value = relative(key, std::mem::take(value), root);
+  }
+}
+
 /// The value with the paths in it from the project root.
 pub fn relative(key: &str, value: Value, root: &Path) -> Value {
   let path = |value: Value| match value {
@@ -171,13 +174,15 @@ pub fn relative(key: &str, value: Value, root: &Path) -> Value {
     value => value,
   };
   match (key, value) {
-    ("cwd" | "script" | "log.dir", value) => path(value),
+    ("cwd" | "script" | "log.dir" | "log.file", value) => path(value),
     ("add_path", Value::Sequence(paths)) => {
       Value::Sequence(paths.into_iter().map(path).collect())
     }
     ("log", Value::Mapping(mut log)) => {
-      if let Some(dir) = log.get_mut("dir") {
-        *dir = path(std::mem::take(dir));
+      for key in ["dir", "file"] {
+        if let Some(at) = log.get_mut(key) {
+          *at = path(std::mem::take(at));
+        }
       }
       Value::Mapping(log)
     }
@@ -310,7 +315,8 @@ with the config's value and the running one, `-` was removed, and `+` is in \
 no file. Edit the files so that they say what is running.
 - Paths and deps are written here in full. In a file marked `(at PATH)`, task \
 keys and deps leave PATH out, and a dep on a task outside PATH starts with `/`.
-- A changed `path` is a task that was moved or renamed: change its key.
+- A changed `path` is a task that was moved or renamed: change its key, \
+and its name in the deps on it.
 - Relative paths in values are from the project root. In a file, they are \
 from that file's directory.
 - Where the file computes a value with `!js`, keep the expression if it can \

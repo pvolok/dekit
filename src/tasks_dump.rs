@@ -5,11 +5,11 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 
 use crate::protocol::rpc::RpcTaskInfo;
 use crate::spec::{HIDDEN_VALUE, TaskEntryYaml, TaskLayer, flow::flow};
-use crate::tasks_diff::relative;
+use crate::tasks_diff::relative_entry;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TasksDump {
@@ -28,10 +28,7 @@ impl TasksDump {
       };
       // Read, for its keys to come in the order an entry has them.
       let mut entry = TaskLayer::from_flat(spec)?.entry();
-      for (key, value) in &mut entry.values {
-        let key = key.as_str().unwrap_or_default();
-        *value = relative(key, std::mem::take(value), root);
-      }
+      relative_entry(&mut entry.values, root);
       dump.tasks.insert(task.path.clone(), entry);
     }
     Ok(dump)
@@ -50,30 +47,40 @@ impl TasksDump {
     hidden
   }
 
-  /// As YAML, each setting on a line and each variable on its own.
   pub fn text(&self) -> String {
     if self.tasks.is_empty() {
       return "tasks: {}\n".to_string();
     }
     let mut text = "tasks:\n".to_string();
     for (path, entry) in &self.tasks {
-      text.push_str(&format!("  {}:\n", flow(&path.as_str().into())));
-      for (key, value) in &entry.values {
-        let key = flow(key);
-        match value.as_mapping().filter(|_| key == "env") {
-          Some(env) => {
-            text.push_str("    env:\n");
-            for (name, value) in env {
-              let line = format!("      {}: {}\n", flow(name), flow(value));
-              text.push_str(&line);
-            }
-          }
-          None => text.push_str(&format!("    {key}: {}\n", flow(value))),
-        }
+      for line in entry_text(path, &entry.values).lines() {
+        text.push_str(&format!("  {line}\n"));
       }
     }
     text
   }
+}
+
+/// An entry as YAML, each setting on a line and each variable on its own.
+pub fn entry_text(path: &str, values: &Mapping) -> String {
+  let mut text = format!("{}:\n", flow(&path.into()));
+  for (key, value) in values {
+    let key = flow(key);
+    match value
+      .as_mapping()
+      .filter(|env| key == "env" && !env.is_empty())
+    {
+      Some(env) => {
+        text.push_str("  env:\n");
+        for (name, value) in env {
+          let line = format!("    {}: {}\n", flow(name), flow(value));
+          text.push_str(&line);
+        }
+      }
+      None => text.push_str(&format!("  {key}: {}\n", flow(value))),
+    }
+  }
+  text
 }
 
 #[cfg(test)]

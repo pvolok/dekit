@@ -6,4 +6,5 @@ pub mod quit;
 pub mod reload;
 pub mod remove_task;
 pub mod runner_select;
+pub mod save;
 pub mod task_dialog;

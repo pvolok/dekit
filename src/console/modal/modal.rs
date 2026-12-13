@@ -12,6 +12,11 @@ pub enum ModalResult {
   Issue(Vec<Command>),
   /// Close the modal and carry the reload out as chosen.
   ApplyReload(Box<crate::reload::Plan>),
+  /// Close the modal and show what can be saved to dekit.yaml, of the
+  /// runner the modal is for.
+  ShowSave,
+  /// Close the modal and save to dekit.yaml as chosen.
+  Save(crate::tasks_save::SavePlan),
   /// Keep the modal open, and put the text on the clipboard.
   Copy {
     text: String,

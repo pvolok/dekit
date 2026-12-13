@@ -9,7 +9,7 @@ use crate::console::{
 };
 use crate::kernel::{
   task::TaskId,
-  task_path::{TaskPath, is_at_or_under},
+  task_path::{TaskPath, glob_matches, is_at_or_under},
 };
 use crate::term::grid::Rect;
 
@@ -719,28 +719,6 @@ impl TaskTree {
   }
 }
 
-/// Whether `path` matches a glob as a target writes one: `*` is one
-/// part, and `**` any number of them.
-fn glob_matches(pattern: &str, path: &str) -> bool {
-  fn matches(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.split_first(), path.split_first()) {
-      (None, None) => true,
-      (Some((&"**", rest)), _) => {
-        matches(rest, path)
-          || (!path.is_empty() && matches(pattern, &path[1..]))
-      }
-      (Some((part, rest)), Some((name, names))) => {
-        (*part == "*" || part == name) && matches(rest, names)
-      }
-      (Some(_), None) | (None, Some(_)) => false,
-    }
-  }
-  fn parts(text: &str) -> Vec<&str> {
-    text.split('/').filter(|part| !part.is_empty()).collect()
-  }
-  matches(&parts(pattern), &parts(path))
-}
-
 /// The groups a path is under, from the root: `a/b/c` gives "", `a` and
 /// `a/b`.
 fn above(path: &str) -> impl Iterator<Item = &str> {
@@ -1180,26 +1158,6 @@ mod tests {
     tree.select_task(0);
     tree.fold(FoldOp::Close, Some("a"));
     assert_eq!(shown(&mut tree), ["a/*", "b/", "  b/z", "c"]);
-  }
-
-  #[test]
-  fn a_glob_matches_as_a_target_does() {
-    for (pattern, path, matches) in [
-      ("a", "a", true),
-      ("a", "a/b", false),
-      ("*", "a", true),
-      ("*", "a/b", false),
-      ("a/*", "a/b", true),
-      ("**", "a/b/c", true),
-      ("a/**", "a", true),
-      ("a/**", "a/b/c", true),
-      ("a/**", "b/a", false),
-      ("**/c", "a/b/c", true),
-      ("**/c", "c", true),
-      ("**/c", "a/c/d", false),
-    ] {
-      assert_eq!(glob_matches(pattern, path), matches, "{pattern} {path}");
-    }
   }
 
   /// A folder moved elsewhere keeps how its group was shown, and the

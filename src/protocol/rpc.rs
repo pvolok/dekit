@@ -57,6 +57,13 @@ pub enum RpcRequest {
   /// What the tasks have otherwise than the config as last loaded, the
   /// values of variables with it.
   TasksDiff {},
+  /// What of that can be written to dekit.yaml: tasks added, removed,
+  /// moved, and changed, and their order. With `plan`, one such a request answered,
+  /// writes what it takes.
+  TasksSave {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Value>,
+  },
   /// `ls` kept current for the rest of the connection (feature `watch`).
   Watch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +128,7 @@ const METHODS: &[&str] = &[
   "watch",
   "defaults",
   "tasks_diff",
+  "tasks_save",
 ];
 
 impl RpcRequest {
@@ -840,6 +848,7 @@ mod tests {
         ),
       },
       RpcRequest::TasksDiff {},
+      RpcRequest::TasksSave { plan: None },
     ]
   }
 
@@ -895,6 +904,7 @@ mod tests {
         r#"{"apply":true,"plan":{"changes":[{"apply":false,"kind":"removed","path":"old"}]}}"#,
       ),
       ("tasks_diff", r#"null"#),
+      ("tasks_save", r#"null"#),
     ];
     let samples = samples();
     assert_eq!(samples.len(), expected.len());

@@ -809,9 +809,9 @@ pub(super) async fn config_changes(
     apply: false,
     plan: None,
   };
-  let reload: ReloadResult = serde_json::from_value(link.request(dry).await?)?;
-  let diff = link.request(RpcRequest::TasksDiff {}).await?;
-  Ok((reload.plan, serde_json::from_value(diff)?))
+  let (reload, diff): (ReloadResult, TasksDiff) =
+    tokio::try_join!(link.ask(dry), link.ask(RpcRequest::TasksDiff {}))?;
+  Ok((reload.plan, diff))
 }
 
 enum Listed {

@@ -9,7 +9,7 @@ use crate::console::{
   theme::{BlockStyle, Theme},
   widgets::{
     border::{draw_hints, draw_on_border, top_hints_row},
-    list::{ListState, paint_row},
+    list::{CheckRow, ListState, draw_check_rows},
   },
 };
 use crate::reload::{Change, ChangeKind, Plan, Reason};
@@ -39,18 +39,6 @@ pub struct ReloadModal {
   list: ListState,
 }
 
-/// How a row reads: `[x] ~ path  what  (note)`.
-struct Row {
-  /// None for one that is not to take.
-  taken: Option<bool>,
-  /// What taking it does, as a diff marks it.
-  mark: &'static str,
-  path: String,
-  what: String,
-  /// Why it is not taken unless asked.
-  note: Option<String>,
-}
-
 impl ReloadModal {
   pub fn new(plan: Plan, diff: TasksDiff) -> Self {
     let offered = |task: &&TaskDiff| {
@@ -76,10 +64,10 @@ impl ReloadModal {
     self.here.get(index.checked_sub(self.plan.len())?)
   }
 
-  fn row(&self, index: usize) -> Row {
+  fn row(&self, index: usize) -> CheckRow {
     if let Some(task) = self.here(index) {
       let keys = task.keys.iter().map(|key| key.key.as_str());
-      return Row {
+      return CheckRow {
         taken: None,
         mark: task.kind.mark(),
         path: task.path.clone(),
@@ -95,7 +83,7 @@ impl ReloadModal {
     }
     let Some(change) = self.plan.changes.get(index) else {
       let order = self.plan.order.as_ref().expect("the last row");
-      return Row {
+      return CheckRow {
         taken: Some(order.apply),
         mark: "↕",
         path: "order".to_string(),
@@ -113,7 +101,7 @@ impl ReloadModal {
         keys.collect::<Vec<_>>().join(", ")
       }
     };
-    Row {
+    CheckRow {
       taken: Some(change.apply),
       mark: change.kind.mark(),
       path: change.path.clone(),
@@ -236,6 +224,9 @@ impl Modal for ReloadModal {
           toast: "Copied for an agent, with the values of variables.",
         };
       }
+      (KeyCode::Char('s'), KeyMods::NONE) if !self.diff.tasks.is_empty() => {
+        return ModalResult::ShowSave;
+      }
       (KeyCode::Enter, KeyMods::NONE) => {
         return ModalResult::ApplyReload(Box::new(self.plan.clone()));
       }
@@ -254,11 +245,7 @@ impl Modal for ReloadModal {
   }
 
   fn handle_mouse(&mut self, mouse: &MouseEvent) -> ModalResult {
-    if let Some(index) = self.list.handle_mouse(mouse)
-      && let Some(row) = self.list.row_area(index)
-      // The box at the row's start takes or leaves it.
-      && (mouse.x as u16) < row.x + 4
-    {
+    if let Some(index) = self.list.clicked_box(mouse) {
       self.toggle(index);
     }
     ModalResult::Keep
@@ -284,32 +271,17 @@ impl Modal for ReloadModal {
 
     let mut detail = inner;
     let list_area = detail.take_top(inner.height.saturating_sub(DETAIL + 1));
-    let rows: Vec<Row> = (0..self.plan.len() + self.here.len())
+    let rows: Vec<CheckRow> = (0..self.plan.len() + self.here.len())
       .map(|index| self.row(index))
       .collect();
-    let path_w = rows.iter().map(|row| row.path.width()).max().unwrap_or(0);
-    let path_w = path_w.clamp(6, 28) as u16;
-    for list_row in self.list.rows(list_area) {
-      let row = &rows[list_row.index];
-      let style =
-        paint_row(grid, list_row.area, list_row.selected, style, &theme.block);
-      let mut rest = list_row.area;
-      let check = match row.taken {
-        Some(true) => "[x]",
-        Some(false) => "[ ]",
-        None => "",
-      };
-      grid.draw_text(rest.take_left(4), check, style.key);
-      grid.draw_text(rest.take_left(2), row.mark, style.key);
-      grid.draw_text(rest.take_left(path_w), &row.path, style.text);
-      rest.take_left(2);
-      let shown = grid.draw_text(rest, &row.what, style.dim);
-      rest.take_left(shown.width);
-      if let Some(note) = &row.note {
-        rest.take_left(2);
-        grid.draw_text(rest, &format!("({note})"), style.error);
-      }
-    }
+    draw_check_rows(
+      grid,
+      list_area,
+      &mut self.list,
+      &rows,
+      style,
+      &theme.block,
+    );
     let sep = detail.take_top(1);
     grid.separator(area, sep.y, style.border);
     let selected = self.list.selected();
@@ -332,7 +304,7 @@ impl Modal for ReloadModal {
       hints.push(("e", env));
     }
     if !self.diff.tasks.is_empty() {
-      hints.push(("y", "copy for agent"));
+      hints.extend([("s", "save…"), ("y", "copy for agent")]);
     }
     if self.plan.len() > 0 {
       hints.push(("<CR>", "apply"));

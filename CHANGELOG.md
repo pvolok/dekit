@@ -16,10 +16,12 @@
   `stop: {keys: ["<C-c>"]}`
 - Windows: empty arguments, and arguments with `"` or a trailing `\`,
   reach the program as written
-- dekit no longer writes to your config: the `show-write-back` and
-  `save-to-config` actions and `agent` in the user config are gone. What
-  you change in the console stays in the runner, over what the config
-  says; to keep it for good, put it in `dekit.yaml`
+- What you change in the console stays in the runner, over what the config
+  says. "Save to dekit.yaml" in the menus, or the `show-save` action,
+  writes to the file the tasks you added, removed, moved, or reordered,
+  and changed settings where the file has them as plain values. It
+  replaces the `show-write-back` and `save-to-config` actions and `agent`
+  in the user config
 - `dekit tasks-diff` shows how the tasks differ from the config, and
   with `--agent` prints it for an agent that edits the files. The console
   counts the tasks changed here in its header, and lists them with the

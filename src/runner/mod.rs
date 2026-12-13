@@ -318,7 +318,8 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
   atomic_write_with(path, |out| Ok(out.write_all(contents)?))
 }
 
-/// Like `atomic_write`, with the contents streamed by `write`.
+/// Like `atomic_write`, with the contents streamed by `write`. A file
+/// that is replaced leaves its permissions to the new one.
 pub(crate) fn atomic_write_with(
   path: &Path,
   write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
@@ -330,7 +331,12 @@ pub(crate) fn atomic_write_with(
   let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
   let temp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
   let result = (|| {
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+    let file = std::fs::File::create(&temp)?;
+    // Before there is anything in it, so no one else gets to read it.
+    if let Ok(meta) = std::fs::metadata(path) {
+      file.set_permissions(meta.permissions())?;
+    }
+    let mut out = std::io::BufWriter::new(file);
     write(&mut out)?;
     let file = out.into_inner().map_err(|err| err.into_error())?;
     file.sync_data()?;

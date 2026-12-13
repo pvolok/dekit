@@ -666,8 +666,10 @@ impl App {
           ]);
         }
         if self.has_project() {
-          items
-            .extend([item(edit::CONFIG_ITEM, Action::ShowReload).separated()]);
+          items.extend([
+            item(edit::CONFIG_ITEM, Action::ShowReload).separated(),
+            item(edit::SAVE_ITEM, Action::ShowSave),
+          ]);
         }
         items.push(item("Quit", Action::ShowQuit).separated());
         self.open(Box::new(MenuModal::new(anchor, items)));
@@ -679,7 +681,7 @@ impl App {
         else {
           return;
         };
-        self.spawn_modal(async move {
+        self.spawn_modal(None, async move {
           // It reads the runners' records and a directory.
           let modal = tokio::task::spawn_blocking(move || {
             RunnerSelectModal::new(Some(&runner), tab)
@@ -751,6 +753,11 @@ impl App {
       Action::MoveTaskUp => self.move_selected(false),
       Action::MoveTaskDown => self.move_selected(true),
       Action::ShowReload => self.show_reload(),
+      Action::ShowSave => {
+        if let Some(runner) = self.focused().map(|runner| runner.id) {
+          self.show_save(runner);
+        }
+      }
       Action::AddTask { cmd, name } => {
         let Some(runner) = self.focused().map(|runner| runner.id) else {
           return;

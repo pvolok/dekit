@@ -206,6 +206,7 @@ fn menu_items() -> Vec<MenuItem> {
     Action::MoveTaskDown,
     Action::CopyTaskCommand,
     Action::ShowReload,
+    Action::ShowSave,
     Action::ScrollDown {
       n: 1,
       unit: ScrollUnit::HalfScreen,

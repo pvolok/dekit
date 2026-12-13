@@ -22,6 +22,7 @@ pub mod target;
 mod task;
 mod tasks_diff;
 mod tasks_dump;
+mod tasks_save;
 pub mod term;
 mod term_driver;
 #[cfg(test)]

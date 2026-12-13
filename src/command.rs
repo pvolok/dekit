@@ -141,6 +141,29 @@ impl Command {
     Some((verb, target))
   }
 
+  /// The tasks it acts on.
+  pub fn targets(&self) -> Vec<&Target> {
+    match self {
+      Command::Batch { commands } => {
+        commands.iter().flat_map(Command::targets).collect()
+      }
+      Command::Up | Command::Down | Command::Quit | Command::Add { .. } => {
+        Vec::new()
+      }
+      Command::Start { target }
+      | Command::Restart { target }
+      | Command::ForceRestart { target }
+      | Command::Stop { target }
+      | Command::Kill { target }
+      | Command::Veto { target }
+      | Command::Update { target, .. }
+      | Command::Move { target, .. }
+      | Command::Remove { target }
+      | Command::Rename { target, .. }
+      | Command::Duplicate { target, .. } => vec![target],
+    }
+  }
+
   /// Whether it starts a runner where none is up: what it does needs one
   /// running. Stopping or removing does not.
   pub fn starts_runner(&self) -> bool {

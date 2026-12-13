@@ -3,6 +3,7 @@
 //! entry over `defaults`, its base, with what was changed here over that;
 //! what they say of each value together is a [`TaskSpec`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +117,12 @@ impl Deps {
     deps.sort();
     deps.dedup();
     Deps(deps)
+  }
+
+  /// With the tasks that were moved named by where they are.
+  fn renamed(&self, moved: &HashMap<String, String>) -> Deps {
+    let now = self.0.iter().map(|dep| moved.get(dep).unwrap_or(dep));
+    Deps::new(now.cloned().collect())
   }
 }
 
@@ -710,6 +717,15 @@ impl TaskLayer {
     }
   }
 
+  /// The layer with the tasks that were moved named so in its deps.
+  pub fn rename_deps(&self, moved: &HashMap<String, String>) -> TaskLayer {
+    let mut layer = self.clone();
+    if let Field::Set(deps) = &mut layer.deps {
+      *deps = deps.renamed(moved);
+    }
+    layer
+  }
+
   /// Effective values with absolute paths and dependencies from the root.
   pub fn entry(&self) -> TaskEntryYaml {
     let mut map = self.write();
@@ -895,6 +911,13 @@ impl Def {
       here.settle(&key, &base);
     }
     Def::new(base, here)
+  }
+
+  /// The definition with the tasks that were moved named so in its deps,
+  /// whoever says them.
+  pub fn rename_deps(&self, moved: &HashMap<String, String>) -> Result<Def> {
+    let base = self.base.rename_deps(moved);
+    Def::new(Arc::new(base), self.here.rename_deps(moved))
   }
 
   /// What was changed here with its label set to `label`, or to none.

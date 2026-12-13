@@ -220,7 +220,6 @@ macro_rules! layer {
       }
 
       /// Says of `key` what `from` says of it.
-      #[allow(dead_code)]
       fn take_key(&mut self, key: &str, from: &$name) {
         match key {
           $($key => self.$field = from.$field.clone(),)*

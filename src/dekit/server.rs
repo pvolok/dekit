@@ -1221,6 +1221,23 @@ async fn handle_rpc(
       serde_json::to_value(diff).map_err(RpcError::internal)
     }
 
+    RpcRequest::TasksSave { plan } => {
+      let chosen = plan
+        .map(serde_json::from_value::<crate::tasks_save::SavePlan>)
+        .transpose()
+        .map_err(|err| RpcError::new(codes::INVALID_PARAMS, err.to_string()))?;
+      let result = crate::tasks_save::save(pc, project, chosen.as_ref())
+        .await
+        .map_err(|err| {
+          let code = match err.is::<crate::config::config::InFile>() {
+            true => codes::BAD_CONFIG,
+            false => codes::UNSUPPORTED,
+          };
+          RpcError::new(code, format!("{err:#}"))
+        })?;
+      serde_json::to_value(result).map_err(RpcError::internal)
+    }
+
     RpcRequest::Defaults {} => serde_json::to_value(DefaultsResult {
       defaults: added_defaults(config),
     })

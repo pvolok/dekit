@@ -118,6 +118,14 @@ impl Link {
     }
   }
 
+  /// `request`, its result read as what it is.
+  pub async fn ask<T: serde::de::DeserializeOwned>(
+    &self,
+    request: RpcRequest,
+  ) -> anyhow::Result<T> {
+    Ok(serde_json::from_value(self.request(request).await?)?)
+  }
+
   /// A connection of its own for a session, said hello on with what the
   /// client does.
   pub fn session(

@@ -551,7 +551,7 @@ impl TaskDialog {
         origin: Some(origin),
         ..
       } => Some(format!(
-        "From {}; changes stay here, not in the file.",
+        "From {}; changes stay here until you save them.",
         origin.file
       )),
       TaskDialogMode::Edit { origin: None, .. } => {

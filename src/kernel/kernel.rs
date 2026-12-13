@@ -34,8 +34,7 @@ use super::{
 };
 
 use crate::config::task::DYNAMIC_TAG;
-use crate::spec::layer::Deps;
-use crate::spec::{Def, Source, field::Field};
+use crate::spec::{Def, Source};
 use crate::target::Target;
 
 /// How long a hard-killed task may take to report stopped before the
@@ -2392,16 +2391,11 @@ impl Graph {
     for (id, task) in &mut self.tasks {
       let next = task.next.as_mut().and_then(|next| next.def.as_mut());
       for def in task.def.iter_mut().chain(next) {
-        let deps = def.flat().deps();
-        if !deps.iter().any(|dep| moved.contains_key(dep)) {
+        let deps = def.base().deps().iter().chain(def.here().deps());
+        if !deps.into_iter().any(|dep| moved.contains_key(dep)) {
           continue;
         }
-        let now = deps.iter().map(|dep| moved.get(dep).unwrap_or(dep).clone());
-        let mut here = def.here().clone();
-        here.deps = Field::Set(Deps::new(now.collect()));
-        // Moved back: the base says it.
-        here.settle("deps", def.base());
-        if let Ok(now) = Def::new(def.base().clone(), here) {
+        if let Ok(now) = def.rename_deps(moved) {
           *def = now;
           renamed.push(*id);
         }

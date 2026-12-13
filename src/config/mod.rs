@@ -1,5 +1,6 @@
 pub mod config;
 pub mod duration;
+pub mod edit;
 pub mod folder;
 pub mod hook;
 pub mod js;

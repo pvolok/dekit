@@ -55,7 +55,7 @@ impl Live {
   }
 
   /// The tasks that have a path, by it.
-  fn by_path(&self) -> HashMap<&str, &TaskDescription> {
+  pub fn by_path(&self) -> HashMap<&str, &TaskDescription> {
     let tasks = self.tasks.iter();
     tasks
       .filter_map(|task| Some((task.info.path.as_ref()?.as_str(), task)))
@@ -256,6 +256,13 @@ impl Change {
 }
 
 impl Plan {
+  /// Whether the config on disk is the one taken in. What was only
+  /// removed here does not count.
+  pub fn is_taken_in(&self) -> bool {
+    let mut changes = self.changes.iter();
+    self.order.is_none() && changes.all(|c| c.kind == ChangeKind::RemovedHere)
+  }
+
   /// How many changes the config has for the runner.
   pub fn len(&self) -> usize {
     self.changes.len() + usize::from(self.order.is_some())
@@ -371,20 +378,14 @@ pub fn plan(config: Arc<Config>, base: &Base, live: &Live) -> Plan {
   let entries = config_base(&config);
   let placed = live.placed(|path| entries.contains(path));
   let mut changes = Vec::new();
-  // Not here: new, or removed here if the base has it.
-  let missing = |path: String| match base.contains(&path) {
-    true => Change::new(ChangeKind::RemovedHere, path)
-      .unless(Some(Reason::RemovedHere)),
-    false => Change::new(ChangeKind::Added, path),
-  };
   for cfg in config.tasks.iter().filter(|cfg| cfg.source.is_some()) {
     let task = placed.get(&cfg.path).and_then(|at| tasks.get(at.as_str()));
     let Some((task, def)) = task.and_then(|t| Some((t, t.def.as_ref()?)))
     else {
-      changes.push(missing(cfg.path.clone()));
+      changes.push(missing(base, cfg.path.clone()));
       continue;
     };
-    let entry = cfg.flat(&config.defaults);
+    let entry = cfg.placed(&placed).flat(&config.defaults);
     let kind = match task.origin {
       Some(_) => ChangeKind::Changed,
       None => ChangeKind::Written,
@@ -442,6 +443,16 @@ pub fn plan(config: Arc<Config>, base: &Base, live: &Live) -> Plan {
   plan
 }
 
+/// The change for an entry that is not here: new, or removed here if the
+/// base has it.
+fn missing(base: &Base, path: String) -> Change {
+  match base.contains(&path) {
+    true => Change::new(ChangeKind::RemovedHere, path)
+      .unless(Some(Reason::RemovedHere)),
+    false => Change::new(ChangeKind::Added, path),
+  }
+}
+
 /// What a task's entry says otherwise than it did, or for one of the
 /// runner's own what it goes on having otherwise than its entry.
 fn fields(kind: ChangeKind, def: &Def, entry: TaskLayer) -> Vec<Field> {
@@ -476,11 +487,7 @@ fn plan_folders(
     let path = format!("{}/", entry.path);
     let folder = placed.get(&path).and_then(|at| folder_at(folders, at));
     let Some(folder) = folder else {
-      changes.push(match base.contains(&path) {
-        true => Change::new(ChangeKind::RemovedHere, path)
-          .unless(Some(Reason::RemovedHere)),
-        false => Change::new(ChangeKind::Added, path),
-      });
+      changes.push(missing(base, path));
       continue;
     };
     in_config.insert(folder.path.as_str());
@@ -521,6 +528,22 @@ fn folder_at<'a>(
   folders.iter().find(|folder| folder.path.as_str() == path)
 }
 
+/// The paths of entries as a list shows them: each group where its first
+/// entry is.
+pub fn listed(paths: &[String]) -> Vec<String> {
+  let mut trie = PathTrie::new();
+  for (i, path) in paths.iter().enumerate() {
+    if let Ok(at) = TaskPath::new(path.trim_end_matches('/')) {
+      let _ = match path.ends_with('/') {
+        true => trie.insert_folder(&at, TaskId(i), &Place::Last),
+        false => trie.insert(&at, TaskId(i), &Place::Last),
+      };
+    }
+  }
+  let nodes = trie.nodes(&TaskPath::root()).into_iter();
+  nodes.map(|(_, TaskId(i))| paths[i].clone()).collect()
+}
+
 /// The config's order of its tasks and folders, if it changed it, from
 /// the paths in each order.
 fn order_change(
@@ -528,20 +551,6 @@ fn order_change(
   base: &[String],
   here: &[String],
 ) -> Option<OrderChange> {
-  // As a list shows them: each group where its first entry is.
-  let listed = |paths: &[String]| -> Vec<String> {
-    let mut trie = PathTrie::new();
-    for (i, path) in paths.iter().enumerate() {
-      if let Ok(at) = TaskPath::new(path.trim_end_matches('/')) {
-        let _ = match path.ends_with('/') {
-          true => trie.insert_folder(&at, TaskId(i), &Place::Last),
-          false => trie.insert(&at, TaskId(i), &Place::Last),
-        };
-      }
-    }
-    let nodes = trie.nodes(&TaskPath::root()).into_iter();
-    nodes.map(|(_, TaskId(i))| paths[i].clone()).collect()
-  };
   let lists = [listed(order), listed(base), here.to_vec()];
   let common = |list: &Vec<String>| -> Vec<String> {
     let everywhere = |path: &&String| lists.iter().all(|l| l.contains(path));
@@ -592,6 +601,8 @@ pub async fn apply(
     done(&change.path, result);
   }
 
+  let in_config = config_base(&plan.config);
+  let placed = live.placed(|path| in_config.contains(path));
   let entries = plan.config.entries();
   let entries = entries.iter().filter(|entry| entry.source().is_some());
   // The folders first: a new task under one is listed in it.
@@ -605,15 +616,13 @@ pub async fn apply(
       continue;
     }
     let place = place_in(&plan.config, &there, &path);
-    let result = add(pc, &plan.config, entry, place).await;
+    let result = add(pc, &plan.config, entry, &placed, place).await;
     if result.is_ok() {
       there.insert(path.clone());
     }
     done(&path, result);
   }
 
-  let in_config = config_base(&plan.config);
-  let placed = live.placed(|path| in_config.contains(path));
   for entry in &folders {
     let Entry::Folder(entry) = entry else {
       continue;
@@ -714,6 +723,7 @@ async fn add(
   pc: &TaskContext,
   config: &Config,
   entry: &Entry<'_>,
+  placed: &HashMap<String, String>,
   place: Place,
 ) -> Result<(), String> {
   let id = pc.alloc_id();
@@ -726,7 +736,8 @@ async fn add(
       settings: folder.settings(),
     }),
     Entry::Task(cfg) => {
-      let task = config_task_registration(config, cfg, id, false);
+      let cfg = cfg.placed(placed);
+      let task = config_task_registration(config, &cfg, id, false);
       let mut task = task.map_err(|err| format!("{err:#}"))?;
       task.def.place = place;
       Registration::Task(task)
@@ -752,7 +763,7 @@ fn rebases(
     let origin = cfg.source.clone()?;
     let task = tasks.get(placed.get(&cfg.path)?.as_str())?;
     let def = task.def.as_ref()?;
-    let base = cfg.flat(&plan.config.defaults);
+    let base = cfg.placed(placed).flat(&plan.config.defaults);
     let take = match plan.change(&cfg.path) {
       Some(change) => change.apply && !change.adds(),
       None => {
@@ -1606,10 +1617,14 @@ mod tests {
     };
     rig.run(moved("api", "x/api")).await;
     assert_eq!(rig.plan(&rig.project.config()).await.len(), 0);
+    // The dep on it follows, which is no change of the task that has it.
     assert_eq!(
       diff().await,
-      "dekit.yaml\n  ~ api\n      path  api → x/api\n  \
-       ~ web\n      deps  [api] → [x/api]\n"
+      "dekit.yaml\n  ~ api\n      path  api → x/api\n"
+    );
+    assert_eq!(
+      rig.layers("web").await.1,
+      spec("{cmd: [web], deps: [x/api]}")
     );
 
     let next = tasks("api", "v2", "api");
@@ -1628,13 +1643,7 @@ mod tests {
     let id = rig.task("x/api").await.info.id;
     let next = tasks("x/api", "v2", "x/api");
     let plan = rig.plan(&next).await;
-    assert_eq!(
-      summary(&plan),
-      [
-        (ChangeKind::Changed, "x/api", true),
-        (ChangeKind::Changed, "web", true),
-      ]
-    );
+    assert_eq!(summary(&plan), [(ChangeKind::Changed, "x/api", true)]);
     assert_eq!(plan.changes[0].fields[0].key, "path");
     rig.reload(&next).await;
     let task = rig.task("x/api").await;

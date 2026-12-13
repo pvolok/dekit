@@ -35,7 +35,8 @@ Tasks and deps are written with their full paths, and other paths are from
 the project root. The order of the tasks and which folders are collapsed
 are left out.
 
-To keep the changes, edit the files and run |cli/reload|: what a file
+To keep the changes, save them from the console
+(|start/runners#saving|), or edit the files and run |cli/reload|: what a file
 says then is no longer a difference. |cli/tasks-dump| prints the tasks
 whole instead.
 

@@ -31,6 +31,8 @@ the same.
   desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, was, config, kept?}`: what the config said and says now, and `kept` when the task has something else set on it, which stays. `reason`, why it is off unless asked, is `removed-here`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left. The config on disk not loading is `bad_config`."
 - cmd: tasks_diff
   desc: "No params; result `{tasks}`: how the tasks differ from the config as last loaded (|cli/tasks-diff|), each `{kind, path, file?, at?, keys?}`, a key `{key, config?, here?}`. The values of environment variables are in it: a client hides them."
+- cmd: tasks_save
+  desc: "Params `{plan?}`; result `{plan: {items}, saved, errors}`: the tasks added, removed, moved, and changed here, and their order, to write to dekit.yaml (|start/runners#saving|). An item is `{kind, path, to?, keys?, env?, apply, why?}`: `kind` is `added`, `removed`, `moved`, `changed`, or `order`; `keys` names the settings changed; `env` names the variables whose values would be in the file; `why` says why it can't be saved. `plan`, a plan answered before with its items' `apply` set as wanted, writes those and takes the file in, with what failed then in `errors`. `unsupported` says why nothing was written."
 - cmd: upgrade
   desc: "Params `{binary}`; result `{version}` from the new binary once it has taken over."
 - cmd: defaults

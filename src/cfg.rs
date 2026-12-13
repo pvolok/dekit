@@ -107,8 +107,11 @@ impl CfgDoc {
 
   /// Load a YAML config file.
   pub fn load(path: &Path) -> Result<Self> {
-    let content = std::fs::read_to_string(path)?;
-    Ok(Self::from_value(serde_yaml::from_str(&content)?))
+    Self::parse(&std::fs::read_to_string(path)?)
+  }
+
+  pub fn parse(text: &str) -> Result<Self> {
+    Ok(Self::from_value(serde_yaml::from_str(text)?))
   }
 
   /// The tree, to change before it is parsed, as `!js` values are.

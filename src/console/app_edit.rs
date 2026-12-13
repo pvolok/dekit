@@ -15,6 +15,7 @@ use crate::console::{
     modal::{IssueError, Modal, ModalResult},
     reload::ReloadModal,
     remove_task::RemoveTaskModal,
+    save::SaveModal,
     task_dialog::{DialogContext, TaskDialog, TaskDialogMode},
   },
   state::{Drag, Drop, Toast},
@@ -28,6 +29,7 @@ use crate::protocol::{RpcRequest, rpc::DefaultsResult};
 use crate::reload::{Plan, ReloadResult};
 use crate::spec::{Def, TaskLayer, field::Field};
 use crate::target::Target;
+use crate::tasks_save::{SavePlan, SaveResult};
 use crate::term::{
   grid::Rect,
   mouse::{MouseButton, MouseEvent, MouseEventKind},
@@ -38,6 +40,8 @@ use crate::console::ui_tasks::{INDENT, PAD};
 
 /// The menu item for what the config and the tasks differ in.
 pub(super) const CONFIG_ITEM: &str = "Config changes…";
+/// The menu item to write to dekit.yaml what was done to the tasks here.
+pub(super) const SAVE_ITEM: &str = "Save to dekit.yaml…";
 
 /// How long a toast stays.
 const TOAST: Duration = Duration::from_secs(4);
@@ -85,8 +89,9 @@ impl App {
   }
 
   /// Runs `f` off the console, then shows the modal it makes, or why the
-  /// config does not load, unless another was opened meanwhile.
-  pub(super) fn spawn_modal<F>(&self, f: F)
+  /// config does not load, unless another was opened meanwhile: that is
+  /// what the user moved on to. Its commands go to `runner`.
+  pub(super) fn spawn_modal<F>(&self, runner: Option<RunnerId>, f: F)
   where
     F: Future<Output = anyhow::Result<Option<Box<dyn Modal>>>> + Send + 'static,
   {
@@ -100,7 +105,10 @@ impl App {
           Ok(None) => return,
           Err(err) => Box::new(ConfigErrorModal::new(&err, &root)),
         };
-        app.open_if_current(seq, modal);
+        if app.modal_seq == seq {
+          app.open(modal);
+          app.modal_runner = runner;
+        }
       }
     });
   }
@@ -116,14 +124,6 @@ impl App {
   fn open_for(&mut self, runner: RunnerId, modal: Box<dyn Modal>) {
     self.open(modal);
     self.modal_runner = Some(runner);
-  }
-
-  /// Shows a modal asked for while `seq` was the last one opened: one
-  /// opened since is what the user moved on to.
-  pub(super) fn open_if_current(&mut self, seq: u64, modal: Box<dyn Modal>) {
-    if self.modal_seq == seq {
-      self.open(modal);
-    }
   }
 
   pub(super) fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -199,6 +199,18 @@ impl App {
         self.modal = None;
         if let Some(runner) = runner {
           self.apply_reload(runner, *plan);
+        }
+      }
+      ModalResult::ShowSave => {
+        self.modal = None;
+        if let Some(runner) = runner {
+          self.show_save(runner);
+        }
+      }
+      ModalResult::Save(plan) => {
+        self.modal = None;
+        if let Some(runner) = runner {
+          self.save(runner, plan);
         }
       }
       ModalResult::Copy { text, toast } => {
@@ -326,11 +338,7 @@ impl App {
     // Shown once they come: typing starts right away.
     let seq = self.modal_seq;
     self.spawn(async move {
-      let result = async {
-        let value = link.request(RpcRequest::Defaults {}).await?;
-        anyhow::Ok(serde_json::from_value::<DefaultsResult>(value)?)
-      }
-      .await;
+      let result = link.ask::<DefaultsResult>(RpcRequest::Defaults {}).await;
       move |app: &mut App| match (result, &mut app.modal) {
         (Ok(result), Some(modal)) if app.modal_seq == seq => {
           modal.defaults(&result.defaults);
@@ -497,6 +505,7 @@ impl App {
         if of_runner {
           if self.has_project() {
             items.push(item(CONFIG_ITEM, Action::ShowReload));
+            items.push(item(SAVE_ITEM, Action::ShowSave));
           }
         } else {
           items.extend([
@@ -515,6 +524,7 @@ impl App {
         let mut items = vec![item("Add a task…", Action::ShowAddTask)];
         if self.has_project() {
           items.push(item(CONFIG_ITEM, Action::ShowReload));
+          items.push(item(SAVE_ITEM, Action::ShowSave));
         }
         ("tasks".to_string(), items)
       }
@@ -580,8 +590,7 @@ impl App {
     }
     let (id, link) = (runner.id, runner.link.clone());
     let post = self.poster();
-    let seq = self.modal_seq;
-    self.spawn_modal(async move {
+    self.spawn_modal(Some(id), async move {
       let (plan, diff) = config_changes(&link).await?;
       if plan.len() == 0 {
         let apply = RpcRequest::Reload {
@@ -594,12 +603,8 @@ impl App {
           return Ok(None);
         }
       }
-      post.post(move |app| {
-        if app.modal_seq == seq {
-          app.open_for(id, Box::new(ReloadModal::new(plan, diff)));
-        }
-      });
-      Ok(None)
+      let modal: Box<dyn Modal> = Box::new(ReloadModal::new(plan, diff));
+      Ok(Some(modal))
     });
   }
 
@@ -619,21 +624,59 @@ impl App {
         apply: true,
         plan: Some(plan),
       };
+      let result = link.ask::<ReloadResult>(request).await;
+      let errors = result.map(|result| result.errors);
+      move |app: &mut App| match errors.as_deref() {
+        Ok([]) => app.toast("Reloaded the config.", false),
+        Ok(errors @ [first, ..]) => app.toast(
+          format!("Reloaded, but {} failed: {first}", errors.len()),
+          true,
+        ),
+        Err(err) => app.toast(format!("{err:#}"), true),
+      }
+    });
+  }
+
+  /// What can be saved to the runner's dekit.yaml.
+  pub(super) fn show_save(&mut self, runner: RunnerId) {
+    let Some(runner) = self.runner(runner) else {
+      return;
+    };
+    let project = runner.name.clone();
+    if runner.link.runner().is_none() {
+      return;
+    }
+    let (id, link) = (runner.id, runner.link.clone());
+    let post = self.poster();
+    self.spawn_modal(Some(id), async move {
+      let request = RpcRequest::TasksSave { plan: None };
+      let plan = link.ask::<SaveResult>(request).await?.plan;
+      if plan.items.is_empty() {
+        post.post(|app| app.toast("There is nothing to save.", false));
+        return Ok(None);
+      }
+      let modal: Box<dyn Modal> = Box::new(SaveModal::new(plan, project));
+      Ok(Some(modal))
+    });
+  }
+
+  fn save(&mut self, runner: RunnerId, plan: SavePlan) {
+    let Some(link) = self.runner(runner).map(|r| r.link.clone()) else {
+      return;
+    };
+    self.spawn(async move {
       let result = async {
-        let result: ReloadResult =
-          serde_json::from_value(link.request(request).await?)?;
-        anyhow::Ok(result.errors)
+        let plan = Some(serde_json::to_value(plan)?);
+        let request = RpcRequest::TasksSave { plan };
+        anyhow::Ok(link.ask::<SaveResult>(request).await?.errors)
       }
       .await;
-      move |app: &mut App| match result {
-        Ok(errors) => match errors.first() {
-          None => app.toast("Reloaded the config.", false),
-          Some(first) => app.toast(
-            format!("Reloaded, but {} failed: {first}", errors.len()),
-            true,
-          ),
-        },
-        Err(err) => app.toast(format!("{err:#}"), true),
+      move |app: &mut App| match result.as_deref() {
+        Ok([]) => app.toast("Saved to dekit.yaml.", false),
+        Ok([first, ..]) => {
+          app.toast(format!("Saved, but taking it in failed: {first}"), true)
+        }
+        Err(err) => app.toast(format!("Not saved: {err:#}"), true),
       }
     });
   }

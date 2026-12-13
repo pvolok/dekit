@@ -1,3 +1,5 @@
+use unicode_width::UnicodeWidthStr;
+
 use crate::console::theme::{BlockStyle, BlockTheme};
 use crate::term::{
   Grid,
@@ -168,6 +170,14 @@ impl ListState {
     None
   }
 
+  /// `handle_mouse` for a list of `CheckRow`s: the row whose box was
+  /// clicked.
+  pub fn clicked_box(&mut self, mouse: &MouseEvent) -> Option<usize> {
+    let index = self.handle_mouse(mouse)?;
+    let row = self.row_area(index)?;
+    ((mouse.x as u16) < row.x + CHECK_WIDTH).then_some(index)
+  }
+
   /// Where a row was last drawn, if it is in view.
   pub fn row_area(&self, index: usize) -> Option<Rect> {
     let offset = index.checked_sub(self.drawn_top)?;
@@ -215,6 +225,57 @@ pub fn paint_row(
     grid.fill_area(area, ' ', style.text);
   }
   style
+}
+
+const CHECK_WIDTH: u16 = 4;
+
+/// A change to take or leave, as a row reads: `[x] ~ path  what  (note)`.
+pub struct CheckRow {
+  /// None for one that is not to take.
+  pub taken: Option<bool>,
+  /// What taking it does, as a diff marks it.
+  pub mark: &'static str,
+  pub path: String,
+  pub what: String,
+  /// Why it can't be taken, or is not unless asked.
+  pub note: Option<String>,
+}
+
+pub fn draw_check_rows(
+  grid: &mut Grid,
+  area: Rect,
+  list: &mut ListState,
+  rows: &[CheckRow],
+  style: BlockStyle,
+  theme: &BlockTheme,
+) {
+  let path_w = rows.iter().map(|row| row.path.width()).max().unwrap_or(0);
+  let path_w = path_w.clamp(6, 28) as u16;
+  for list_row in list.rows(area) {
+    let row = &rows[list_row.index];
+    let style = paint_row(grid, list_row.area, list_row.selected, style, theme);
+    let mut rest = list_row.area;
+    let check = match row.taken {
+      Some(true) => "[x]",
+      Some(false) => "[ ]",
+      None => "",
+    };
+    let path = match row.taken.is_none() && row.note.is_some() {
+      true => style.dim,
+      false => style.text,
+    };
+    grid.draw_text(rest.take_left(CHECK_WIDTH), check, style.key);
+    grid.draw_text(rest.take_left(2), row.mark, style.key);
+    grid.draw_text(rest.take_left(path_w), &row.path, path);
+    rest.take_left(2);
+    if !row.what.is_empty() {
+      let shown = grid.draw_text(rest, &row.what, style.dim);
+      rest.take_left(shown.width + 2);
+    }
+    if let Some(note) = &row.note {
+      grid.draw_text(rest, &format!("({note})"), style.error);
+    }
+  }
 }
 
 #[cfg(test)]

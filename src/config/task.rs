@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,6 +26,14 @@ impl ConfigTask {
   /// What a task made from it has, over `defaults`.
   pub fn flat(&self, defaults: &TaskLayer) -> TaskLayer {
     self.layer.on(defaults)
+  }
+
+  /// The entry with its deps where those tasks are here, as `placed` says.
+  pub fn placed(&self, placed: &HashMap<String, String>) -> ConfigTask {
+    ConfigTask {
+      layer: Arc::new(self.layer.rename_deps(placed)),
+      ..self.clone()
+    }
   }
 
   /// Its deps, by path from the root.
