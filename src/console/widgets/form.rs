@@ -414,6 +414,26 @@ impl Form {
       .count() as u16
   }
 
+  /// The rows the fields take with every section open.
+  pub fn expanded_height(&self) -> u16 {
+    self
+      .fields
+      .iter()
+      .filter(|field| !field.inline && !field.hidden)
+      .count() as u16
+  }
+
+  /// Opens a section by id.
+  pub fn open_section(&mut self, id: &str) {
+    if let Some(Field {
+      kind: FieldKind::Section { open },
+      ..
+    }) = self.field_mut(id)
+    {
+      *open = true;
+    }
+  }
+
   /// Moves the focus off a field that is no longer shown.
   fn settle_focus(&mut self) {
     if self.focus >= self.fields.len() || !self.shown(self.focus) {

@@ -330,7 +330,8 @@ impl App {
       TaskLayer::default(),
       self.dialog_context(runner),
       group,
-    );
+    )
+    .fit_frame(self.frame());
     self.open_for(runner, Box::new(dialog));
     let Some(link) = self.runner(runner).map(|r| r.link.clone()) else {
       return;
@@ -392,7 +393,8 @@ impl App {
           def.here().clone(),
           self.dialog_context(runner),
           path,
-        );
+        )
+        .fit_frame(self.frame());
         self.open_for(runner, Box::new(dialog));
       }
       Purpose::Duplicate => {
@@ -413,7 +415,8 @@ impl App {
           here,
           self.dialog_context(runner),
           copy_path,
-        );
+        )
+        .fit_frame(self.frame());
         self.open_for(runner, Box::new(dialog));
       }
     }

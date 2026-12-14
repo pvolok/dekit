@@ -258,6 +258,21 @@ impl TaskDialog {
     dialog
   }
 
+  /// Opens "More" when all of its fields fit in `frame` with room to spare.
+  pub fn fit_frame(mut self, frame: Rect) -> Self {
+    let expanded = self.height_for(self.form.expanded_height());
+    if expanded.saturating_add(4) <= frame.height {
+      self.form.open_section("more");
+    }
+    self
+  }
+
+  fn height_for(&self, form_height: u16) -> u16 {
+    let note = u16::from(self.note().is_some());
+    // Border, note, blank, fields, blank, buttons, border.
+    2 + note * 2 + form_height + 2
+  }
+
   /// What a task added now has where its entry says nothing, known once
   /// the runner said.
   fn rebase(&mut self, base: Arc<TaskLayer>) {
@@ -1172,10 +1187,11 @@ impl Modal for TaskDialog {
   }
 
   fn size(&self, frame: Rect) -> (u16, u16) {
-    let note = u16::from(self.note().is_some());
-    // Border, note, blank, fields, blank, buttons, border.
-    let height = 2 + note * 2 + self.form.height() + 2;
-    (76.min(frame.width), height.min(frame.height))
+    let width = (frame.width.saturating_mul(4) / 5)
+      .clamp(76, 120)
+      .min(frame.width);
+    let height = self.height_for(self.form.height());
+    (width, height.min(frame.height))
   }
 
   fn render(&mut self, grid: &mut Grid, _keymap: &Keymap, theme: &Theme) {
@@ -1972,5 +1988,23 @@ mod tests {
       saved(&mut dialog),
       changes("{stop: {signal: null, timeout: 9s}}")
     );
+  }
+
+  #[test]
+  fn scales_width_and_opens_more_when_the_frame_allows() {
+    let dialog = edit("{cmd: [api]}");
+    assert_eq!(dialog.size(Rect::new(0, 0, 60, 40)).0, 60);
+    assert_eq!(dialog.size(Rect::new(0, 0, 80, 40)).0, 76);
+    assert_eq!(dialog.size(Rect::new(0, 0, 120, 40)).0, 96);
+    assert_eq!(dialog.size(Rect::new(0, 0, 200, 40)).0, 120);
+
+    let short = edit("{cmd: [api]}").fit_frame(Rect::new(0, 0, 120, 20));
+    assert!(!short.form.field("more").unwrap().on());
+    assert!(!shown(&short, "cwd"));
+
+    let tall = edit("{cmd: [api]}").fit_frame(Rect::new(0, 0, 120, 40));
+    assert!(tall.form.field("more").unwrap().on());
+    assert!(shown(&tall, "cwd"));
+    assert!(tall.size(Rect::new(0, 0, 120, 40)).1 + 4 <= 40);
   }
 }
