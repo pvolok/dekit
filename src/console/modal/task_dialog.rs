@@ -1136,12 +1136,9 @@ impl Modal for TaskDialog {
   }
 
   fn size(&self, frame: Rect) -> (u16, u16) {
-    let width = (frame.width.saturating_mul(4) / 5)
-      .clamp(76, 120)
-      .min(frame.width);
     let max_height = frame.height.saturating_sub(2).max(10).min(frame.height);
     let height = self.height_for(self.form.height()).min(max_height);
-    (width, height)
+    (84.min(frame.width), height)
   }
 
   fn render(&mut self, grid: &mut Grid, _keymap: &Keymap, theme: &Theme) {
@@ -1936,14 +1933,14 @@ mod tests {
   }
 
   #[test]
-  fn scales_width_and_scrolls_when_short() {
+  fn sizes_and_scrolls_when_short() {
     let mut dialog = edit("{cmd: [api]}");
     assert!(shown(&dialog, "cwd"));
     assert!(shown(&dialog, "tags"));
     assert_eq!(dialog.size(Rect::new(0, 0, 60, 40)).0, 60);
-    assert_eq!(dialog.size(Rect::new(0, 0, 80, 40)).0, 76);
-    assert_eq!(dialog.size(Rect::new(0, 0, 120, 40)).0, 96);
-    assert_eq!(dialog.size(Rect::new(0, 0, 200, 40)).0, 120);
+    assert_eq!(dialog.size(Rect::new(0, 0, 80, 40)).0, 80);
+    assert_eq!(dialog.size(Rect::new(0, 0, 120, 40)).0, 84);
+    assert_eq!(dialog.size(Rect::new(0, 0, 200, 40)).0, 84);
     // Clamps height with room for a margin when the screen is short.
     assert_eq!(dialog.size(Rect::new(0, 0, 120, 14)).1, 12);
 
