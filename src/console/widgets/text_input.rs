@@ -129,19 +129,20 @@ pub fn to_input_request(key: &Key) -> Option<InputRequest> {
     (Delete, KeyMods::NONE) => Some(DeleteNextChar),
     (Tab, KeyMods::NONE) => None,
     (Left, KeyMods::NONE) | (Char('b'), KeyMods::CONTROL) => Some(GoToPrevChar),
-    (Left, KeyMods::CONTROL) | (Char('b'), KeyMods::META) => Some(GoToPrevWord),
+    (Left, KeyMods::CONTROL | KeyMods::ALT | KeyMods::META)
+    | (Char('b'), KeyMods::ALT | KeyMods::META) => Some(GoToPrevWord),
     (Right, KeyMods::NONE) | (Char('f'), KeyMods::CONTROL) => {
       Some(GoToNextChar)
     }
-    (Right, KeyMods::CONTROL) | (Char('f'), KeyMods::META) => {
-      Some(GoToNextWord)
-    }
+    (Right, KeyMods::CONTROL | KeyMods::ALT | KeyMods::META)
+    | (Char('f'), KeyMods::ALT | KeyMods::META) => Some(GoToNextWord),
     (Char('u'), KeyMods::CONTROL) => Some(DeleteLine),
     (Char('w'), KeyMods::CONTROL)
-    | (Char('d'), KeyMods::META)
-    | (Backspace, KeyMods::META)
-    | (Backspace, KeyMods::ALT) => Some(DeletePrevWord),
-    (Delete, KeyMods::CONTROL) => Some(DeleteNextWord),
+    | (Backspace, KeyMods::CONTROL | KeyMods::ALT | KeyMods::META) => {
+      Some(DeletePrevWord)
+    }
+    (Delete, KeyMods::CONTROL | KeyMods::ALT | KeyMods::META)
+    | (Char('d'), KeyMods::ALT | KeyMods::META) => Some(DeleteNextWord),
     (Char('k'), KeyMods::CONTROL) => Some(DeleteTillEnd),
     (Char('a'), KeyMods::CONTROL) | (Home, KeyMods::NONE) => Some(GoToStart),
     (Char('e'), KeyMods::CONTROL) | (End, KeyMods::NONE) => Some(GoToEnd),
@@ -234,5 +235,41 @@ mod tests {
     // A placeholder is not a suggestion.
     field(&mut grid, None);
     assert_eq!(grid.row_text(0), "web/");
+  }
+
+  #[test]
+  fn word_movement_and_deletion_bindings() {
+    let req = |code, mods| to_input_request(&Key::new(code, mods));
+    for mods in [KeyMods::CONTROL, KeyMods::ALT, KeyMods::META] {
+      assert_eq!(req(KeyCode::Left, mods), Some(InputRequest::GoToPrevWord));
+      assert_eq!(req(KeyCode::Right, mods), Some(InputRequest::GoToNextWord));
+      assert_eq!(
+        req(KeyCode::Backspace, mods),
+        Some(InputRequest::DeletePrevWord)
+      );
+      assert_eq!(
+        req(KeyCode::Delete, mods),
+        Some(InputRequest::DeleteNextWord)
+      );
+    }
+    for mods in [KeyMods::ALT, KeyMods::META] {
+      assert_eq!(
+        req(KeyCode::Char('b'), mods),
+        Some(InputRequest::GoToPrevWord)
+      );
+      assert_eq!(
+        req(KeyCode::Char('f'), mods),
+        Some(InputRequest::GoToNextWord)
+      );
+      assert_eq!(
+        req(KeyCode::Char('d'), mods),
+        Some(InputRequest::DeleteNextWord)
+      );
+    }
+    assert_eq!(
+      req(KeyCode::Char('w'), KeyMods::CONTROL),
+      Some(InputRequest::DeletePrevWord)
+    );
+    assert_eq!(req(KeyCode::Left, KeyMods::CONTROL | KeyMods::ALT), None);
   }
 }
