@@ -67,6 +67,7 @@ impl From<crate::mprocs::config::Config> for Config {
       system_shell: true,
       warnings: Vec::new(),
       watched: Vec::new(),
+      agent: None,
     }
   }
 }

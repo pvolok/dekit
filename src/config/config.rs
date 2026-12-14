@@ -25,7 +25,7 @@ pub(crate) const ROOT_KEYS: &[&str] = &[
 const FRAGMENT_KEYS: &[&str] = &["load", "tasks"];
 /// Root keys that moved to the user config.
 pub(crate) const PRESENTATION_KEYS: &[&str] = &["tui", "keymap"];
-const USER_KEYS: &[&str] = &["tui", "keymap", "projects"];
+const USER_KEYS: &[&str] = &["tui", "keymap", "agent", "projects"];
 
 /// Where a change can change a config: a directory, whether what is
 /// deeper under it counts too, and what a changed path there must match.
@@ -126,6 +126,10 @@ pub struct Config {
   /// Where a change can change this config: dekit.yaml, its fragments,
   /// and where its `load` patterns look.
   pub watched: Vec<Watched>,
+  /// Coding agent argv from the user config (`agent: {cmd: [...]}`),
+  /// kept for future features.
+  #[allow(dead_code)]
+  pub agent: Option<Vec<String>>,
 }
 
 /// What one load carries from file to file.
@@ -193,6 +197,7 @@ impl Config {
       system_shell: false,
       warnings: Vec::new(),
       watched: Vec::new(),
+      agent: None,
     }
   }
 
@@ -355,18 +360,22 @@ impl Config {
     let Ok(path) = user_config_file() else {
       return Ok(());
     };
+    self.load_user_file(&path)
+  }
+
+  fn load_user_file(&mut self, path: &Path) -> Result<()> {
     let dir = path
       .parent()
       .expect("the user config is in a dir")
       .to_owned();
     // Watched like dekit.yaml: an edit to it is a change to the config,
     // and one made later is the config too.
-    self.watch_file(&path);
+    self.watch_file(path);
     if !path.exists() {
       return Ok(());
     }
     let cx = CfgCx::new(dir);
-    let doc = CfgDoc::load(&path)
+    let doc = CfgDoc::load(path)
       .with_context(|| format!("failed to load {}", path.display()))?;
     let obj = doc.root().as_obj()?;
     // Apply each section independently: one unknown or malformed key must
@@ -396,6 +405,21 @@ impl Config {
       Err(err) => self
         .warnings
         .push(format!("ignoring 'keymap' in {}: {err:#}", path.display())),
+    }
+    if let Some(agent) = obj.get("agent") {
+      let cmd = agent.as_obj().and_then(|agent| {
+        agent.known_keys(&["cmd"])?;
+        match agent.get("cmd") {
+          Some(cmd) => crate::config::task::argv_from_cfg(&cmd).map(Some),
+          None => Ok(None),
+        }
+      });
+      match cmd {
+        Ok(cmd) => self.agent = cmd,
+        Err(err) => self
+          .warnings
+          .push(format!("ignoring 'agent' in {}: {err:#}", path.display())),
+      }
     }
     Ok(())
   }
@@ -920,11 +944,36 @@ mod tests {
       config.warnings
     );
     // Never a project key: unknown there, not moved.
-    std::fs::write(root.join("dekit.yaml"), "projects: [a]\n").unwrap();
-    let err = Config::load_dir(&root).err().map(|err| format!("{err:#}"));
+    for yaml in ["projects: [a]\n", "agent: {cmd: [claude]}\n"] {
+      std::fs::write(root.join("dekit.yaml"), yaml).unwrap();
+      let err = Config::load_dir(&root).err().map(|err| format!("{err:#}"));
+      let key = yaml.split(':').next().unwrap();
+      assert!(
+        err.as_ref().is_some_and(|e| e.contains(key)),
+        "{yaml}: {err:?}"
+      );
+    }
+    let _ = std::fs::remove_dir_all(root);
+  }
+
+  #[test]
+  fn user_config_parses_agent_cmd() {
+    let root = temp_project("user-agent");
+    let user = root.join("user.yaml");
+    std::fs::write(&user, "agent: {cmd: [claude, --print]}\n").unwrap();
+    let mut config = Config::make_default();
+    config.load_user_file(&user).unwrap();
+    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    assert_eq!(config.agent, Some(vec!["claude".into(), "--print".into()]));
+
+    std::fs::write(&user, "agent: {unknown: 1}\n").unwrap();
+    let mut config = Config::make_default();
+    config.load_user_file(&user).unwrap();
+    assert_eq!(config.agent, None);
     assert!(
-      err.as_ref().is_some_and(|e| e.contains("projects")),
-      "{err:?}"
+      config.warnings.iter().any(|w| w.contains("'agent'")),
+      "{:?}",
+      config.warnings
     );
     let _ = std::fs::remove_dir_all(root);
   }

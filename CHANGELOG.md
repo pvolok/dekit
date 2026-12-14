@@ -20,8 +20,7 @@
   says. "Save to dekit.yaml" in the menus, or the `show-save` action,
   writes to the file the tasks you added, removed, moved, or reordered,
   and changed settings where the file has them as plain values. It
-  replaces the `show-write-back` and `save-to-config` actions and `agent`
-  in the user config
+  replaces the `show-write-back` and `save-to-config` actions
 - `dekit tasks-diff` shows how the tasks differ from the config, and
   with `--agent` prints it for an agent that edits the files. The console
   counts the tasks changed here in its header, and lists them with the

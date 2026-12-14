@@ -25,7 +25,14 @@
       "killed": false,
       "attempts": 0,
       "last_start_secs_ago": 119,
-      "runs": 1,
+      "runs": 2,
+      "last": {
+        "run": 1,
+        "info": {
+          "signal": 15
+        },
+        "asked": true
+      },
       "base": {
         "cmd": [
           "sh",
@@ -206,6 +213,10 @@
           "kitty_flags": [],
           "alt_kitty_flags": [],
           "title": "",
+          "progress": {
+            "state": "normal",
+            "value": 42
+          },
           "pending_input": "G1sz",
           "attrs_table": [
             {

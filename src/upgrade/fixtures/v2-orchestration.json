@@ -182,6 +182,12 @@
       "attempts": 0,
       "last_start_secs_ago": 90,
       "runs": 1,
+      "last": {
+        "run": 1,
+        "info": {
+          "code": 0
+        }
+      },
       "base": {
         "type": "job",
         "cmd": [
@@ -457,6 +463,13 @@
       "attempts": 0,
       "last_start_secs_ago": 20,
       "runs": 1,
+      "last": {
+        "run": 1,
+        "info": {
+          "signal": 15,
+          "ready_timeout": true
+        }
+      },
       "base": {
         "cmd": [
           "npm",
