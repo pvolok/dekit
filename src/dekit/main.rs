@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use clap::{Arg, Command as ClapCommand};
 use rquickjs::CatchResultExt;
+use tokio::time::{Instant, sleep};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
   },
   dekit::{
     logs_client::{LogsArgs, cli_logs},
-    rpc_client::rpc_request,
+    rpc_client::{RpcConn, rpc_request},
     server::run_server,
     wait_client::{cli_wait, timeout_ms},
   },
@@ -208,51 +210,44 @@ async fn shutdown_runner(
   command: Command,
 ) -> anyhow::Result<bool> {
   let paths = lockfile::runner_paths(runner)?;
-  match lockfile::runner_state(runner, &paths)? {
-    lockfile::RunnerState::Ready(_) | lockfile::RunnerState::Starting => {}
-    lockfile::RunnerState::Stale(_) | lockfile::RunnerState::Failed(_) => {
-      lockfile::cleanup_paths(&paths)?;
-      return Ok(false);
-    }
-    lockfile::RunnerState::Absent => return Ok(false),
-  }
-  // The loop's first `Ready` read captures the target and sends Quit.
+  let mut was_running = false;
+  // Keep one request alive across polls. Leaving this loop cancels it,
+  // including any connection attempts still waiting for a hello.
   let mut target = None;
   let mut quit_error = None;
+  let mut request = None;
 
   // A graceful quit gets as long as the runner says its stops can take;
   // a runner that can't be asked gets what a runner with default
   // settings says for one task. Then it is
   // force-killed by pid and gets a few more seconds to release its lock
   // as it dies.
-  let started = tokio::time::Instant::now();
-  let margin = std::time::Duration::from_secs(5);
+  let started = Instant::now();
+  let margin = Duration::from_secs(5);
   let mut quit_deadline =
     started + SAVE_TIMEOUT + STOP_TIMEOUT + KILL_WAIT + margin;
   let mut killed = None;
   loop {
     match lockfile::runner_state(runner, &paths)? {
-      lockfile::RunnerState::Absent => return Ok(true),
+      lockfile::RunnerState::Absent => return Ok(was_running),
       lockfile::RunnerState::Stale(_) | lockfile::RunnerState::Failed(_) => {
         lockfile::cleanup_paths(&paths)?;
-        return Ok(true);
+        return Ok(was_running);
       }
       lockfile::RunnerState::Ready(record) => {
         if target.as_ref().is_some_and(|owner| owner != &record.owner) {
           return Ok(true);
         }
-        if target.is_none() {
-          target = Some(record.owner.clone());
-          match request_runner_quit(runner, command.clone()).await {
-            Ok(within) => {
-              quit_deadline = tokio::time::Instant::now() + within + margin
-            }
-            Err(err) => quit_error = Some(err),
-          }
-        }
-        if killed.is_none() && tokio::time::Instant::now() >= quit_deadline {
+        if killed.is_none() && Instant::now() >= quit_deadline {
           force_kill_runner(&record.owner, quit_deadline - started)?;
           killed = Some(record.owner.pid);
+        } else if target.is_none() && killed.is_none() {
+          target = Some(record.owner.clone());
+          request = Some(Box::pin(request_runner_quit(
+            runner,
+            record.owner,
+            command.clone(),
+          )));
         }
       }
       // A runner still Starting past the grace is wedged in bootstrap
@@ -260,8 +255,11 @@ async fn shutdown_runner(
       // has nowhere to go — kill it by the identity it wrote to its
       // lock the instant it started.
       lockfile::RunnerState::Starting => {
-        if killed.is_none() && tokio::time::Instant::now() >= quit_deadline {
+        if killed.is_none() && Instant::now() >= quit_deadline {
           match lockfile::runner_owner(runner) {
+            Some(owner) if target.as_ref().is_some_and(|t| t != &owner) => {
+              return Ok(true);
+            }
             Some(owner) => {
               force_kill_runner(&owner, quit_deadline - started)?;
               killed = Some(owner.pid);
@@ -273,10 +271,26 @@ async fn shutdown_runner(
         }
       }
     }
-    if tokio::time::Instant::now() >= quit_deadline + margin {
+    was_running = true;
+    if Instant::now() >= quit_deadline + margin {
       break;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let poll = sleep(Duration::from_millis(100));
+    if killed.is_none()
+      && let Some(req) = &mut request
+    {
+      let result = tokio::select! {
+        result = req => result,
+        _ = poll => continue,
+      };
+      request = None;
+      match result {
+        Ok(within) => quit_deadline = Instant::now() + within + margin,
+        Err(err) => quit_error = Some(err),
+      }
+    } else {
+      poll.await;
+    }
   }
 
   let message = match killed {
@@ -297,7 +311,7 @@ async fn shutdown_runner(
 /// Force-kill a runner by verified identity and reap its task session.
 fn force_kill_runner(
   owner: &lockfile::OwnerInfo,
-  waited: std::time::Duration,
+  waited: Duration,
 ) -> anyhow::Result<()> {
   let lockfile::OwnerInfo {
     pid,
@@ -330,16 +344,30 @@ fn force_kill_runner(
 /// take.
 async fn request_runner_quit(
   runner: &RunnerSpec,
+  owner: lockfile::OwnerInfo,
   command: Command,
-) -> anyhow::Result<std::time::Duration> {
-  let reply = tokio::time::timeout(
-    std::time::Duration::from_secs(2),
-    rpc_request(runner, RpcRequest::Command(command), false),
-  )
-  .await
-  .map_err(|_| anyhow!("Quit request timed out after 2s"))??;
+) -> anyhow::Result<Duration> {
+  // Retry only the connection and handshake. A lost reply can mean
+  // quit is already in progress, and a second quit skips task stops.
+  let mut conn = loop {
+    match RpcConn::connect(runner, false).await {
+      Ok(conn) => {
+        // A replacement can bind the same socket before we connect.
+        // Check the owner after hello, while holding the connection.
+        if let lockfile::RunnerState::Ready(r) =
+          lockfile::get_runner_state(runner)?
+          && r.owner == owner
+        {
+          break conn;
+        }
+      }
+      Err(err) => log::debug!("Cannot connect for shutdown: {err:#}"),
+    }
+    sleep(Duration::from_millis(200)).await;
+  };
+  let reply = conn.request(RpcRequest::Command(command)).await?;
   let reply = serde_json::from_value::<crate::protocol::QuitResult>(reply)?;
-  Ok(std::time::Duration::from_millis(reply.stop_within_ms))
+  Ok(Duration::from_millis(reply.stop_within_ms))
 }
 
 /// The record's own JSON, minus the file-format `schema` field: the one

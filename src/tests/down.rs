@@ -7,7 +7,11 @@
 #![cfg(unix)]
 
 mod common;
+
+use std::time::{Duration, Instant};
+
 use common::{DEKIT, TestRunner, stderr_of as stderr, task_line, wait_until};
+use rustix::process::{Pid, Signal, kill_process};
 
 impl TestRunner {
   fn saved_files(&self) -> Vec<String> {
@@ -81,7 +85,7 @@ fn down_then_up_restores_the_tasks() {
   // A start by anything but `up` restores the tasks idle with their
   // screens and starts nothing.
   runner.start_runner();
-  std::thread::sleep(std::time::Duration::from_millis(300));
+  std::thread::sleep(Duration::from_millis(300));
   for task in ["alpha", "beta", "gamma", "adhoc"] {
     let line = task_line(&runner, task);
     assert!(line.contains("idle"), "{line}");
@@ -126,7 +130,7 @@ fn down_then_up_restores_the_tasks() {
     task_line(&runner, "beta").contains("idle")
   });
   runner.ok(&["up"]);
-  std::thread::sleep(std::time::Duration::from_millis(300));
+  std::thread::sleep(Duration::from_millis(300));
   let beta = task_line(&runner, "beta");
   assert!(beta.contains("idle"), "{beta}");
 
@@ -197,4 +201,59 @@ fn runner_stop_removes_the_save_of_a_stopped_runner() {
   assert_eq!(task_line(&runner, "adhoc"), "");
 
   runner.stop();
+}
+
+fn shutdown_during_stall(runner: &TestRunner, args: &[&str]) {
+  let status: serde_json::Value =
+    serde_json::from_str(&runner.ok(&["--json", "runner", "status"])).unwrap();
+  let pid = Pid::from_raw(status["pid"].as_i64().unwrap() as i32).unwrap();
+  kill_process(pid, Signal::STOP).unwrap();
+  let resume = scopeguard::guard(pid, |pid| {
+    let _ = kill_process(pid, Signal::CONT);
+  });
+
+  // Keep the runner paused past the old 2s timeout for the quit RPC.
+  let started = Instant::now();
+  let child = runner.spawn(args);
+  std::thread::sleep(Duration::from_millis(2500));
+  drop(resume);
+
+  let out = child.wait_with_output().unwrap();
+  let elapsed = started.elapsed();
+  let err = stderr(&out);
+  assert!(out.status.success(), "{args:?} failed: {err}");
+  assert!(!err.contains("killed pid"), "{args:?} force-killed: {err}");
+  assert!(
+    elapsed < Duration::from_secs(15),
+    "{args:?} took {elapsed:?}: {err}"
+  );
+  let status: serde_json::Value =
+    serde_json::from_str(&runner.ok(&["--json", "runner", "status"])).unwrap();
+  assert_eq!(status["status"], "absent", "{status}");
+}
+
+#[test]
+fn runner_stop_survives_a_stall() {
+  let runner = TestRunner::new("st");
+  runner.yaml(YAML);
+  runner.ok(&["up"]);
+  wait_until("alpha ready", || {
+    task_line(&runner, "alpha").contains("ready")
+  });
+
+  shutdown_during_stall(&runner, &["runner", "stop"]);
+  assert!(runner.saved_files().is_empty());
+}
+
+#[test]
+fn down_survives_a_stall_and_saves() {
+  let runner = TestRunner::new("ds");
+  runner.yaml(YAML);
+  runner.ok(&["up"]);
+  wait_until("alpha output", || {
+    runner.ok(&["screen", "alpha"]).contains("alpha")
+  });
+
+  shutdown_during_stall(&runner, &["down"]);
+  assert_eq!(runner.saved_files().len(), 1);
 }

@@ -45,6 +45,9 @@
   `dekit ls`
 - `tui.on` in the user config runs console actions when a task exits,
   rings the bell, or sends a notification
+- `dekit runner stop` and `dekit down` now wait through brief stalls
+  past two seconds, so the runner can stop its tasks gracefully and
+  `dekit down` can save them (#259)
 
 ## 0.11.0 - 2026-12-03
 
