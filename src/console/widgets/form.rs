@@ -1,7 +1,8 @@
-//! A form: fields one under another, one of them focused. Tab and S-Tab,
-//! or Up and Down, move the focus; a text field takes the readline keys
-//! of `to_input_request`; Space toggles; Left and Right choose. A
-//! dropdown opens its list on Space. A text field with completions offers them on
+//! A scrollable form: fields one under another, one of them focused.
+//! Tab and S-Tab, or Up and Down, move the focus; PageUp and PageDown
+//! jump by a page; a text field takes the readline keys of
+//! `to_input_request`; Space toggles; Left and Right choose. A dropdown
+//! opens its list on Space. A text field with completions offers them on
 //! `C-n`/`C-p`, as vim's insert mode does: each press puts the next one
 //! in.
 
@@ -30,11 +31,31 @@ pub struct Form {
   pub fields: Vec<Field>,
   focus: usize,
   label_width: u16,
+  /// First visible row index.
+  top: usize,
+  /// Keep the focused row in view on draw; cleared by wheel/bar scroll.
+  follow: bool,
+  /// Viewport height as last drawn, for PageUp/PageDown and bar clicks.
+  view_height: u16,
+  /// Viewport area as last drawn, for mouse wheel hit-testing.
+  view_area: Rect,
+  /// Scrollbar track as last drawn, when the form overflows.
+  scrollbar: Option<Rect>,
+  /// Total visible rows as last drawn, for bar clicks.
+  drawn_rows: usize,
   /// What was drawn where, for clicks; later entries are on top.
   hits: Vec<(Rect, Spot)>,
   popup: Option<Popup>,
   /// A dropdown's open list: the field, and the cursor over its options.
   list: Option<(usize, ListState)>,
+}
+
+/// One visible line of the form: its leading field, and the range in
+/// `Form::fields` that may contain inline fields sharing the line.
+#[derive(Clone, Copy)]
+struct VisualRow {
+  lead: usize,
+  end: usize,
 }
 
 pub struct Field {
@@ -77,10 +98,8 @@ pub enum FieldKind {
     selected: usize,
     dropdown: bool,
   },
-  /// A row that shows or hides the fields after it.
-  Section {
-    open: bool,
-  },
+  /// A non-focusable horizontal rule separating groups of fields.
+  Divider,
 }
 
 #[derive(Clone)]
@@ -181,10 +200,10 @@ impl Field {
     }
   }
 
-  pub fn section(id: &str, label: &str, open: bool) -> Field {
+  pub fn divider() -> Field {
     Field {
-      kind: FieldKind::Section { open },
-      ..Field::text(id, label, "")
+      kind: FieldKind::Divider,
+      ..Field::text("", "", "")
     }
   }
 
@@ -261,7 +280,7 @@ impl Field {
       FieldKind::Choice {
         options, selected, ..
       } => &options[*selected],
-      FieldKind::Toggle(_) | FieldKind::Section { .. } => "",
+      FieldKind::Toggle(_) | FieldKind::Divider => "",
     }
   }
 
@@ -275,9 +294,7 @@ impl Field {
   pub fn selected(&self) -> usize {
     match &self.kind {
       FieldKind::Choice { selected, .. } => *selected,
-      FieldKind::Text { .. }
-      | FieldKind::Toggle(_)
-      | FieldKind::Section { .. } => 0,
+      FieldKind::Text { .. } | FieldKind::Toggle(_) | FieldKind::Divider => 0,
     }
   }
 
@@ -296,8 +313,10 @@ impl Field {
 
   pub fn on(&self) -> bool {
     match &self.kind {
-      FieldKind::Toggle(on) | FieldKind::Section { open: on } => *on,
-      FieldKind::Text { .. } | FieldKind::Choice { .. } => false,
+      FieldKind::Toggle(on) => *on,
+      FieldKind::Text { .. }
+      | FieldKind::Choice { .. }
+      | FieldKind::Divider => false,
     }
   }
 }
@@ -307,7 +326,7 @@ impl Form {
     let label_width = fields
       .iter()
       .filter(|field| {
-        !field.inline && !matches!(field.kind, FieldKind::Section { .. })
+        !field.inline && !matches!(field.kind, FieldKind::Divider)
       })
       .map(|field| field.label.width() as u16)
       .max()
@@ -316,6 +335,12 @@ impl Form {
       fields,
       focus: 0,
       label_width,
+      top: 0,
+      follow: true,
+      view_height: 0,
+      view_area: Rect::default(),
+      scrollbar: None,
+      drawn_rows: 0,
       hits: Vec::new(),
       popup: None,
       list: None,
@@ -336,15 +361,12 @@ impl Form {
     self.fields.get(self.focus)
   }
 
-  /// Whether a field is drawn: not hidden, not in a closed section, and
-  /// an inline field only with the one it follows.
+  /// Whether a field is drawn: not hidden, and an inline field only with
+  /// the one it follows.
   pub fn shown(&self, index: usize) -> bool {
     let field = &self.fields[index];
     if field.hidden {
       return false;
-    }
-    if matches!(field.kind, FieldKind::Section { .. }) {
-      return true;
     }
     if field.inline {
       return self.fields[..index]
@@ -352,29 +374,61 @@ impl Form {
         .rposition(|f| !f.inline)
         .is_some_and(|anchor| self.shown(anchor));
     }
-    self.section_of(index).is_none_or(|section| {
-      matches!(self.fields[section].kind, FieldKind::Section { open: true })
-    })
+    true
   }
 
-  fn section_of(&self, index: usize) -> Option<usize> {
-    self.fields[..index]
-      .iter()
-      .rposition(|field| matches!(field.kind, FieldKind::Section { .. }))
+  fn focusable(&self, index: usize) -> bool {
+    !matches!(self.fields[index].kind, FieldKind::Divider) && self.shown(index)
   }
 
-  /// Focuses a field, opening the section it is in.
+  /// Focuses a field and scrolls it into view.
   pub fn focus(&mut self, id: &str) {
     let Some(index) = self.fields.iter().position(|field| field.id == id)
     else {
       return;
     };
-    if let Some(section) = self.section_of(index) {
-      self.fields[section].kind = FieldKind::Section { open: true };
+    if !self.focusable(index) {
+      return;
     }
     self.focus = index;
+    self.follow = true;
     self.popup = None;
     self.list = None;
+  }
+
+  /// Brings the focused field back into view on the next draw.
+  pub fn reveal_focus(&mut self) {
+    self.follow = true;
+  }
+
+  /// Moves the viewport without moving the focus.
+  pub fn scroll_by(&mut self, delta: isize) {
+    self.top = self.top.saturating_add_signed(delta);
+    self.follow = false;
+  }
+
+  /// First visible row index, as last drawn or scrolled.
+  #[cfg(test)]
+  pub fn scroll_top(&self) -> usize {
+    self.top
+  }
+
+  /// Visible visual rows: each non-inline shown field with the range that
+  /// may hold inline fields sharing its row.
+  fn visible_rows(&self) -> Vec<VisualRow> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < self.fields.len() {
+      let mut end = i + 1;
+      while end < self.fields.len() && self.fields[end].inline {
+        end += 1;
+      }
+      if !self.fields[i].inline && self.shown(i) {
+        rows.push(VisualRow { lead: i, end });
+      }
+      i = end;
+    }
+    rows
   }
 
   /// Adds a field right after the one with `after`'s id.
@@ -414,29 +468,9 @@ impl Form {
       .count() as u16
   }
 
-  /// The rows the fields take with every section open.
-  pub fn expanded_height(&self) -> u16 {
-    self
-      .fields
-      .iter()
-      .filter(|field| !field.inline && !field.hidden)
-      .count() as u16
-  }
-
-  /// Opens a section by id.
-  pub fn open_section(&mut self, id: &str) {
-    if let Some(Field {
-      kind: FieldKind::Section { open },
-      ..
-    }) = self.field_mut(id)
-    {
-      *open = true;
-    }
-  }
-
-  /// Moves the focus off a field that is no longer shown.
+  /// Moves the focus off a field that is no longer focusable.
   fn settle_focus(&mut self) {
-    if self.focus >= self.fields.len() || !self.shown(self.focus) {
+    if self.focus >= self.fields.len() || !self.focusable(self.focus) {
       self.move_focus(1);
     }
   }
@@ -451,10 +485,58 @@ impl Form {
     let mut index = self.focus as isize;
     for _ in 0..len {
       index = (index + delta).rem_euclid(len);
-      if self.shown(index as usize) {
+      if self.focusable(index as usize) {
         self.focus = index as usize;
+        self.follow = true;
         return;
       }
+    }
+  }
+
+  /// Moves focus by `delta` visual rows without wrapping.
+  fn page_focus(&mut self, delta: isize) {
+    self.popup = None;
+    self.list = None;
+    self.settle_focus();
+    let rows = self.visible_rows();
+    if rows.is_empty() {
+      return;
+    }
+    let current = rows
+      .iter()
+      .position(|row| (row.lead..row.end).contains(&self.focus))
+      .unwrap_or(0);
+    let target = current.saturating_add_signed(delta).min(rows.len() - 1);
+    let step: isize = if delta >= 0 { 1 } else { -1 };
+    let pick =
+      |row: VisualRow| (row.lead..row.end).find(|&index| self.focusable(index));
+    let mut at = target;
+    let chosen = loop {
+      if let Some(index) = pick(rows[at]) {
+        break Some(index);
+      }
+      let next = at.saturating_add_signed(step);
+      if next == at || next >= rows.len() {
+        break None;
+      }
+      at = next;
+    }
+    .or_else(|| {
+      let mut at = target;
+      loop {
+        if let Some(index) = pick(rows[at]) {
+          break Some(index);
+        }
+        let next = at.saturating_add_signed(-step);
+        if next == at || next >= rows.len() {
+          break None;
+        }
+        at = next;
+      }
+    });
+    if let Some(index) = chosen {
+      self.focus = index;
+      self.follow = true;
     }
   }
 
@@ -467,23 +549,23 @@ impl Form {
     }
     match (key.code, key.mods) {
       (KeyCode::Esc, KeyMods::NONE) => return FormEvent::Cancel,
-      (KeyCode::Enter, KeyMods::NONE) => {
-        if let Some(Field {
-          kind: FieldKind::Section { open },
-          ..
-        }) = self.fields.get_mut(self.focus)
-        {
-          *open = !*open;
-          return FormEvent::Keep;
-        }
-        return FormEvent::Submit;
-      }
+      (KeyCode::Enter, KeyMods::NONE) => return FormEvent::Submit,
       (KeyCode::Tab, KeyMods::NONE) | (KeyCode::Down, KeyMods::NONE) => {
         self.move_focus(1);
         return FormEvent::Keep;
       }
       (KeyCode::Tab, KeyMods::SHIFT) | (KeyCode::Up, KeyMods::NONE) => {
         self.move_focus(-1);
+        return FormEvent::Keep;
+      }
+      (KeyCode::PageUp, KeyMods::NONE) => {
+        let page = self.view_height.max(1) as isize;
+        self.page_focus(-page);
+        return FormEvent::Keep;
+      }
+      (KeyCode::PageDown, KeyMods::NONE) => {
+        let page = self.view_height.max(1) as isize;
+        self.page_focus(page);
         return FormEvent::Keep;
       }
       _ => (),
@@ -494,8 +576,10 @@ impl Form {
       return FormEvent::Keep;
     };
     if field.mask().is_some() {
-      field.masked =
-        (key.code, key.mods) != (KeyCode::Char(' '), KeyMods::NONE);
+      if (key.code, key.mods) == (KeyCode::Char(' '), KeyMods::NONE) {
+        field.masked = false;
+        self.follow = true;
+      }
       return FormEvent::Keep;
     }
     match (&mut field.kind, key.code, key.mods) {
@@ -504,6 +588,7 @@ impl Form {
         KeyCode::Char(c @ ('n' | 'p')),
         KeyMods::CONTROL,
       ) => {
+        self.follow = true;
         self.open_popup(c == 'n');
       }
       (FieldKind::Text { input, .. }, ..) => {
@@ -513,14 +598,13 @@ impl Form {
           if changed {
             field.touch();
           }
+          self.follow = true;
         }
       }
       (FieldKind::Toggle(on), KeyCode::Char(' '), KeyMods::NONE) => {
         *on = !*on;
         field.touch();
-      }
-      (FieldKind::Section { open }, KeyCode::Char(' '), KeyMods::NONE) => {
-        *open = !*open;
+        self.follow = true;
       }
       (
         FieldKind::Choice {
@@ -535,14 +619,17 @@ impl Form {
         match code {
           KeyCode::Char(' ') if *dropdown => {
             self.list = Some((focus, open_list(len, *selected)));
+            self.follow = true;
           }
           KeyCode::Left | KeyCode::Char('h') => {
             *selected = (*selected + len - 1) % len;
             field.touch();
+            self.follow = true;
           }
           KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
             *selected = (*selected + 1) % len;
             field.touch();
+            self.follow = true;
           }
           _ => (),
         }
@@ -703,21 +790,56 @@ impl Form {
       && paste_line(input, text)
     {
       field.touch();
+      self.follow = true;
     }
   }
 
-  /// A click focuses a field; on a toggle, choice, or section it acts.
+  /// A click focuses a field; on a toggle or choice it acts. The wheel
+  /// scrolls the form without moving the focus.
   pub fn handle_mouse(&mut self, mouse: &MouseEvent) {
-    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-      return;
-    }
     let (x, y) = (mouse.x as u16, mouse.y as u16);
+    match mouse.kind {
+      MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+        if let Some((_, list)) = &mut self.list
+          && list.area().contains(x, y)
+        {
+          list.handle_mouse(mouse);
+          return;
+        }
+        if self.view_area.contains(x, y) {
+          self.close_lists();
+          let delta = if mouse.kind == MouseEventKind::ScrollDown {
+            3
+          } else {
+            -3
+          };
+          self.scroll_by(delta);
+        }
+        return;
+      }
+      MouseEventKind::Down(MouseButton::Left) => (),
+      _ => return,
+    }
     // An open list is drawn over the fields.
     let list = self.list.take();
     if let Some((field, list)) = &list
       && let Some(row) = list.row_at(x, y)
     {
       self.choose(*field, Some(row.index));
+      return;
+    }
+    if let Some(bar) = self.scrollbar
+      && bar.contains(x, y)
+    {
+      self.close_lists();
+      let height = self.view_height as usize;
+      let max_top = self.drawn_rows.saturating_sub(height);
+      self.top = if height <= 1 {
+        0
+      } else {
+        ((y - bar.y) as usize * max_top) / (height - 1)
+      };
+      self.follow = false;
       return;
     }
     let Some(&(area, spot)) =
@@ -733,6 +855,7 @@ impl Form {
       | Spot::Dropdown(index) => index,
     };
     self.focus = index;
+    self.follow = true;
     let field = &mut self.fields[index];
     if field.mask().is_some() && matches!(spot, Spot::Text(_)) {
       field.masked = false;
@@ -743,7 +866,6 @@ impl Form {
         *on = !*on;
         field.touch();
       }
-      (FieldKind::Section { open }, _) => *open = !*open,
       (FieldKind::Choice { selected, .. }, Spot::Option(_, option)) => {
         *selected = option;
         field.touch();
@@ -768,8 +890,8 @@ impl Form {
     }
   }
 
-  /// Draws the visible fields from the top of `area`; returns where the
-  /// cursor goes, if a text field has the focus.
+  /// Draws the visible fields inside `area`, scrolling when they overflow;
+  /// returns where the cursor goes, if a visible text field has the focus.
   pub fn render(
     &mut self,
     grid: &mut Grid,
@@ -779,165 +901,198 @@ impl Form {
   ) -> Option<Pos> {
     self.settle_focus();
     self.hits.clear();
+    self.view_area = area;
+    self.view_height = area.height;
+    let visual_rows = self.visible_rows();
+    let total = visual_rows.len();
+    self.drawn_rows = total;
+    let height = area.height as usize;
+    if self.follow
+      && height > 0
+      && let Some(focus_row) = visual_rows
+        .iter()
+        .position(|row| (row.lead..row.end).contains(&self.focus))
+    {
+      self.top = self.top.min(focus_row);
+      self.top = self.top.max((focus_row + 1).saturating_sub(height));
+    }
+    self.top = self.top.min(total.saturating_sub(height));
+
+    let mut fields_area = area;
+    if total > height && height > 0 && fields_area.width > 4 {
+      let bar = fields_area.take_right(1);
+      fields_area.take_right(1);
+      draw_scrollbar(grid, bar, self.top, height, total, style, theme);
+      self.scrollbar = Some(bar);
+    } else {
+      self.scrollbar = None;
+    }
+
     let mut cursor = None;
-    let mut rows = area.rows();
     let error_style = style.error;
     let mut popup_at = None;
     let mut list_at = None;
-    // What is left of the last row, for an inline field.
-    let mut rest = Rect::default();
-    for index in 0..self.fields.len() {
-      if !self.shown(index) {
+    let end = (self.top + height).min(total);
+    for (vrow, row) in visual_rows[self.top..end].iter().zip(fields_area.rows())
+    {
+      let lead = &self.fields[vrow.lead];
+      if matches!(lead.kind, FieldKind::Divider) {
+        let rule = Style {
+          fg: theme.block.field_line.into(),
+          ..style.text
+        };
+        let line_area = row.inner((0, 0, 0, 1));
+        grid.draw_text(
+          line_area,
+          &"\u{2500}".repeat(line_area.width as usize),
+          rule,
+        );
         continue;
       }
-      let field = &self.fields[index];
-      let focused = index == self.focus;
-      if field.inline {
-        rest.take_left(2);
-      } else {
-        let Some(row) = rows.next() else {
-          break;
-        };
-        self.hits.push((row, Spot::Row(index)));
-        rest = row;
-        let marker = rest.take_left(1);
-        if focused {
-          grid.draw_text(marker, "\u{258e}", style.key);
-        }
-        if let FieldKind::Section { open } = field.kind {
-          render_section(grid, rest, field, open, focused, style, theme);
+      let mut rest = row;
+      for index in vrow.lead..vrow.end {
+        if index > vrow.lead && !self.shown(index) {
           continue;
         }
-        let label = rest.take_left(self.label_width);
-        let label_style = if field.error.is_some() {
-          error_style
-        } else if focused {
-          style.key
-        } else {
-          style.dim
-        };
-        let pad = self.label_width as usize - field.label.width();
-        grid.draw_text(
-          label,
-          &format!("{}{}", " ".repeat(pad), field.label),
-          label_style,
-        );
-        rest.take_left(2);
-      }
-      let line = if field.error.is_some() {
-        theme.block.error
-      } else if focused {
-        theme.block.border_focused
-      } else {
-        theme.block.field_line
-      };
-      let value_style = match field.inherited {
-        true => style.dim,
-        false => style.text,
-      };
-      match &field.kind {
-        FieldKind::Text {
-          input,
-          placeholder,
-          suggestion,
-          ..
-        } => {
-          let hint_w = field
-            .error
-            .as_ref()
-            .or(field.hint.as_ref())
-            .map_or(0, |hint| hint.width() as u16 + 2)
-            .min(rest.width / 2);
-          let value_area = rest.take_left(rest.width.saturating_sub(hint_w));
-          let mask = field.mask().map(Input::new);
-          let pos = render_text_field(
-            mask.as_ref().unwrap_or(input),
-            value_area,
-            grid,
-            placeholder,
-            suggestion.as_deref(),
-            &BlockStyle {
-              text: value_style,
-              ..*style
-            },
-            line,
-          );
-          self.hits.push((value_area, Spot::Text(index)));
-          if focused && mask.is_none() {
-            cursor = Some(pos);
+        let field = &self.fields[index];
+        let focused = index == self.focus;
+        if index == vrow.lead {
+          self.hits.push((row, Spot::Row(index)));
+          let marker = rest.take_left(1);
+          if focused {
+            grid.draw_text(marker, "\u{258e}", style.key);
           }
-          if self.popup.as_ref().is_some_and(|p| p.field == index) {
-            popup_at = Some(Rect {
-              y: value_area.y + 1,
-              ..value_area
-            });
-          }
-        }
-        FieldKind::Toggle(on) => {
-          let text = if *on { "[x]" } else { "[ ]" };
-          let at = grid.draw_text(rest, text, value_style.set_bold(focused));
-          rest.take_left(at.width + 2);
-        }
-        FieldKind::Choice {
-          options,
-          selected,
-          dropdown: false,
-        } => {
-          for (i, option) in options.iter().enumerate() {
-            let chosen = i == *selected;
-            let (mark, attrs) = if chosen {
-              ("(\u{2022}) ", value_style)
-            } else {
-              ("( ) ", style.dim)
-            };
-            let mark_attrs = if chosen && focused { style.key } else { attrs };
-            let at = rest.take_left((mark.width() + option.width()) as u16);
-            grid.draw_text(at, mark, mark_attrs);
-            grid.draw_text(at.inner((0, 0, 0, 4)), option, attrs);
-            self.hits.push((at, Spot::Option(index, i)));
-            rest.take_left(3);
-          }
-        }
-        FieldKind::Choice {
-          options,
-          selected,
-          dropdown: true,
-        } => {
-          let width = options.iter().map(|o| o.width()).max().unwrap_or(0);
-          let at = rest.take_left(width as u16 + 2);
-          let under =
-            |attrs: Style| attrs.set_underlined(true).ul_color(line.into());
-          grid.fill_area(at, ' ', under(value_style));
-          grid.draw_text(at, &options[*selected], under(value_style));
-          let arrow = Rect {
-            x: at.right() - 1,
-            width: 1,
-            ..at
+          let label = rest.take_left(self.label_width);
+          let label_style = if field.error.is_some() {
+            error_style
+          } else if focused {
+            style.key
+          } else {
+            style.dim
           };
-          let arrow_attrs = if focused { style.key } else { style.dim };
-          grid.draw_text(arrow, "\u{25bc}", under(arrow_attrs));
-          self.hits.push((at, Spot::Dropdown(index)));
-          if self.list.as_ref().is_some_and(|(field, _)| *field == index) {
-            list_at = Some(at);
-          }
+          let pad = self.label_width as usize - field.label.width();
+          grid.draw_text(
+            label,
+            &format!("{}{}", " ".repeat(pad), field.label),
+            label_style,
+          );
+          rest.take_left(2);
+        } else {
+          rest.take_left(2);
         }
-        FieldKind::Section { .. } => (),
-      }
-      if let Some(error) = &field.error {
-        let mut at = rest;
-        at.take_left(1);
-        grid.draw_text(at, error, error_style);
-      } else if let Some(hint) = &field.hint {
-        let mut at = rest;
-        at.take_left(1);
-        grid.draw_text(at, hint, style.dim);
+        let line = if field.error.is_some() {
+          theme.block.error
+        } else if focused {
+          theme.block.border_focused
+        } else {
+          theme.block.field_line
+        };
+        let value_style = match field.inherited {
+          true => style.dim,
+          false => style.text,
+        };
+        match &field.kind {
+          FieldKind::Text {
+            input,
+            placeholder,
+            suggestion,
+            ..
+          } => {
+            let hint_w = field
+              .error
+              .as_ref()
+              .or(field.hint.as_ref())
+              .map_or(0, |hint| hint.width() as u16 + 2)
+              .min(rest.width / 2);
+            let value_area = rest.take_left(rest.width.saturating_sub(hint_w));
+            let mask = field.mask().map(Input::new);
+            let pos = render_text_field(
+              mask.as_ref().unwrap_or(input),
+              value_area,
+              grid,
+              placeholder,
+              suggestion.as_deref(),
+              &BlockStyle {
+                text: value_style,
+                ..*style
+              },
+              line,
+            );
+            self.hits.push((value_area, Spot::Text(index)));
+            if focused && mask.is_none() {
+              cursor = Some(pos);
+            }
+            if self.popup.as_ref().is_some_and(|p| p.field == index) {
+              popup_at = Some(value_area);
+            }
+          }
+          FieldKind::Toggle(on) => {
+            let text = if *on { "[x]" } else { "[ ]" };
+            let at = grid.draw_text(rest, text, value_style.set_bold(focused));
+            rest.take_left(at.width + 2);
+          }
+          FieldKind::Choice {
+            options,
+            selected,
+            dropdown: false,
+          } => {
+            for (i, option) in options.iter().enumerate() {
+              let chosen = i == *selected;
+              let (mark, attrs) = if chosen {
+                ("(\u{2022}) ", value_style)
+              } else {
+                ("( ) ", style.dim)
+              };
+              let mark_attrs =
+                if chosen && focused { style.key } else { attrs };
+              let at = rest.take_left((mark.width() + option.width()) as u16);
+              grid.draw_text(at, mark, mark_attrs);
+              grid.draw_text(at.inner((0, 0, 0, 4)), option, attrs);
+              self.hits.push((at, Spot::Option(index, i)));
+              rest.take_left(3);
+            }
+          }
+          FieldKind::Choice {
+            options,
+            selected,
+            dropdown: true,
+          } => {
+            let width = options.iter().map(|o| o.width()).max().unwrap_or(0);
+            let at = rest.take_left(width as u16 + 2);
+            let under =
+              |attrs: Style| attrs.set_underlined(true).ul_color(line.into());
+            grid.fill_area(at, ' ', under(value_style));
+            grid.draw_text(at, &options[*selected], under(value_style));
+            let arrow = Rect {
+              x: at.right() - 1,
+              width: 1,
+              ..at
+            };
+            let arrow_attrs = if focused { style.key } else { style.dim };
+            grid.draw_text(arrow, "\u{25bc}", under(arrow_attrs));
+            self.hits.push((at, Spot::Dropdown(index)));
+            if self.list.as_ref().is_some_and(|(field, _)| *field == index) {
+              list_at = Some(at);
+            }
+          }
+          FieldKind::Divider => (),
+        }
+        if let Some(error) = &field.error {
+          let mut at = rest;
+          at.take_left(1);
+          grid.draw_text(at, error, error_style);
+        } else if let Some(hint) = &field.hint {
+          let mut at = rest;
+          at.take_left(1);
+          grid.draw_text(at, hint, style.dim);
+        }
       }
     }
-    if let (Some(popup), Some(area)) = (&self.popup, popup_at) {
-      self.render_popup(grid, popup, area, style, theme);
+    if let (Some(popup), Some(at)) = (&self.popup, popup_at) {
+      self.render_popup(grid, popup, at, fields_area, style, theme);
     }
     if let Some(at) = list_at {
-      self.render_list(grid, at, area, style, theme);
+      self.render_list(grid, at, fields_area, style, theme);
     }
     cursor
   }
@@ -958,15 +1113,7 @@ impl Form {
     let FieldKind::Choice { options, .. } = &self.fields[*field].kind else {
       return;
     };
-    let len = options.len() as u16;
-    let below = bounds.bottom().saturating_sub(at.y + 1);
-    let above = at.y.saturating_sub(bounds.y);
-    let area = if below >= len || below >= above {
-      Rect::new(at.x, at.y + 1, at.width, below.min(len))
-    } else {
-      let rows = above.min(len);
-      Rect::new(at.x, at.y - rows, at.width, rows)
-    };
+    let area = popover_area(at, bounds, at.width, options.len() as u16);
     for row in list.rows(area) {
       let option = &options[row.index];
       option_row(grid, row.area, option, row.selected, style, theme);
@@ -977,31 +1124,87 @@ impl Form {
     &self,
     grid: &mut Grid,
     popup: &Popup,
-    under: Rect,
+    at: Rect,
+    bounds: Rect,
     style: &BlockStyle,
     theme: &Theme,
   ) {
     const SHOWN: usize = 6;
+    let total = popup.candidates.len().saturating_sub(1).min(SHOWN);
+    let box_area = popover_area(at, bounds, at.width, total as u16);
+    let shown_max = box_area.height as usize;
+    if shown_max == 0 {
+      return;
+    }
     // The typed word is candidate 0 and not listed; the window follows
     // the one put in.
-    let start = popup.index.saturating_sub(1).saturating_sub(SHOWN - 1);
+    let start = popup.index.saturating_sub(1).saturating_sub(shown_max - 1);
     let shown: Vec<(usize, &String)> = popup
       .candidates
       .iter()
       .enumerate()
       .skip(1 + start)
-      .take(SHOWN)
+      .take(shown_max)
       .collect();
     let width = shown
       .iter()
       .map(|(_, c)| c.width() as u16 + 2)
       .max()
       .unwrap_or(0)
-      .min(under.width);
-    for (row, (i, candidate)) in shown.into_iter().enumerate() {
-      let area = Rect::new(under.x, under.y + row as u16, width, 1);
+      .min(box_area.width);
+    for (row, (i, candidate)) in box_area.rows().zip(shown) {
+      let area = Rect { width, ..row };
       option_row(grid, area, candidate, i == popup.index, style, theme);
     }
+  }
+}
+
+/// A pop-over of up to `want` rows under `at`, or over it when `bounds`
+/// has more room there.
+fn popover_area(at: Rect, bounds: Rect, width: u16, want: u16) -> Rect {
+  let below = bounds.bottom().saturating_sub(at.y + 1);
+  let above = at.y.saturating_sub(bounds.y);
+  if below >= want || below >= above {
+    Rect::new(at.x, at.y + 1, width, below.min(want))
+  } else {
+    let rows = above.min(want);
+    Rect::new(at.x, at.y - rows, width, rows)
+  }
+}
+
+/// A scrollbar in a 1-column track for `height` visible rows of `total`.
+fn draw_scrollbar(
+  grid: &mut Grid,
+  bar: Rect,
+  top: usize,
+  height: usize,
+  total: usize,
+  style: &BlockStyle,
+  theme: &Theme,
+) {
+  let thumb_len = ((height * height) / total)
+    .max(1)
+    .min(height.saturating_sub(1).max(1));
+  let max_top = total.saturating_sub(height);
+  let max_pos = height.saturating_sub(thumb_len);
+  let thumb_start = if max_top == 0 || max_pos == 0 {
+    0
+  } else {
+    (top * max_pos + max_top / 2) / max_top
+  };
+  let track = Style {
+    fg: theme.block.field_line.into(),
+    ..style.text
+  };
+  let thumb = style.dim;
+  for (i, cell) in bar.rows().enumerate() {
+    let in_thumb = (thumb_start..thumb_start + thumb_len).contains(&i);
+    let (glyph, attrs) = if in_thumb {
+      ("\u{2503}", thumb)
+    } else {
+      ("\u{2502}", track)
+    };
+    grid.draw_text(cell, glyph, attrs);
   }
 }
 
@@ -1032,33 +1235,6 @@ fn option_row(
   };
   grid.fill_area(area, ' ', attrs);
   grid.draw_text(area.inner((0, 1)), text, attrs);
-}
-
-/// A section's row: its title with `+` or `-` for closed or open, what is
-/// in it while closed, and a rule to the end.
-fn render_section(
-  grid: &mut Grid,
-  mut row: Rect,
-  field: &Field,
-  open: bool,
-  focused: bool,
-  style: &BlockStyle,
-  theme: &Theme,
-) {
-  let sign = if open { "\u{2212}" } else { "+" };
-  let title = format!("{sign} {}", field.label);
-  let attrs = if focused { style.key } else { style.text };
-  let at = grid.draw_text(row, &title, attrs.set_bold(true));
-  row.take_left(at.width + 1);
-  if !open && let Some(hint) = &field.hint {
-    let at = grid.draw_text(row.inner((0, 0, 0, 1)), hint, style.dim);
-    row.take_left(at.width + 2);
-  }
-  let rule = Style {
-    fg: theme.block.field_line.into(),
-    ..style.text
-  };
-  grid.draw_text(row, &"\u{2500}".repeat(row.width as usize), rule);
 }
 
 /// Directories that complete what is typed: `src/c` gives `src/console/`.
@@ -1106,28 +1282,29 @@ mod tests {
   }
 
   #[test]
-  fn tabs_skip_hidden_fields_and_sections_open() {
+  fn tabs_skip_hidden_fields_and_dividers() {
+    let mut hidden = Field::text("skip", "Skip", "");
+    hidden.hidden = true;
     let mut form = Form::new(vec![
       Field::text("name", "Name", ""),
-      Field::section("more", "More", false),
+      Field::divider(),
+      hidden,
       Field::text("tags", "Tags", ""),
       Field::toggle("auto", "Auto", false),
     ]);
     assert_eq!(form.focused().unwrap().id, "name");
     form.handle_key(&key(KeyCode::Tab));
-    assert_eq!(form.focused().unwrap().id, "more");
-    form.handle_key(&key(KeyCode::Tab));
-    assert_eq!(form.focused().unwrap().id, "name", "wraps past hidden");
-    form.handle_key(&Key::new(KeyCode::Tab, KeyMods::SHIFT));
-    assert_eq!(form.focused().unwrap().id, "more");
-    assert_eq!(form.handle_key(&key(KeyCode::Enter)), FormEvent::Keep);
-    form.handle_key(&key(KeyCode::Down));
     assert_eq!(form.focused().unwrap().id, "tags");
     typed(&mut form, "a b");
     form.handle_key(&key(KeyCode::Down));
+    assert_eq!(form.focused().unwrap().id, "auto");
     form.handle_key(&key(KeyCode::Char(' ')));
     assert!(form.field("auto").unwrap().on());
     assert_eq!(form.field("tags").unwrap().value(), "a b");
+    form.handle_key(&key(KeyCode::Tab));
+    assert_eq!(form.focused().unwrap().id, "name", "wraps around");
+    form.handle_key(&Key::new(KeyCode::Tab, KeyMods::SHIFT));
+    assert_eq!(form.focused().unwrap().id, "auto");
     assert_eq!(form.handle_key(&key(KeyCode::Enter)), FormEvent::Submit);
     assert_eq!(form.handle_key(&key(KeyCode::Esc)), FormEvent::Cancel);
   }
@@ -1251,40 +1428,131 @@ mod tests {
   }
 
   #[test]
-  fn a_closed_section_says_what_is_in_it() {
+  fn divider_draws_a_rule_and_is_not_focusable() {
     let mut form = Form::new(vec![
       Field::text("name", "Name", ""),
-      Field::section("more", "More", false).hint("env"),
+      Field::divider(),
       Field::text("env", "Env", "A=1"),
     ]);
     let mut grid = Grid::new(
       Size {
-        width: 30,
-        height: 2,
+        width: 20,
+        height: 3,
       },
       0,
     );
     let theme = Theme::dark();
     form.render(
       &mut grid,
-      Rect::new(0, 0, 30, 2),
+      Rect::new(0, 0, 20, 3),
       &theme.block.modal(),
       &theme,
     );
-    let row: String = (0..30)
-      .map(|col| {
-        let cell = *grid.cell_mut(Pos { col, row: 1 }).unwrap();
-        let mut buf = [0; 4];
-        match grid.text_of(cell, &mut buf) {
-          "" => " ".to_string(),
-          text => text.to_string(),
-        }
-      })
-      .collect();
-    assert_eq!(
-      row,
-      " + More  env \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}"
+    assert_eq!(grid.row_text(1), format!(" {}", "\u{2500}".repeat(19)));
+    assert_eq!(form.height(), 3);
+  }
+
+  #[test]
+  fn scrolls_to_follow_focus_and_supports_wheel_and_paging() {
+    let mut form = Form::new(vec![
+      Field::text("f0", "F0", "v0"),
+      Field::text("f1", "F1", "v1"),
+      Field::divider(),
+      Field::text("f2", "F2", "v2"),
+      Field::text("f3", "F3", "v3"),
+      Field::text("f4", "F4", "v4"),
+    ]);
+    let theme = Theme::dark();
+    let style = theme.block.modal();
+    let draw = |form: &mut Form| {
+      let mut grid = Grid::new(
+        Size {
+          width: 30,
+          height: 3,
+        },
+        0,
+      );
+      let cursor =
+        form.render(&mut grid, Rect::new(0, 0, 30, 3), &style, &theme);
+      let rows: Vec<String> = (0..3).map(|r| grid.row_text(r)).collect();
+      (cursor, rows)
+    };
+
+    let (cursor, rows) = draw(&mut form);
+    assert!(cursor.is_some());
+    assert_eq!(form.scroll_top(), 0);
+    assert!(rows[0].contains("F0") && rows[0].ends_with('\u{2503}'));
+    assert!(rows[2].contains('\u{2500}') && rows[2].ends_with('\u{2502}'));
+
+    // PageDown moves past the divider to the lower fields and scrolls.
+    form.handle_key(&key(KeyCode::PageDown));
+    assert_eq!(form.focused().unwrap().id, "f2");
+    let (cursor, rows) = draw(&mut form);
+    assert!(cursor.is_some());
+    assert_eq!(form.scroll_top(), 1);
+    assert!(rows[2].contains("F2"));
+
+    // Wheel scrolls away without moving focus; off-screen cursor is hidden.
+    form.handle_mouse(&MouseEvent {
+      kind: MouseEventKind::ScrollDown,
+      x: 5,
+      y: 1,
+      mods: KeyMods::NONE,
+    });
+    let (cursor, rows) = draw(&mut form);
+    assert_eq!(form.focused().unwrap().id, "f2");
+    assert_eq!(form.scroll_top(), 3);
+    assert!(cursor.is_none() || rows[0].contains("F2"));
+    assert!(rows[2].contains("F4"));
+
+    // Scroll back to top so f2 (row 3) is off-screen.
+    form.handle_mouse(&MouseEvent {
+      kind: MouseEventKind::ScrollUp,
+      x: 5,
+      y: 1,
+      mods: KeyMods::NONE,
+    });
+    let (cursor, _) = draw(&mut form);
+    assert_eq!(form.scroll_top(), 0);
+    assert_eq!(cursor, None, "off-screen focused text field hides cursor");
+
+    // Typing snaps the scrolled-out focused field back into view.
+    typed(&mut form, "x");
+    let (cursor, rows) = draw(&mut form);
+    assert!(cursor.is_some());
+    assert_eq!(form.scroll_top(), 1);
+    assert!(rows[2].contains("v2x"));
+
+    // PageUp clamps at the first field without wrapping.
+    form.handle_key(&key(KeyCode::PageUp));
+    assert_eq!(form.focused().unwrap().id, "f0");
+    form.handle_key(&key(KeyCode::PageUp));
+    assert_eq!(form.focused().unwrap().id, "f0");
+  }
+
+  #[test]
+  fn completion_popup_flips_above_near_bottom_of_viewport() {
+    let words = vec!["db".to_string(), "dev".to_string()];
+    let mut form = Form::new(vec![
+      Field::text("f0", "F0", ""),
+      Field::text("f1", "F1", ""),
+      Field::text("f2", "F2", ""),
+      Field::text("deps", "Deps", "d").complete(Completion::Words(words)),
+    ]);
+    form.focus("deps");
+    form.handle_key(&ctrl('n'));
+    let theme = Theme::dark();
+    let style = theme.block.modal();
+    let mut grid = Grid::new(
+      Size {
+        width: 30,
+        height: 4,
+      },
+      0,
     );
-    assert_eq!(form.height(), 2);
+    form.render(&mut grid, Rect::new(0, 0, 30, 4), &style, &theme);
+    assert!(grid.row_text(3).contains("Deps"));
+    assert!(grid.row_text(1).contains("db"));
+    assert!(grid.row_text(2).contains("dev"));
   }
 }

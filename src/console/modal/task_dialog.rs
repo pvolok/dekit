@@ -1,5 +1,5 @@
 //! The dialog that adds, duplicates, and edits a task: every field of a
-//! task entry, the common ones in sight and the rest under "More".
+//! task entry in a scrollable form.
 //!
 //! What it edits is the layer of what is set here, over the task's base.
 //! A field shows what the two give, dim where only the base says it. One
@@ -203,7 +203,7 @@ impl TaskDialog {
     let restart = RestartMode::ALL.map(RestartMode::name);
     let ready = READY.iter().map(|(_, said, _)| said.to_string()).collect();
     fields.extend([
-      Field::section("more", "More", false),
+      Field::divider(),
       Field::text("cwd", "Directory", "")
         .placeholder("the project root")
         .complete(Completion::Dirs(cx.root.clone())),
@@ -256,15 +256,6 @@ impl TaskDialog {
     dialog.insert_env(&spec);
     dialog.update();
     dialog
-  }
-
-  /// Opens "More" when all of its fields fit in `frame` with room to spare.
-  pub fn fit_frame(mut self, frame: Rect) -> Self {
-    let expanded = self.height_for(self.form.expanded_height());
-    if expanded.saturating_add(4) <= frame.height {
-      self.form.open_section("more");
-    }
-    self
   }
 
   fn height_for(&self, form_height: u16) -> u16 {
@@ -542,6 +533,7 @@ impl TaskDialog {
       field.inherited = true;
     });
     self.form.close_lists();
+    self.form.reveal_focus();
     self.update();
   }
 
@@ -629,7 +621,7 @@ impl TaskDialog {
 
   /// Fits the form to what is chosen: the path a new task would get,
   /// the fields each ready check and way to stop take, what a job takes,
-  /// an env row to type into, and what is set under "More".
+  /// and an env row to type into.
   fn update(&mut self) {
     // A setting is set as a whole.
     for setting in SETTINGS {
@@ -710,49 +702,6 @@ impl TaskDialog {
     {
       self.add_env_row();
     }
-
-    let summary = self.more_summary();
-    if let Some(field) = self.form.field_mut("more") {
-      field.hint = (!summary.is_empty()).then_some(summary);
-    }
-  }
-
-  /// The settings under "More" that are not left as they come, for the
-  /// section's row while it is closed.
-  fn more_summary(&self) -> String {
-    let kind = self.kind();
-    let mut set = Vec::new();
-    if !self.value("cwd").is_empty() {
-      set.push("directory".to_string());
-    }
-    if kind == TaskKind::Job {
-      set.push("job".to_string());
-    }
-    let restart = self.value("restart");
-    if restart != "never" {
-      set.push(format!("restart {restart}"));
-    }
-    if self.form.field("autostart").is_some_and(Field::on) {
-      set.push("autostart".to_string());
-    }
-    if !self.value("deps").is_empty() {
-      set.push("deps".to_string());
-    }
-    if self.env_rows().any(|row| !row.value().trim().is_empty()) {
-      set.push("env".to_string());
-    }
-    if kind.takes_ready() && self.ready_check() != 0 {
-      set.push("ready".to_string());
-    }
-    if self.form.field("stop").is_some_and(|f| f.selected() != 0)
-      || !self.value("stop.timeout").is_empty()
-    {
-      set.push("stop".to_string());
-    }
-    if !self.value("tags").is_empty() {
-      set.push("tags".to_string());
-    }
-    set.join(", ")
   }
 
   fn ready_check(&self) -> usize {
@@ -1190,8 +1139,9 @@ impl Modal for TaskDialog {
     let width = (frame.width.saturating_mul(4) / 5)
       .clamp(76, 120)
       .min(frame.width);
-    let height = self.height_for(self.form.height());
-    (width, height.min(frame.height))
+    let max_height = frame.height.saturating_sub(2).max(10).min(frame.height);
+    let height = self.height_for(self.form.height()).min(max_height);
+    (width, height)
   }
 
   fn render(&mut self, grid: &mut Grid, _keymap: &Keymap, theme: &Theme) {
@@ -1237,21 +1187,17 @@ impl Modal for TaskDialog {
     if self.form.focused().is_some_and(|f| f.mask().is_some()) {
       hints.push(("<Space>", "show the value"));
     }
-    let enter = match self.form.focused().map(|f| &f.kind) {
+    match self.form.focused().map(|f| &f.kind) {
       Some(FieldKind::Text { complete, .. })
         if !matches!(complete, Completion::None) =>
       {
         hints.push(("<C-n>", "complete"));
-        submit.as_str()
       }
       Some(FieldKind::Choice { dropdown: true, .. }) => {
         hints.push(("<Space>", "choose"));
-        submit.as_str()
       }
-      Some(FieldKind::Section { open: true }) => "hide",
-      Some(FieldKind::Section { open: false }) => "show",
-      _ => submit.as_str(),
-    };
+      _ => (),
+    }
     let resets = self
       .form
       .focused()
@@ -1259,7 +1205,7 @@ impl Modal for TaskDialog {
     if resets {
       hints.push(("<C-r>", "reset"));
     }
-    hints.extend([("<CR>", enter), ("<Esc>", "cancel")]);
+    hints.extend([("<CR>", submit.as_str()), ("<Esc>", "cancel")]);
     draw_hints(grid, area, &hints, &style);
   }
 }
@@ -1701,7 +1647,7 @@ mod tests {
   #[test]
   fn ready_takes_the_fields_of_its_check() {
     let mut dialog = edit("{cmd: [pg]}");
-    assert!(!shown(&dialog, "ready"), "under More");
+    assert!(shown(&dialog, "ready"));
     dialog.form.focus("ready");
     for id in ["ready.value", "ready.interval", "ready.timeout"] {
       assert!(!shown(&dialog, id), "{id} while it starts");
@@ -1879,7 +1825,6 @@ mod tests {
   fn a_job_takes_no_ready_check_and_no_restart_always() {
     let mut dialog =
       edit("{cmd: [make], autorestart: always, ready: {log: done}}");
-    assert!(dialog.form.field("more").unwrap().hint.is_some());
     dialog.form.focus("type");
     dialog.handle_key(&key(KeyCode::Right));
     assert!(!shown(&dialog, "ready"));
@@ -1991,20 +1936,28 @@ mod tests {
   }
 
   #[test]
-  fn scales_width_and_opens_more_when_the_frame_allows() {
-    let dialog = edit("{cmd: [api]}");
+  fn scales_width_and_scrolls_when_short() {
+    let mut dialog = edit("{cmd: [api]}");
+    assert!(shown(&dialog, "cwd"));
+    assert!(shown(&dialog, "tags"));
     assert_eq!(dialog.size(Rect::new(0, 0, 60, 40)).0, 60);
     assert_eq!(dialog.size(Rect::new(0, 0, 80, 40)).0, 76);
     assert_eq!(dialog.size(Rect::new(0, 0, 120, 40)).0, 96);
     assert_eq!(dialog.size(Rect::new(0, 0, 200, 40)).0, 120);
+    // Clamps height with room for a margin when the screen is short.
+    assert_eq!(dialog.size(Rect::new(0, 0, 120, 14)).1, 12);
 
-    let short = edit("{cmd: [api]}").fit_frame(Rect::new(0, 0, 120, 20));
-    assert!(!short.form.field("more").unwrap().on());
-    assert!(!shown(&short, "cwd"));
-
-    let tall = edit("{cmd: [api]}").fit_frame(Rect::new(0, 0, 120, 40));
-    assert!(tall.form.field("more").unwrap().on());
-    assert!(shown(&tall, "cwd"));
-    assert!(tall.size(Rect::new(0, 0, 120, 40)).1 + 4 <= 40);
+    let mut grid = Grid::new(
+      crate::term::Size {
+        width: 100,
+        height: 14,
+      },
+      0,
+    );
+    dialog.form.focus("tags");
+    dialog.render(&mut grid, &Keymap::default(), &Theme::dark());
+    let screen: String = (0..14).map(|row| grid.row_text(row) + "\n").collect();
+    assert!(screen.contains("Tags"), "{screen}");
+    assert!(dialog.form.scroll_top() > 0);
   }
 }
