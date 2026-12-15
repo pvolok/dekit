@@ -573,13 +573,11 @@ mod tests {
     let process = process_spec(&spec(&task), None);
     let path = process.env.get("PATH").cloned().flatten().unwrap();
 
-    let expected = std::env::join_paths([
-      PathBuf::from("/custom/bin"),
-      PathBuf::from("/base/bin"),
-    ])
-    .unwrap()
-    .to_string_lossy()
-    .into_owned();
+    let custom = CfgCx::new(PathBuf::from("/")).resolve_path("/custom/bin");
+    let expected = std::env::join_paths([custom, PathBuf::from("/base/bin")])
+      .unwrap()
+      .to_string_lossy()
+      .into_owned();
 
     assert_eq!(path, expected);
   }

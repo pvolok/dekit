@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::future::{Future, pending};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1080,7 +1081,7 @@ fn spawn_native(
       size,
       Box::new(move |exit_code| {
         let info = match exit_code {
-          Some(code) => ExitInfo::code(code as i32),
+          Some(code) => ExitInfo::code(code),
           None => ExitInfo::error(),
         };
         let _ = exit_sender.send(info);

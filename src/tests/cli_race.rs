@@ -7,6 +7,20 @@ use std::path::Path;
 mod common;
 use common::{TestRunner, TmpDir, stderr_of};
 
+const SLEEP_CMD: &[&str] = if cfg!(windows) {
+  &["ping", "-n", "31", "127.0.0.1"]
+} else {
+  &["sleep", "30"]
+};
+
+fn sleep_yaml() -> &'static str {
+  if cfg!(windows) {
+    "[ping, -n, '31', '127.0.0.1']"
+  } else {
+    "[sleep, '30']"
+  }
+}
+
 fn assert_dir_has_no_lock(runtime_dir: &Path) {
   if let Ok(entries) = std::fs::read_dir(runtime_dir) {
     let leftover: Vec<_> = entries
@@ -25,8 +39,10 @@ fn assert_dir_has_no_lock(runtime_dir: &Path) {
 fn spawn_race_has_exactly_one_winner() {
   let runner = TestRunner::start("sr");
 
-  let a = runner.spawn(&["spawn", "same", "--", "sleep", "30"]);
-  let b = runner.spawn(&["spawn", "same", "--", "sleep", "30"]);
+  let mut args = vec!["spawn", "same", "--"];
+  args.extend_from_slice(SLEEP_CMD);
+  let a = runner.spawn(&args);
+  let b = runner.spawn(&args);
   let outs = [a.wait_with_output().unwrap(), b.wait_with_output().unwrap()];
 
   let winners = outs.iter().filter(|o| o.status.success()).count();
@@ -55,7 +71,9 @@ fn start_races_spawn_and_down_without_internal_errors() {
 
   for i in 0..10 {
     let path = format!("x/{}", i);
-    let spawner = runner.spawn(&["spawn", &path, "--", "sleep", "30"]);
+    let mut args = vec!["spawn", &path, "--"];
+    args.extend_from_slice(SLEEP_CMD);
+    let spawner = runner.spawn(&args);
     let starter = runner.spawn(&["start", "x/*"]);
 
     let spawn_out = spawner.wait_with_output().unwrap();
@@ -139,7 +157,8 @@ fn script_task_controls_its_runner() {
   std::fs::write(
     runner.work.path.join("dekit.yaml"),
     format!(
-      "tasks:\n  worker:\n    cmd: [sleep, '30']\n  workflow:\n    script: workflow.js\n    cwd: '{}'\n",
+      "tasks:\n  worker:\n    cmd: {}\n  workflow:\n    script: workflow.js\n    cwd: '{}'\n",
+      sleep_yaml(),
       script_cwd.path.display()
     ),
   )

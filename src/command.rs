@@ -1027,6 +1027,10 @@ mod tests {
     let pc = kernel.context();
     let handle = tokio::spawn(kernel.run());
     let mut config = Config::make_default();
+    config.runner = Some(crate::runner::RunnerSpec {
+      kind: crate::runner::RunnerKind::Project,
+      root: std::path::PathBuf::from("/p"),
+    });
     config.tasks = vec![crate::test_util::config_task(
       "api",
       "{cmd: [api], log: {file: /original.log, mode: truncate}}",

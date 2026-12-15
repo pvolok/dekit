@@ -877,6 +877,10 @@ mod tests {
 
   fn config(tasks: &[(&str, &str)]) -> Arc<Config> {
     let mut config = Config::make_default();
+    config.runner = Some(crate::runner::RunnerSpec {
+      kind: crate::runner::RunnerKind::Project,
+      root: std::path::PathBuf::from("/p"),
+    });
     let tasks = tasks.iter().map(|(path, yaml)| config_task(path, yaml));
     config.tasks = tasks.collect();
     Arc::new(config)
