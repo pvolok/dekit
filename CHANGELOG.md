@@ -1,5 +1,7 @@
 ## Unreleased
 
+## 0.12.0 - 2026-12-15
+
 - Windows: a task's program is found on the task's own PATH, with
   `add_path` and the `PATHEXT` extensions, so `npm` and other `.cmd` and
   `.bat` programs start without `cmd /c`; a path such as `./bin/x.exe`
@@ -29,6 +31,14 @@
   config
 - `dekit reload` keeps what you set on a task and takes the rest from the
   config, with no conflicts to resolve
+- `env` combines key by key with `defaults` (`NAME: null` unsets a
+  variable, `env: null` clears all from `defaults`), and `null` on any
+  task setting clears what `defaults` set
+- Environment variable values are hidden in the console and CLI (`ls`,
+  `reload`, `tasks-diff`, `tasks-dump`) unless asked for (`--env`, or
+  `<Space>` / `e` in the console)
+- `std.env.get(name)` in `!js` config expressions reads the runner's
+  environment
 - The `update` command, as in a hook, takes `changes`, the keys to set
   over what the config says, instead of `spec`, the whole entry
 - Tasks and edits saved by an older version are not read: the first
@@ -44,9 +54,16 @@
   `dekit ls`
 - `tui.on` in the user config runs console actions when a task exits,
   rings the bell, or sends a notification
+- The task dialog scrolls without a collapsible section, and text inputs
+  support `Alt`/`Option` word movement and deletion
 - `dekit runner stop` and `dekit down` now wait through brief stalls
   past two seconds, so the runner can stop its tasks gracefully and
   `dekit down` can save them (#259)
+- RPC: `defaults`, `tasks_diff`, and `tasks_save` methods in place of
+  `write_back`; `update` and `duplicate` take `changes`; `changes`,
+  `base`, `progress`, `run`, and `last` in task-info; `task-start`,
+  `task-ready`, `task-exit`, `task-bell`, `task-notify`, and
+  `task-progress` watch events; `notify` attach event
 
 ## 0.11.0 - 2026-12-03
 
