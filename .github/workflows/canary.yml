@@ -47,15 +47,15 @@ jobs:
             --target "${GITHUB_SHA}"
 
   # An installed dekit must always be able to update to what master holds.
-  # `from` lists the release tags to update from: add the first release
-  # (and keep it) once it exists.
+  # `from` lists the release tags to update from (starting from the first
+  # release on the current snapshot version).
   update-test:
     needs: publish
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
-        from: [canary, v0.10.0]
+        from: [canary, v0.12.0]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
