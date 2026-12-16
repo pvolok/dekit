@@ -150,7 +150,7 @@ async fn client_loop(
         Some(Ok(Msg::Ctl(msg))) => match msg {
           CtlMsg::Response(response) => {
             if let Some(error) = response.error {
-              bail!("attach failed: {error}");
+              return Err(anyhow::Error::new(error).context("attach failed"));
             }
           }
           CtlMsg::Bye(bye) => {

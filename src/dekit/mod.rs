@@ -1,7 +1,9 @@
 pub mod attach;
+pub mod completions;
 pub mod logs;
 pub mod logs_client;
 pub mod main;
+pub mod output;
 pub(crate) mod rpc_client;
 pub mod server;
 mod update;

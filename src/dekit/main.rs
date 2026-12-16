@@ -5,7 +5,6 @@ use anyhow::anyhow;
 use clap::{Arg, Command as ClapCommand};
 use rquickjs::CatchResultExt;
 use tokio::time::{Instant, sleep};
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
   attach_client::{AttachEnd, client_main},
@@ -17,7 +16,12 @@ use crate::{
     link::{Link, socket_connector},
   },
   dekit::{
+    completions::{self, Shell},
     logs_client::{LogsArgs, cli_logs},
+    output::{
+      Cell, CliError, ColorMode, KvList, Output, StreamStyle, Table,
+      did_you_mean_hint, suggest_closest,
+    },
     rpc_client::{RpcConn, rpc_request},
     server::run_server,
     wait_client::{cli_wait, timeout_ms},
@@ -29,7 +33,9 @@ use crate::{
   },
   protocol::{
     ActResult, RpcRequest, RpcState, RpcWhy, ScreenResult, TaskListResult,
-    WaitFor, rpc::UpgradeResult,
+    WaitFor,
+    ctl::{RpcError, codes},
+    rpc::UpgradeResult,
   },
   reload::{ChangeKind, ReloadResult},
   runner::{
@@ -38,7 +44,7 @@ use crate::{
     socket::connect_client_socket,
   },
   spec::{HIDDEN_VALUE, hide_env},
-  target::{Runner, Target, parse_runner},
+  target::{Runner, Selector, Target, parse_runner},
   tasks_diff::TasksDiff,
   tasks_dump::TasksDump,
 };
@@ -76,88 +82,122 @@ pub(crate) fn human_state_bare(s: &RpcState) -> String {
 /// `nouns` name one of what the verb acts on, and several.
 fn print_acted(
   result: serde_json::Value,
-  json: bool,
+  out: &Output,
   verb: &str,
   nouns: (&str, &str),
   zero: &str,
-) -> anyhow::Result<()> {
-  if json {
-    println!("{}", serde_json::to_string(&result)?);
-    return Ok(());
+) -> anyhow::Result<usize> {
+  if out.json {
+    out.emit_json(&result)?;
+    let acted: ActResult = serde_json::from_value(result)?;
+    return Ok(acted.matched);
   }
   let acted: ActResult = serde_json::from_value(result)?;
   match acted.matched {
-    0 => println!("{}", zero),
-    1 => println!("{} 1 {}.", verb, nouns.0),
-    n => println!("{} {} {}.", verb, n, nouns.1),
+    0 => out.writeln_stdout(&out.stdout.dim(zero))?,
+    1 => out.writeln_stdout(&format!(
+      "{} 1 {}.",
+      out.stdout.green(verb),
+      nouns.0
+    ))?,
+    n => out.writeln_stdout(&format!(
+      "{} {n} {}.",
+      out.stdout.green(verb),
+      nouns.1
+    ))?,
   }
-  Ok(())
+  Ok(acted.matched)
 }
 
 const TASKS: (&str, &str) = ("task", "tasks");
 
-fn format_task_line(t: &crate::protocol::RpcTaskInfo) -> String {
-  match t.progress {
-    Some(p) => format!(
-      "{}\t{}\t{}%",
-      t.path,
-      human_state(&t.state),
-      p.value.unwrap_or(0).min(100)
-    ),
-    None => format!("{}\t{}", t.path, human_state(&t.state)),
+/// Formats the task list as aligned columns, coloring states when enabled.
+fn format_task_list(
+  tasks: &[crate::protocol::RpcTaskInfo],
+  style: &StreamStyle,
+) -> String {
+  let mut table = Table::new();
+  for t in tasks {
+    let state_plain = human_state(&t.state);
+    let state_styled = style.task_state(&t.state, &state_plain);
+    let mut row = vec![
+      Cell::plain(&t.path),
+      Cell::styled(state_plain, state_styled),
+    ];
+    if let Some(p) = &t.progress {
+      let pct = format!("{}%", p.value.unwrap_or(0).min(100));
+      row.push(Cell::styled(&pct, style.cyan(&pct)));
+    }
+    table.row(row);
   }
+  table.render()
 }
 
 fn print_task_list(
   result: serde_json::Value,
-  json: bool,
+  out: &Output,
 ) -> anyhow::Result<()> {
   let list: TaskListResult = serde_json::from_value(result)?;
-  if json {
-    println!("{}", serde_json::to_string(&list)?);
+  if out.json {
+    out.emit_json(&list)?;
   } else if list.tasks.is_empty() {
-    println!("No tasks.");
+    out.writeln_stdout(&out.stdout.dim("No tasks."))?;
   } else {
-    for t in &list.tasks {
-      println!("{}", format_task_line(t));
-    }
+    out.writeln_stdout(&format_task_list(&list.tasks, &out.stdout))?;
   }
   Ok(())
 }
 
-fn print_why(result: serde_json::Value, json: bool) -> anyhow::Result<()> {
+fn print_why(result: serde_json::Value, out: &Output) -> anyhow::Result<()> {
   let why: RpcWhy = serde_json::from_value(result)?;
-  if json {
-    println!("{}", serde_json::to_string(&why)?);
+  if out.json {
+    out.emit_json(&why)?;
     return Ok(());
   }
-  println!("{}: {}", why.path, human_state(&why.state));
-  println!("  wanted: {}", why.state.wanted);
+  let style = &out.stdout;
+  let state_plain = human_state(&why.state);
+  let state_styled = style.task_state(&why.state, &state_plain);
+  out.writeln_stdout(&format!(
+    "{}: {}",
+    style.bold(&why.path),
+    state_styled
+  ))?;
+
+  let mut kv = KvList::new().indent(2);
+  kv.push("wanted", why.state.wanted.to_string());
   // Wanted and not supported: a dep holds it back, as an ended run is
   // supported. Not live, the dep won't get ready by itself.
   if why.state.wanted && !why.supported {
     if why.state.live {
-      println!("  waiting: a dependency is not ready yet");
+      kv.push("waiting", style.yellow("a dependency is not ready yet"));
     } else {
-      println!("  blocked: a dependency won't get ready by itself");
+      kv.push(
+        "blocked",
+        style.red("a dependency won't get ready by itself"),
+      );
     }
   }
   if why.vetoed {
-    println!("  vetoed: yes (start it to clear)");
+    kv.push("vetoed", style.red("yes (start it to clear)"));
   }
-  println!("  pinned: {}", why.pinned);
-  if why.saved_pin {
-    println!("  started at the last `dekit down`; `dekit up` starts it again");
-  }
+  kv.push("pinned", why.pinned.to_string());
   if !why.required_by.is_empty() {
-    println!("  required by: {}", why.required_by.join(", "));
+    kv.push("required by", why.required_by.join(", "));
   }
   if why.attempts > 0 {
-    println!("  restart attempts: {}", why.attempts);
+    kv.push("restart attempts", style.yellow(&why.attempts.to_string()));
+  }
+  out.writeln_stdout(&kv.render(style))?;
+
+  if why.saved_pin {
+    out.writeln_stdout(&format!(
+      "  {}",
+      style.dim("started at the last `dekit down`; `dekit up` starts it again")
+    ))?;
   }
   if !why.deps.is_empty() {
-    println!("  deps:");
-    let pad = why.deps.iter().map(|d| d.path.width()).max().unwrap_or(0) + 2;
+    out.writeln_stdout(&format!("  {}", style.dim("deps:")))?;
+    let mut table = Table::new().indent(4);
     for dep in &why.deps {
       let mut notes = Vec::new();
       if !dep.state.wanted {
@@ -166,21 +206,120 @@ fn print_why(result: serde_json::Value, json: bool) -> anyhow::Result<()> {
       if !dep.satisfied {
         notes.push("not satisfied");
       }
-      let notes = if notes.is_empty() {
-        String::new()
-      } else {
-        format!(" ({})", notes.join(", "))
-      };
-      println!(
-        "    {}{}{}{}",
-        dep.path,
-        " ".repeat(pad - dep.path.width()),
-        human_state(&dep.state),
-        notes
-      );
+      let dep_state_plain = human_state(&dep.state);
+      let dep_state_styled = style.task_state(&dep.state, &dep_state_plain);
+      let mut row = vec![
+        Cell::plain(&dep.path),
+        Cell::styled(dep_state_plain, dep_state_styled),
+      ];
+      if !notes.is_empty() {
+        let note = format!("({})", notes.join(", "));
+        row.push(Cell::styled(&note, style.dim(&note)));
+      }
+      table.row(row);
     }
+    out.writeln_stdout(&table.render())?;
   }
   Ok(())
+}
+
+/// Close task paths or `+tags` for a target that matched nothing, written
+/// as the user would type them: with the target's runner and space, so a
+/// suggestion acts where the typed target would have. Asks a running
+/// runner, with a tight timeout; never starts one.
+async fn target_suggestions(
+  runner: &RunnerSpec,
+  typed: &Target,
+) -> Vec<String> {
+  let Target::Select {
+    runner: qualifier,
+    space,
+    selector,
+  } = typed
+  else {
+    return Vec::new();
+  };
+  if let Selector::Glob(pat) = selector
+    && pat.contains(['*', '?', '['])
+  {
+    return Vec::new();
+  }
+  let in_place = |selector: Selector| Target::Select {
+    runner: qualifier.clone(),
+    space: space.clone(),
+    selector,
+  };
+
+  // Only the tasks in the target's space are what it could have meant.
+  let all = in_place(Selector::Glob("**".to_string())).without_runner();
+  let fut = rpc_request(runner, RpcRequest::Ls { target: Some(all) }, false);
+  let Ok(Ok(value)) =
+    tokio::time::timeout(Duration::from_millis(200), fut).await
+  else {
+    return Vec::new();
+  };
+  let Ok(list) = serde_json::from_value::<TaskListResult>(value) else {
+    return Vec::new();
+  };
+
+  let closest = |needle: &str, known: Vec<String>| -> Vec<String> {
+    let refs: Vec<&str> = known.iter().map(String::as_str).collect();
+    suggest_closest(needle, refs, 3)
+      .into_iter()
+      .map(String::from)
+      .collect()
+  };
+  let found: Vec<Selector> = match selector {
+    Selector::Tag(tag) => {
+      let tags = completions::collect_tags(&list).into_iter().collect();
+      closest(tag, tags).into_iter().map(Selector::Tag).collect()
+    }
+    Selector::Glob(path) => {
+      let paths = list
+        .tasks
+        .into_iter()
+        .filter_map(|t| t.path.parse::<Target>().ok()?.key().ok())
+        .map(|key| key.path.to_string())
+        .collect();
+      closest(path, paths)
+        .into_iter()
+        .map(Selector::Glob)
+        .collect()
+    }
+  };
+  found
+    .into_iter()
+    .map(|selector| in_place(selector).to_string())
+    .collect()
+}
+
+/// Enriches a `no_match` RPC error with a `did you mean` hint when close
+/// task paths or tags exist on the runner. `typed` is the target as the
+/// user wrote it, runner qualifier included.
+async fn enrich_target_error(
+  runner: &RunnerSpec,
+  typed: &Target,
+  err: anyhow::Error,
+) -> anyhow::Error {
+  let is_no_match = err
+    .downcast_ref::<RpcError>()
+    .is_some_and(|e| e.code == codes::NO_MATCH);
+  if !is_no_match {
+    return err;
+  }
+  let suggestions = target_suggestions(runner, typed).await;
+  let refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
+  if let Some(hint) = did_you_mean_hint(&refs) {
+    let code = err
+      .downcast_ref::<RpcError>()
+      .map(|e| e.code.clone())
+      .unwrap_or_else(|| codes::NO_MATCH.to_string());
+    return CliError::new(format!("{err:#}"))
+      .with_code(code)
+      .with_hint(hint)
+      .into();
+  }
+  err
 }
 
 /// `--chdir` explicitly selects a project root. Processes spawned by a
@@ -427,7 +566,7 @@ async fn switch_runner(
 /// Switches every running runner that runs an older version of this
 /// binary, which is what an update leaves behind. Runners on another
 /// binary follow their own kernel.
-async fn upgrade_all(json: bool) -> anyhow::Result<()> {
+async fn upgrade_all(out: &Output) -> anyhow::Result<()> {
   let exe = dunce::canonicalize(std::env::current_exe()?)?;
   let version = env!("CARGO_PKG_VERSION");
   let mut results = Vec::new();
@@ -473,9 +612,16 @@ async fn upgrade_all(json: bool) -> anyhow::Result<()> {
     };
     if error.is_some() {
       failed = true;
-      eprintln!("{note}");
-    } else if !json {
-      println!("{note}");
+      if !out.json {
+        out.error(&note);
+      }
+    } else if !out.json {
+      let styled = match result {
+        "upgraded" => out.stdout.green(&note),
+        "restart_needed" => out.stdout.yellow(&note),
+        _ => out.stdout.dim(&note),
+      };
+      out.writeln_stdout(&styled)?;
     }
     results.push(serde_json::json!({
       "kind": record.kind,
@@ -485,10 +631,10 @@ async fn upgrade_all(json: bool) -> anyhow::Result<()> {
       "error": error,
     }));
   }
-  if json {
-    println!("{}", serde_json::to_string(&results)?);
+  if out.json {
+    out.emit_json(&results)?;
   } else if results.is_empty() {
-    println!("No runners are running.");
+    out.writeln_stdout(&out.stdout.dim("No runners are running."))?;
   }
   if failed {
     anyhow::bail!("could not upgrade every runner");
@@ -518,10 +664,23 @@ fn upgrade_hint(
   None
 }
 
-async fn start_runner(runner: &RunnerSpec) -> anyhow::Result<()> {
+async fn start_runner(runner: &RunnerSpec, out: &Output) -> anyhow::Result<()> {
   match lockfile::get_runner_state(runner)? {
     lockfile::RunnerState::Ready(record) => {
-      println!("Runner already running (pid={}).", record.owner.pid);
+      if out.json {
+        out.emit_json(&serde_json::json!({
+          "started": false,
+          "already_running": true,
+          "pid": record.owner.pid,
+          "root": runner.root,
+          "warnings": record.warnings,
+        }))?;
+      } else {
+        out.writeln_stdout(&format!(
+          "Runner already running (pid={}).",
+          record.owner.pid
+        ))?;
+      }
       return Ok(());
     }
     lockfile::RunnerState::Absent
@@ -531,20 +690,42 @@ async fn start_runner(runner: &RunnerSpec) -> anyhow::Result<()> {
   };
   let connection = connect_client_socket(runner, true).await?;
   drop(connection);
-  println!("Runner started for {}.", runner.root.display());
-  match lockfile::get_runner_state(runner)? {
-    lockfile::RunnerState::Ready(record) => print_warnings(&record.warnings),
+  let record = match lockfile::get_runner_state(runner)? {
+    lockfile::RunnerState::Ready(record) => Some(record),
     lockfile::RunnerState::Absent
     | lockfile::RunnerState::Starting
     | lockfile::RunnerState::Stale(_)
-    | lockfile::RunnerState::Failed(_) => {}
+    | lockfile::RunnerState::Failed(_) => None,
+  };
+  if out.json {
+    out.emit_json(&serde_json::json!({
+      "started": true,
+      "already_running": false,
+      "pid": record.as_ref().map(|r| r.owner.pid),
+      "root": runner.root,
+      "warnings": record.as_ref().map(|r| &r.warnings).cloned().unwrap_or_default(),
+    }))?;
+  } else {
+    out.writeln_stdout(&format!(
+      "{} for {}.",
+      out.stdout.green("Runner started"),
+      runner.root.display()
+    ))?;
+    if let Some(record) = record {
+      print_warnings_with(&record.warnings, out);
+    }
   }
   Ok(())
 }
 
 pub fn print_warnings(warnings: &[String]) {
+  let out = Output::detect_from_env();
+  print_warnings_with(warnings, &out);
+}
+
+fn print_warnings_with(warnings: &[String], out: &Output) {
   for warning in warnings {
-    eprintln!("Warning: {warning}");
+    out.warning(warning);
   }
 }
 
@@ -573,23 +754,27 @@ fn hide_task_env(list: &mut serde_json::Value) {
 }
 
 /// A reload's plan, one line for each change.
-fn print_reload(result: &ReloadResult) {
+fn print_reload(result: &ReloadResult, out: &Output) -> anyhow::Result<()> {
   let ReloadResult {
     plan,
     applied,
     errors,
   } = result;
+  let style = &out.stdout;
+  let sym = style.symbols();
   let taken = |apply: bool, failed: bool| match (failed, apply, applied) {
-    (true, _, _) => "failed",
-    (false, true, true) => "taken",
-    (false, true, false) => "to take",
-    (false, false, _) => "kept as is",
+    (true, _, _) => ("failed", style.red("[failed]")),
+    (false, true, true) => ("taken", style.green("[taken]")),
+    (false, true, false) => ("to take", style.yellow("[to take]")),
+    (false, false, _) => ("kept as is", style.dim("[kept as is]")),
   };
   if plan.len() == 0 {
-    println!("Nothing new in the config.");
+    out.writeln_stdout(&style.dim("Nothing new in the config."))?;
   }
   for change in &plan.changes {
-    let mut line = format!("  {} {}", change.kind.mark(), change.path);
+    let mark_plain = change.kind.mark().to_string();
+    let mark = style.change_mark(&mark_plain);
+    let mut line = format!("  {mark} {}", style.bold(&change.path));
     if !change.fields.is_empty() {
       let field = |field: &crate::reload::Field| match field.kept {
         true => format!("{} (yours stays)", field.key),
@@ -604,22 +789,29 @@ fn print_reload(result: &ReloadResult) {
       (None, _) => None,
     };
     if let Some(note) = note {
-      line.push_str(&format!("  ({note})"));
+      line.push_str(&format!("  {}", style.dim(&format!("({note})"))));
     }
-    println!("{line}  [{}]", taken(change.apply, change.failed));
+    let (_, badge) = taken(change.apply, change.failed);
+    out.writeln_stdout(&format!("{line}  {badge}"))?;
   }
   if let Some(order) = &plan.order {
-    let taken = taken(order.apply, false);
-    println!("  ↕ the config reordered its tasks  [{taken}]");
+    let (_, badge) = taken(order.apply, false);
+    out.writeln_stdout(&format!(
+      "  {} the config reordered its tasks  {badge}",
+      style.change_mark(sym.reorder)
+    ))?;
   }
   for error in errors {
-    eprintln!("Error: {error}");
+    out.error(error);
   }
   let to_take = plan.changes.iter().any(|change| change.apply)
     || plan.order.as_ref().is_some_and(|order| order.apply);
   if !applied && to_take {
-    println!("`dekit reload --yes` takes these; the console picks one by one.");
+    out.writeln_stdout(
+      "`dekit reload --yes` takes these; the console picks one by one.",
+    )?;
   }
+  Ok(())
 }
 
 /// A `Command::Add` from `spawn`/`run` arguments.
@@ -733,7 +925,7 @@ async fn wait_after(
   runner: &RunnerSpec,
   command: Command,
   timeout: Option<&String>,
-  json: bool,
+  out: &Output,
 ) -> anyhow::Result<i32> {
   let start_runner = command.starts_runner();
   let request = RpcRequest::Wait {
@@ -742,7 +934,7 @@ async fn wait_after(
     wait_for: None,
     timeout_ms: timeout_ms(timeout.map(String::as_str))?,
   };
-  cli_wait(runner, request, start_runner, json).await
+  cli_wait(runner, request, start_runner, out).await
 }
 
 /// Ends the process with a wait's status; 0 returns to finish normally.
@@ -778,16 +970,24 @@ fn resolve_target(
   Ok((runner, target.without_runner()))
 }
 
-/// `resolve_target` for each of the `target` args, which must all be on
-/// one runner; none is the discovered runner.
+/// The `target` args, as typed.
+fn arg_targets(sub_m: &clap::ArgMatches) -> anyhow::Result<Vec<Target>> {
+  let args = sub_m.get_many::<String>("target").into_iter().flatten();
+  args
+    .map(|arg| arg.parse::<Target>().map_err(Into::into))
+    .collect()
+}
+
+/// `resolve_target` for each target, which must all be on one runner;
+/// none is the discovered runner.
 fn resolve_targets(
   matches: &clap::ArgMatches,
-  sub_m: &clap::ArgMatches,
+  typed: Vec<Target>,
 ) -> anyhow::Result<(RunnerSpec, Vec<Target>)> {
   let mut runner = None;
   let mut targets = Vec::new();
-  for arg in sub_m.get_many::<String>("target").into_iter().flatten() {
-    let (on, target) = resolve_target(matches, arg.parse()?)?;
+  for typed in typed {
+    let (on, target) = resolve_target(matches, typed)?;
     match &runner {
       Some(first) if *first != on => {
         anyhow::bail!("the targets are on different runners")
@@ -803,7 +1003,7 @@ fn resolve_targets(
   Ok((runner, targets))
 }
 
-fn runner_from_ref(runner: &Runner) -> anyhow::Result<RunnerSpec> {
+pub(super) fn runner_from_ref(runner: &Runner) -> anyhow::Result<RunnerSpec> {
   match runner {
     Runner::Name(name) => match RunnerKind::from_name(name) {
       Some(RunnerKind::Project) => {
@@ -832,9 +1032,12 @@ fn runner_from_ref(runner: &Runner) -> anyhow::Result<RunnerSpec> {
 }
 
 /// `dekit project`: the user config's `projects:` list.
-fn project_command(sub_m: &clap::ArgMatches, json: bool) -> anyhow::Result<()> {
+fn project_command(
+  sub_m: &clap::ArgMatches,
+  out: &Output,
+) -> anyhow::Result<()> {
   let Some(("list", _)) = sub_m.subcommand() else {
-    anyhow::bail!("expected a subcommand after `dekit project` (list)");
+    unreachable!("clap enforces a project subcommand");
   };
   let listed = crate::runner::projects::read()?;
   let running: Vec<PathBuf> = lockfile::list_runners()?
@@ -842,7 +1045,7 @@ fn project_command(sub_m: &clap::ArgMatches, json: bool) -> anyhow::Result<()> {
     .filter(|info| info.is_running && info.contents.kind == RunnerKind::Project)
     .map(|info| PathBuf::from(info.contents.root))
     .collect();
-  if json {
+  if out.json {
     let list: Vec<_> = listed
       .projects
       .iter()
@@ -855,41 +1058,37 @@ fn project_command(sub_m: &clap::ArgMatches, json: bool) -> anyhow::Result<()> {
         })
       })
       .collect();
-    println!(
-      "{}",
-      serde_json::json!({ "projects": list, "warnings": listed.warnings })
+    return out.emit_json(
+      &serde_json::json!({ "projects": list, "warnings": listed.warnings }),
     );
-    return Ok(());
   }
   if listed.projects.is_empty() {
-    println!(
-      "No projects are listed. Add roots, or '~/dev/*' for every dir in ~/dev, to `projects:` in the user config."
-    );
+    out.writeln_stdout(&out.stdout.dim(
+      "No projects are listed. Add roots, or '~/dev/*' for every dir in ~/dev, to `projects:` in the user config.",
+    ))?;
+  } else {
+    let style = &out.stdout;
+    let mut table = Table::new();
+    for project in &listed.projects {
+      let state = if running.contains(&project.root) {
+        "running"
+      } else {
+        "stopped"
+      };
+      let mut row = vec![
+        Cell::styled(&project.name, style.bold(&project.name)),
+        Cell::styled(state, style.runner_state(state)),
+        Cell::plain(listed.tilde(&project.root)),
+      ];
+      if let Some(from) = &project.from {
+        let note = format!("(from {from})");
+        row.push(Cell::styled(&note, style.dim(&note)));
+      }
+      table.row(row);
+    }
+    out.writeln_stdout(&table.render())?;
   }
-  let name_w = (listed.projects.iter())
-    .map(|project| project.name.width())
-    .max()
-    .unwrap_or(0);
-  for project in &listed.projects {
-    let state = if running.contains(&project.root) {
-      "running"
-    } else {
-      "stopped"
-    };
-    let from = (project.from.as_ref())
-      .map(|from| format!("  (from {from})"))
-      .unwrap_or_default();
-    let pad = name_w - project.name.width();
-    println!(
-      "{}{}  {state:7}  {}{from}",
-      project.name,
-      " ".repeat(pad),
-      listed.tilde(&project.root),
-    );
-  }
-  for warning in &listed.warnings {
-    eprintln!("warning: {warning}");
-  }
+  print_warnings_with(&listed.warnings, out);
   Ok(())
 }
 
@@ -986,6 +1185,8 @@ pub fn cli() -> ClapCommand {
   };
   let runner_command = ClapCommand::new("runner")
     .about("Manage independent runners")
+    .subcommand_required(true)
+    .arg_required_else_help(true)
     .subcommands([
       ClapCommand::new("run")
         .about("Run a runner in the foreground")
@@ -1212,10 +1413,14 @@ pub fn cli() -> ClapCommand {
       runner_command,
       ClapCommand::new("project")
         .about("List your projects, from the user config")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
         .subcommands([ClapCommand::new("list")
           .about("List the known projects, running or not")]),
       ClapCommand::new("kernel")
         .about("Inspect kernel selection and manage the user default")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
         .subcommands([
           ClapCommand::new("status")
             .about("Show the selected and user-default kernels"),
@@ -1245,6 +1450,14 @@ pub fn cli() -> ClapCommand {
         .arg(Arg::new("topic").num_args(0..).help(
           "A command (up, runner stop), a page (config, targets), or a tag",
         )),
+      ClapCommand::new("completions")
+        .about("Print shell completion script for bash, zsh, fish, or powershell")
+        .arg(
+          Arg::new("shell")
+            .required(true)
+            .value_parser(["bash", "zsh", "fish", "powershell", "pwsh"])
+            .help("Target shell: bash, zsh, fish, or powershell"),
+        ),
     ])
     .arg(
       Arg::new("chdir")
@@ -1263,6 +1476,15 @@ pub fn cli() -> ClapCommand {
         .help("Emit machine-readable JSON instead of text"),
     )
     .arg(
+      Arg::new("color")
+        .long("color")
+        .global(true)
+        .value_name("when")
+        .value_parser(["auto", "always", "never"])
+        .default_value("auto")
+        .help("When to color output: auto, always, or never"),
+    )
+    .arg(
       Arg::new("files")
         .action(clap::ArgAction::Append)
         .trailing_var_arg(true)
@@ -1274,7 +1496,51 @@ pub fn cli() -> ClapCommand {
     )
 }
 
-pub async fn dekit_main() -> anyhow::Result<()> {
+/// Adds `--help` footers pointing to `dekit help <cmd>` and applies color
+/// preference before parsing CLI arguments.
+fn cli_for_run(color: ColorMode) -> ClapCommand {
+  fn annotate(cmd: ClapCommand, prefix: &str) -> ClapCommand {
+    let mut cmd = if !prefix.is_empty() && !cmd.is_hide_set() {
+      cmd.after_help(format!(
+        "Run `dekit help {prefix}` for full documentation and examples."
+      ))
+    } else {
+      cmd
+    };
+    let names: Vec<String> = cmd
+      .get_subcommands()
+      .map(|sub| sub.get_name().to_string())
+      .collect();
+    for name in names {
+      if name == "mprocs" {
+        continue;
+      }
+      let next = if prefix.is_empty() {
+        name.clone()
+      } else {
+        format!("{prefix} {name}")
+      };
+      cmd = cmd.mut_subcommand(&name, |sub| annotate(sub, &next));
+    }
+    cmd
+  }
+  annotate(cli(), "").color(color.to_clap())
+}
+
+/// Runs the dekit CLI and returns its exit code. An error is reported
+/// with the output settings the command ran with: what clap parsed, not
+/// another reading of argv, where a script's or mprocs' own args may
+/// look like dekit flags.
+pub async fn dekit_main() -> i32 {
+  // Text until the command line is parsed.
+  let mut out = Output::new(ColorMode::Auto, false);
+  match run(&mut out).await {
+    Ok(()) => 0,
+    Err(err) => out.report_error(&err),
+  }
+}
+
+async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
   // Started through an `mprocs` link: the same as `dekit mprocs`.
   let mut args = std::env::args_os();
   let name = args.next().map(PathBuf::from);
@@ -1288,8 +1554,25 @@ pub async fn dekit_main() -> anyhow::Result<()> {
     return crate::mprocs::mprocs::run_app(argv).await;
   }
 
-  let matches = cli().get_matches();
+  // Dynamic shell completion hook: bypass clap so `--help`, `-C`, `--json`,
+  // etc. in the user's partial command line are inspected verbatim.
+  let raw_args: Vec<String> =
+    args.map(|a| a.to_string_lossy().into_owned()).collect();
+  if raw_args.first().map(String::as_str) == Some("__complete") {
+    completions::run_dynamic(&raw_args[1..]).await;
+    return Ok(());
+  }
+
+  // Clap prints its own parse errors; only their color comes from argv.
+  let pre_out = Output::detect_from_args(&raw_args);
+  let matches = cli_for_run(pre_out.color_mode).get_matches();
   let json = matches.get_flag("json");
+  let color_mode = matches
+    .get_one::<String>("color")
+    .and_then(|v| ColorMode::parse(v))
+    .unwrap_or(ColorMode::Auto);
+  *out_slot = Output::new(color_mode, json);
+  let out = &*out_slot;
 
   if let Some(("mprocs", sub_m)) = matches.subcommand() {
     let args: Vec<String> = sub_m
@@ -1305,9 +1588,11 @@ pub async fn dekit_main() -> anyhow::Result<()> {
     Some(("attach", sub_m)) => {
       let start = !sub_m.get_flag("no-start");
       match arg_target(sub_m)? {
-        Some(target) => {
-          let (runner, target) = resolve_target(&matches, target)?;
-          attach(runner, target, start).await?;
+        Some(typed) => {
+          let (runner, target) = resolve_target(&matches, typed.clone())?;
+          if let Err(err) = attach(runner.clone(), target, start).await {
+            return Err(enrich_target_error(&runner, &typed, err).await);
+          }
         }
         None => console(resolve_runner(&matches)?, start).await?,
       }
@@ -1319,10 +1604,14 @@ pub async fn dekit_main() -> anyhow::Result<()> {
       let command = add_command(sub_m, target)?;
       let result =
         rpc_request(&runner, RpcRequest::Command(command), true).await?;
-      if json {
-        println!("{}", serde_json::to_string(&result)?);
+      if out.json {
+        out.emit_json(&result)?;
       } else {
-        println!("Spawned {}.", name);
+        out.writeln_stdout(&format!(
+          "{} {}.",
+          out.stdout.green("Spawned"),
+          out.stdout.bold(&name)
+        ))?;
       }
     }
     Some(("run", sub_m)) => {
@@ -1338,9 +1627,9 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           std::process::exit(run_exit_code(state.as_ref()));
         }
         AttachEnd::Detached => {
-          eprintln!(
+          out.writeln_stderr(&format!(
             "Detached; {target} keeps running (remove with `dekit rm {target}`)."
-          );
+          ));
         }
       }
     }
@@ -1359,14 +1648,14 @@ pub async fn dekit_main() -> anyhow::Result<()> {
       if !sub_m.get_flag("env") {
         hide_task_env(&mut result);
       }
-      print_task_list(result, json)?;
+      print_task_list(result, out)?;
     }
     Some((
       verb @ ("start" | "stop" | "kill" | "veto" | "restart" | "rm"),
       sub_m,
     )) => {
-      let target = arg_target(sub_m)?.expect("clap requires target");
-      let (runner, target) = resolve_target(&matches, target)?;
+      let typed = arg_target(sub_m)?.expect("clap requires target");
+      let (runner, target) = resolve_target(&matches, typed.clone())?;
       let (command, done) = match verb {
         "start" => (Command::Start { target }, "Started"),
         "stop" => (Command::Stop { target }, "Stopped"),
@@ -1382,17 +1671,31 @@ pub async fn dekit_main() -> anyhow::Result<()> {
       };
       if verb != "rm" && sub_m.get_flag("wait") {
         let timeout = sub_m.get_one::<String>("wait-timeout");
-        exit_with(wait_after(&runner, command, timeout, json).await?);
+        let code = match wait_after(&runner, command, timeout, out).await {
+          Ok(code) => code,
+          Err(err) => {
+            return Err(enrich_target_error(&runner, &typed, err).await);
+          }
+        };
+        exit_with(code);
       } else {
         let spawn = command.starts_runner();
         let result =
           rpc_request(&runner, RpcRequest::Command(command), spawn).await?;
-        print_acted(result, json, done, nouns, zero)?;
+        let matched = print_acted(result, out, done, nouns, zero)?;
+        if matched == 0 && !out.json {
+          let suggestions = target_suggestions(&runner, &typed).await;
+          let refs: Vec<&str> =
+            suggestions.iter().map(String::as_str).collect();
+          if let Some(hint) = did_you_mean_hint(&refs) {
+            out.hint(&hint);
+          }
+        }
       }
     }
     Some(("wait", sub_m)) => {
-      let target = arg_target(sub_m)?.expect("clap requires target");
-      let (runner, target) = resolve_target(&matches, target)?;
+      let typed = arg_target(sub_m)?.expect("clap requires target");
+      let (runner, target) = resolve_target(&matches, typed.clone())?;
       let wait_for = match sub_m.get_one::<String>("for").map(String::as_str) {
         Some("exit") => WaitFor::Exit,
         _ => WaitFor::Ready,
@@ -1405,31 +1708,61 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           sub_m.get_one::<String>("timeout").map(String::as_str),
         )?,
       };
-      exit_with(cli_wait(&runner, request, false, json).await?);
+      let code = match cli_wait(&runner, request, false, out).await {
+        Ok(code) => code,
+        Err(err) => {
+          return Err(enrich_target_error(&runner, &typed, err).await);
+        }
+      };
+      exit_with(code);
     }
     Some(("why", sub_m)) => {
-      let target = arg_target(sub_m)?.expect("clap requires target");
-      let (runner, target) = resolve_target(&matches, target)?;
+      let typed = arg_target(sub_m)?.expect("clap requires target");
+      let (runner, target) = resolve_target(&matches, typed.clone())?;
       let result =
-        rpc_request(&runner, RpcRequest::Why { target }, false).await?;
-      print_why(result, json)?;
+        match rpc_request(&runner, RpcRequest::Why { target }, false).await {
+          Ok(result) => result,
+          Err(err) => {
+            return Err(enrich_target_error(&runner, &typed, err).await);
+          }
+        };
+      print_why(result, out)?;
     }
     Some(("screen", sub_m)) => {
-      let target = arg_target(sub_m)?.expect("clap requires target");
-      let (runner, target) = resolve_target(&matches, target)?;
-      let result =
-        rpc_request(&runner, RpcRequest::Screen { target }, false).await?;
+      let typed = arg_target(sub_m)?.expect("clap requires target");
+      let (runner, target) = resolve_target(&matches, typed.clone())?;
+      let result = match rpc_request(
+        &runner,
+        RpcRequest::Screen { target },
+        false,
+      )
+      .await
+      {
+        Ok(result) => result,
+        Err(err) => {
+          return Err(enrich_target_error(&runner, &typed, err).await);
+        }
+      };
       let screen: ScreenResult = serde_json::from_value(result)?;
-      if json {
-        println!("{}", serde_json::to_string(&screen)?);
-      } else {
-        print!("{}", screen.screen);
+      if out.json {
+        out.emit_json(&screen)?;
+      } else if out.stdout.color {
+        out.write_stdout(&screen.screen)?;
         // Reset terminal attributes after printing
-        println!("{}", crate::term::vt::emit::SGR_RESET);
+        out.writeln_stdout(crate::term::vt::emit::SGR_RESET)?;
+      } else {
+        // The task's colors follow `--color` too; a blank kept for its
+        // background is only a trailing space without it.
+        let text = crate::term::ansi::plain_text(&screen.screen);
+        for line in text.split('\n') {
+          out.writeln_stdout(line.trim_end())?;
+        }
       }
     }
     Some(("logs", sub_m)) => {
-      let (runner, targets) = resolve_targets(&matches, sub_m)?;
+      let typed = arg_targets(sub_m)?;
+      let single_typed = (typed.len() == 1).then(|| typed[0].clone());
+      let (runner, targets) = resolve_targets(&matches, typed)?;
       let lines = match sub_m.get_one::<String>("lines").map(String::as_str) {
         Some("all") | None => None,
         Some(count) => Some(count.parse().map_err(|_| {
@@ -1447,18 +1780,24 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         since_ms,
         prefix: !sub_m.get_flag("no-prefix"),
         json,
+        color: out.stdout.color,
       };
-      cli_logs(&runner, args).await?;
+      if let Err(err) = cli_logs(&runner, args).await {
+        if let Some(typed) = single_typed {
+          return Err(enrich_target_error(&runner, &typed, err).await);
+        }
+        return Err(err);
+      }
     }
     Some(("up", sub_m)) => {
       let runner = arg_runner(&matches, sub_m)?;
       if sub_m.get_flag("wait") {
         let timeout = sub_m.get_one::<String>("wait-timeout");
-        exit_with(wait_after(&runner, Command::Up, timeout, json).await?);
+        exit_with(wait_after(&runner, Command::Up, timeout, out).await?);
       } else {
         let result =
           rpc_request(&runner, RpcRequest::Command(Command::Up), true).await?;
-        print_acted(result, json, "Started", TASKS, "Nothing to start.")?;
+        print_acted(result, out, "Started", TASKS, "Nothing to start.")?;
       }
     }
     Some(("reload", sub_m)) => {
@@ -1475,10 +1814,10 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           hide_env(&field.key, &mut field.config);
         }
       }
-      if json {
-        println!("{}", serde_json::to_string(&result)?);
+      if out.json {
+        out.emit_json(&result)?;
       } else {
-        print_reload(&result);
+        print_reload(&result, out)?;
       }
     }
     Some(("tasks-diff", sub_m)) => {
@@ -1492,48 +1831,58 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         true => diff,
         false => diff.hidden(),
       };
-      if json {
-        println!("{}", serde_json::to_string(&diff)?);
+      if out.json {
+        out.emit_json(&diff)?;
       } else if agent {
-        print!("{}", diff.for_agent());
+        out.write_stdout(&diff.for_agent())?;
       } else if diff.tasks.is_empty() {
-        println!("{}", TasksDiff::NOTHING);
+        out.writeln_stdout(&out.stdout.dim(TasksDiff::NOTHING))?;
       } else {
-        print!("{}", diff.text());
+        out.write_stdout(&diff.render(&out.stdout))?;
       }
     }
     Some(("tasks-dump", sub_m)) => {
       let target = arg_target(sub_m)?;
       let all = target.is_none();
-      let target = target.unwrap_or_else(|| Target::glob("**"));
-      let (runner, target) = resolve_target(&matches, target)?;
+      let typed = target.unwrap_or_else(|| Target::glob("**"));
+      let (runner, target) = resolve_target(&matches, typed.clone())?;
       let request = RpcRequest::Ls {
-        target: Some(target.clone()),
+        target: Some(target),
       };
       let result = rpc_request(&runner, request, false).await?;
       let list: TaskListResult = serde_json::from_value(result)?;
       let mut dump = TasksDump::of(&list.tasks, &runner.root)?;
       if dump.tasks.is_empty() && !all {
-        anyhow::bail!("no task a config can have matches '{target}'");
+        let suggestions = target_suggestions(&runner, &typed).await;
+        let refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
+        let mut err =
+          CliError::new(format!("no task a config can have matches '{typed}'"))
+            .with_code(codes::NO_MATCH);
+        if let Some(hint) = did_you_mean_hint(&refs) {
+          err = err.with_hint(hint);
+        }
+        return Err(err.into());
       }
       if !sub_m.get_flag("env") && dump.hide_env() {
-        eprintln!("The values of env variables are hidden; --env shows them.");
+        out.hint("env variable values are hidden; pass `--env` to show them");
       }
-      if json {
-        println!("{}", serde_json::to_string(&dump)?);
+      if out.json {
+        out.emit_json(&dump)?;
       } else {
-        print!("{}", dump.text());
+        out.write_stdout(&dump.text())?;
       }
     }
     Some(("down", sub_m)) => {
       let runner = arg_runner(&matches, sub_m)?;
       let stopped = shutdown_runner(&runner, Command::Down).await?;
-      if json {
-        println!("{}", serde_json::json!({ "stopped": stopped }));
+      if out.json {
+        out.emit_json(&serde_json::json!({ "stopped": stopped }))?;
       } else if stopped {
-        println!("Runner stopped; `dekit up` brings the tasks back.");
+        out.writeln_stdout(
+          "Runner stopped; `dekit up` brings the tasks back.",
+        )?;
       } else {
-        println!("Runner is not running.");
+        out.writeln_stdout(&out.stdout.dim("Runner is not running."))?;
       }
     }
     Some(("help", sub_m)) => {
@@ -1541,7 +1890,15 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         .get_many::<String>("topic")
         .map(|values| values.cloned().collect())
         .unwrap_or_default();
-      crate::help::help::run(&words, json)?;
+      crate::help::help::run(&words, out)?;
+    }
+    Some(("completions", sub_m)) => {
+      let shell_name = sub_m
+        .get_one::<String>("shell")
+        .expect("clap requires shell");
+      let shell = Shell::parse(shell_name)
+        .ok_or_else(|| anyhow!("unsupported shell `{shell_name}`"))?;
+      completions::print_script(shell, out)?;
     }
     Some(("runner", sub_m)) => match sub_m.subcommand() {
       Some(("run", run_m)) => {
@@ -1577,10 +1934,10 @@ pub async fn dekit_main() -> anyhow::Result<()> {
       }
       Some(("start", sub_m)) => {
         let runner = arg_runner(&matches, sub_m)?;
-        start_runner(&runner).await?;
+        start_runner(&runner, out).await?;
       }
       Some(("upgrade", sub_m)) if sub_m.get_flag("all") => {
-        upgrade_all(json).await?;
+        upgrade_all(out).await?;
       }
       Some(("upgrade", sub_m)) => {
         let runner = arg_runner(&matches, sub_m)?;
@@ -1590,31 +1947,36 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           None => resolve_kernel_binary(&runner)?,
         };
         let record = running_record(&runner)?;
-        if Path::new(&record.binary) == binary {
-          eprintln!(
-            "Runner already runs {}; switching live anyway.",
+        if Path::new(&record.binary) == binary && !out.json {
+          out.warning(&format!(
+            "runner already runs {}; switching live anyway",
             binary.display()
-          );
+          ));
         }
         let result = switch_runner(&runner, &binary).await?;
-        if matches.get_flag("json") {
-          println!("{}", serde_json::to_string(&result)?);
+        if out.json {
+          out.emit_json(&result)?;
         } else {
-          println!(
-            "Runner upgraded live to dekit {} ({}).",
+          out.writeln_stdout(&format!(
+            "{} to dekit {} ({}).",
+            out.stdout.green("Runner upgraded live"),
             result.version,
             binary.display()
-          );
+          ))?;
         }
       }
       Some(("restart", sub_m)) => {
         let runner = arg_runner(&matches, sub_m)?;
         let binary = PathBuf::from(running_record(&runner)?.binary);
         let result = switch_runner(&runner, &binary).await?;
-        if matches.get_flag("json") {
-          println!("{}", serde_json::to_string(&result)?);
+        if out.json {
+          out.emit_json(&result)?;
         } else {
-          println!("Runner restarted live (dekit {}).", result.version);
+          out.writeln_stdout(&format!(
+            "{} (dekit {}).",
+            out.stdout.green("Runner restarted live"),
+            result.version
+          ))?;
         }
       }
       Some(("stop", sub_m)) => {
@@ -1631,29 +1993,26 @@ pub async fn dekit_main() -> anyhow::Result<()> {
             Err(err) => anyhow::bail!("cannot remove the saved tasks: {err}"),
           }
         }
-        if json {
-          println!(
-            "{}",
-            serde_json::json!({
-              "stopped": stopped,
-              "removed_saved": removed_saved,
-            })
-          );
+        if out.json {
+          out.emit_json(&serde_json::json!({
+            "stopped": stopped,
+            "removed_saved": removed_saved,
+          }))?;
         } else if stopped {
-          println!(
-            "Runner stopped. Tasks were not saved; `dekit down` keeps them."
-          );
+          out.writeln_stdout(
+            "Runner stopped. Tasks were not saved; `dekit down` keeps them.",
+          )?;
         } else {
-          println!(
-            "Runner is not running; removed its saved tasks, so the next start is fresh."
-          );
+          out.writeln_stdout(
+            "Runner is not running; removed its saved tasks, so the next start is fresh.",
+          )?;
         }
       }
       Some(("status", sub_m)) => {
         let runner = arg_runner(&matches, sub_m)?;
         let state = lockfile::get_runner_state(&runner)?;
         let selected = resolve_kernel_binary(&runner);
-        if matches.get_flag("json") {
+        if out.json {
           let selected_path = selected.as_ref().ok();
           let selected_error =
             selected.as_ref().err().map(|err| format!("{err:#}"));
@@ -1694,69 +2053,102 @@ pub async fn dekit_main() -> anyhow::Result<()> {
             "selection_error".to_string(),
             serde_json::to_value(&selected_error)?,
           );
-          println!("{}", serde_json::to_string(&value)?);
+          out.emit_json(&value)?;
         } else {
+          let style = &out.stdout;
           match state {
             lockfile::RunnerState::Ready(record) => {
-              println!(
-                "[running] pid={} socket={} version={} kernel={}",
-                record.owner.pid, record.socket, record.version, record.binary,
-              );
-              match &selected {
-                Ok(selected) => {
-                  if let Some(hint) = upgrade_hint(&record, selected) {
-                    println!("{hint}");
-                  }
+              let mut kv = KvList::new();
+              kv.push("Status", style.runner_state("running"));
+              kv.push("PID", record.owner.pid.to_string());
+              kv.push("Version", &record.version);
+              kv.push("Kernel", &record.binary);
+              kv.push("Socket", &record.socket);
+              // The selection is part of the report, not a failure of it.
+              let note = match &selected {
+                Ok(selected) => upgrade_hint(&record, selected),
+                Err(error) => {
+                  kv.push(
+                    "Kernel selection error",
+                    style.red(&format!("{error:#}")),
+                  );
+                  None
                 }
-                Err(error) => println!("Kernel selection error: {error:#}"),
+              };
+              out.writeln_stdout(&kv.render(style))?;
+              if let Some(note) = note {
+                out.writeln_stdout(&style.yellow(&note))?;
               }
-              print_warnings(&record.warnings);
+              print_warnings_with(&record.warnings, out);
             }
-            lockfile::RunnerState::Stale(record) => println!(
-              "[stale] pid={} socket={} version={} kernel={}",
-              record.owner.pid, record.socket, record.version, record.binary,
-            ),
-            lockfile::RunnerState::Starting => println!("Runner is starting."),
+            lockfile::RunnerState::Stale(record) => {
+              let mut kv = KvList::new();
+              kv.push("Status", style.runner_state("stale"));
+              kv.push("PID", record.owner.pid.to_string());
+              kv.push("Version", &record.version);
+              kv.push("Kernel", &record.binary);
+              kv.push("Socket", &record.socket);
+              out.writeln_stdout(&kv.render(style))?;
+              out.hint("run `dekit runner clean` to remove stale records");
+            }
+            lockfile::RunnerState::Starting => {
+              out.writeln_stdout(&style.runner_state("starting"))?;
+            }
             lockfile::RunnerState::Failed(error) => {
-              println!("Runner failed to start: {error}")
+              out.writeln_stdout(&format!(
+                "{}: {error}",
+                style.red("Runner failed to start")
+              ))?;
             }
-            lockfile::RunnerState::Absent => println!("No runner."),
+            lockfile::RunnerState::Absent => {
+              out.writeln_stdout(&style.dim("No runner."))?;
+            }
           }
         }
       }
       Some(("list", _sub_m)) => {
         let runners = lockfile::list_runners()?;
-        if matches.get_flag("json") {
+        if out.json {
           let arr: Vec<_> = runners.iter().map(runner_json).collect();
-          println!("{}", serde_json::to_string(&arr)?);
+          out.emit_json(&arr)?;
         } else if runners.is_empty() {
-          println!("No runners found.");
+          out.writeln_stdout(&out.stdout.dim("No runners found."))?;
         } else {
+          let style = &out.stdout;
+          let mut table = Table::new();
           for d in &runners {
             let status = if d.is_running { "running" } else { "stale" };
-            println!(
-              "[{}] {} pid={} root={} socket={} version={}",
-              status,
-              d.contents.kind.as_str(),
-              d.contents.owner.pid,
-              d.contents.root,
-              d.contents.socket,
-              d.contents.version,
-            );
+            let pid = format!("pid {}", d.contents.owner.pid);
+            let ver = format!("v{}", d.contents.version);
+            table.row(vec![
+              Cell::styled(status, style.runner_state(status)),
+              Cell::styled(
+                d.contents.kind.as_str(),
+                style.dim(d.contents.kind.as_str()),
+              ),
+              Cell::plain(&d.contents.root),
+              Cell::styled(&d.contents.socket, style.dim(&d.contents.socket)),
+              Cell::styled(&pid, style.dim(&pid)),
+              Cell::styled(&ver, style.dim(&ver)),
+            ]);
           }
+          out.writeln_stdout(&table.render())?;
         }
       }
       Some(("clean", _sub_m)) => {
         let count = lockfile::cleanup_all_stale()?;
-        println!("Removed {} stale runtime record(s).", count);
+        if out.json {
+          out.emit_json(&serde_json::json!({ "removed": count }))?;
+        } else {
+          let noun = if count == 1 { "record" } else { "records" };
+          out.writeln_stdout(&format!(
+            "Removed {count} stale runtime {noun}."
+          ))?;
+        }
       }
-      _ => {
-        anyhow::bail!(
-          "expected a subcommand after `dekit runner` (run, start, stop, upgrade, status, list, clean)"
-        );
-      }
+      _ => unreachable!("clap enforces a runner subcommand"),
     },
-    Some(("project", sub_m)) => project_command(sub_m, json)?,
+    Some(("project", sub_m)) => project_command(sub_m, out)?,
     Some(("kernel", sub_m)) => match sub_m.subcommand() {
       Some(("status", _)) => {
         let runner = resolve_runner(&matches)?;
@@ -1772,32 +2164,34 @@ pub async fn dekit_main() -> anyhow::Result<()> {
         };
         let restart_required = hint.is_some();
         let active = record.map(|record| PathBuf::from(record.binary));
-        if json {
-          println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-              "selected": selected.as_ref().ok(),
-              "selection_error": selected.as_ref().err().map(|err| format!("{err:#}")),
-              "default": default,
-              "active": active,
-              "restart_required": restart_required,
-            }))?
-          );
+        if out.json {
+          out.emit_json(&serde_json::json!({
+            "selected": selected.as_ref().ok(),
+            "selection_error": selected.as_ref().err().map(|err| format!("{err:#}")),
+            "default": default,
+            "active": active,
+            "restart_required": restart_required,
+          }))?;
         } else {
+          let style = &out.stdout;
+          let mut kv = KvList::new();
           match &selected {
-            Ok(path) => println!("Selected: {}", path.display()),
-            Err(error) => println!("Selected: error ({error:#})"),
+            Ok(path) => kv.push("Selected", path.display().to_string()),
+            Err(error) => {
+              kv.push("Selected", style.red(&format!("error ({error:#})")));
+            }
           }
           match active {
-            Some(path) => println!("Active:   {}", path.display()),
-            None => println!("Active:   not running"),
+            Some(path) => kv.push("Active", path.display().to_string()),
+            None => kv.push("Active", style.dim("not running")),
           }
           match default {
-            Some(path) => println!("Default:  {}", path.display()),
-            None => println!("Default:  not registered"),
+            Some(path) => kv.push("Default", path.display().to_string()),
+            None => kv.push("Default", style.dim("not registered")),
           }
+          out.writeln_stdout(&kv.render(style))?;
           if let Some(hint) = hint {
-            println!("{hint}");
+            out.writeln_stdout(&style.yellow(&hint))?;
           }
         }
       }
@@ -1807,22 +2201,31 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           .map(PathBuf::from)
           .unwrap_or(std::env::current_exe()?);
         let path = set_default_binary(&path)?;
-        println!("Default dekit kernel: {}", path.display());
+        if out.json {
+          out.emit_json(&serde_json::json!({ "default": path }))?;
+        } else {
+          out.writeln_stdout(&format!(
+            "Default dekit kernel: {}",
+            path.display()
+          ))?;
+        }
       }
       Some(("clear-default", _)) => {
         clear_default_binary()?;
-        println!("Default dekit kernel cleared.");
+        if out.json {
+          out.emit_json(&serde_json::json!({ "cleared": true }))?;
+        } else {
+          out.writeln_stdout("Default dekit kernel cleared.")?;
+        }
       }
-      _ => anyhow::bail!(
-        "expected `status`, `set-default`, or `clear-default` after `dekit kernel`"
-      ),
+      _ => unreachable!("clap enforces a kernel subcommand"),
     },
     Some(("update", sub_m)) => {
       let version = sub_m.get_one::<String>("release").map(String::as_str);
-      crate::dekit::update::update(version, json)?;
+      crate::dekit::update::update(version, out)?;
     }
     Some((arg, _sub_m)) => {
-      anyhow::bail!("unknown command: {}", arg);
+      return Err(unknown_command_error(arg).into());
     }
     None => {
       let paths = matches
@@ -1848,10 +2251,7 @@ pub async fn dekit_main() -> anyhow::Result<()> {
           })
           .await?;
         } else {
-          anyhow::bail!(
-            "unknown command or unsupported file: `{}` (expected a subcommand or a .js script)",
-            first
-          );
+          return Err(unknown_command_error(first).into());
         }
       } else {
         // No args: `attach`, with an `up` first when the runner is not
@@ -1873,6 +2273,36 @@ pub async fn dekit_main() -> anyhow::Result<()> {
   }
 
   Ok(())
+}
+
+/// Builds a helpful error for an unrecognized top-level argument, distinguishing
+/// mistyped subcommands (with `did you mean`) from unsupported files.
+fn unknown_command_error(input: &str) -> CliError {
+  let path = Path::new(input);
+  let looks_like_file = path.exists()
+    || input.contains('/')
+    || input.contains('\\')
+    || path.extension().is_some();
+  if looks_like_file {
+    return CliError::new(format!("unsupported file `{input}`"))
+      .with_exit_code(2)
+      .with_hint(
+        "pass a `.js` script to run it, or run `dekit --help` to list commands",
+      );
+  }
+  let cmd = cli();
+  let names: Vec<&str> = cmd
+    .get_subcommands()
+    .filter(|s| !s.is_hide_set())
+    .map(|s| s.get_name())
+    .collect();
+  let suggestions = suggest_closest(input, names, 3);
+  let mut err =
+    CliError::new(format!("unknown command `{input}`")).with_exit_code(2);
+  if let Some(hint) = did_you_mean_hint(&suggestions) {
+    err = err.with_hint(hint);
+  }
+  err.with_hint("run `dekit --help` to see available commands")
 }
 
 async fn run_module_main(
@@ -1938,17 +2368,18 @@ fn map_js_error<T>(
 
 #[cfg(test)]
 mod tests {
-  use super::format_task_line;
+  use super::{format_task_list, unknown_command_error};
+  use crate::dekit::output::{ColorMode, StreamStyle};
   use crate::kernel::task::TaskId;
   use crate::protocol::{
     RpcState, RpcTaskInfo,
     rpc::{RpcProgress, RpcProgressState},
   };
 
-  fn sample_task(progress: Option<RpcProgress>) -> RpcTaskInfo {
+  fn sample_task(path: &str, progress: Option<RpcProgress>) -> RpcTaskInfo {
     RpcTaskInfo {
       id: TaskId(1),
-      path: "build".to_string(),
+      path: path.to_string(),
       label: None,
       kind: Some("job".to_string()),
       state: RpcState {
@@ -1970,21 +2401,59 @@ mod tests {
   }
 
   #[test]
-  fn ls_line_includes_progress_percent_when_set() {
-    assert_eq!(format_task_line(&sample_task(None)), "build\trunning");
+  fn ls_aligns_columns_and_includes_progress_percent_when_set() {
+    let plain = StreamStyle::plain();
     assert_eq!(
-      format_task_line(&sample_task(Some(RpcProgress {
-        state: RpcProgressState::Normal,
-        value: Some(42),
-      }))),
-      "build\trunning\t42%"
+      format_task_list(&[sample_task("build", None)], &plain),
+      "build  running"
     );
     assert_eq!(
-      format_task_line(&sample_task(Some(RpcProgress {
-        state: RpcProgressState::Indeterminate,
-        value: None,
-      }))),
-      "build\trunning\t0%"
+      format_task_list(
+        &[
+          sample_task("db", None),
+          sample_task(
+            "services/build",
+            Some(RpcProgress {
+              state: RpcProgressState::Normal,
+              value: Some(42),
+            })
+          ),
+        ],
+        &plain
+      ),
+      "db              running\nservices/build  running  42%"
+    );
+    assert_eq!(
+      format_task_list(
+        &[sample_task(
+          "build",
+          Some(RpcProgress {
+            state: RpcProgressState::Indeterminate,
+            value: None,
+          })
+        )],
+        &plain
+      ),
+      "build  running  0%"
+    );
+  }
+
+  #[test]
+  fn ls_colors_states_when_color_is_enabled() {
+    let colored = StreamStyle::new(ColorMode::Always, false, true);
+    let out = format_task_list(&[sample_task("build", None)], &colored);
+    assert!(out.contains("\x1b["), "{out}");
+    assert!(out.starts_with("build  "), "{out}");
+  }
+
+  #[test]
+  fn unknown_command_suggests_similar_subcommand() {
+    let err = unknown_command_error("statr");
+    assert_eq!(err.exit_code, 2);
+    assert!(
+      err.hints.iter().any(|h| h.contains("`start`")),
+      "{:?}",
+      err.hints
     );
   }
 }

@@ -5,9 +5,11 @@ order: 6
 related: [cli/attach, cli/ls]
 ---
 
-Prints what a task's terminal shows right now, with colors, without
-attaching. Handy in a pipe or for an agent. With `--json` the result is
-`{"screen": "..."}`. The target must match exactly one task.
+Prints what a task's terminal shows right now, without attaching. Handy in
+a pipe or for an agent. Its colors follow `--color`: in a pipe, or with
+`NO_COLOR`, it prints plain text. With `--json` the result is
+`{"screen": "..."}`, the screen as ANSI text. The target must match
+exactly one task.
 
 :::usage
 

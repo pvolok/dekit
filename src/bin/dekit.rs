@@ -1,7 +1,7 @@
 #[tokio::main]
 async fn main() {
-  if let Err(err) = lib::dekit::main::dekit_main().await {
-    eprintln!("Error: {:#}", err);
-    std::process::exit(1);
+  let code = lib::dekit::main::dekit_main().await;
+  if code != 0 {
+    std::process::exit(code);
   }
 }

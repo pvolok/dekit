@@ -1,4 +1,8 @@
-use super::{frame::Frame, style::Style, vt::emit};
+use super::{
+  frame::Frame,
+  style::Style,
+  vt::{ScanMode, Scanner, Seq, emit},
+};
 
 /// Render the frame as ANSI-styled text, one line per row, trailing
 /// blanks trimmed; a blank with a visible style stays.
@@ -45,4 +49,32 @@ pub fn render_frame_ansi(frame: &Frame) -> String {
   }
 
   String::from_utf8(out).expect("emitted ANSI is valid utf-8")
+}
+
+/// The text of ANSI output, without its escape sequences; lines end in
+/// `\n`.
+pub fn plain_text(ansi: &str) -> String {
+  let mut text = String::new();
+  let mut scanner = Scanner::new(ScanMode::Output);
+  let mut take = |seq: Seq<'_>| match seq {
+    Seq::Text(s) => text.push_str(s),
+    Seq::Ctl(b'\n') => text.push('\n'),
+    _ => (),
+  };
+  scanner.feed(ansi.as_bytes(), &mut take);
+  scanner.flush(&mut take);
+  text
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn plain_text_drops_escapes() {
+    assert_eq!(
+      plain_text("\x1b[31merror\x1b[0m: bad\r\n\x1b]0;title\x07next"),
+      "error: bad\nnext"
+    );
+  }
 }

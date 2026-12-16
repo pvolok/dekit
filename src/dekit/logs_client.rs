@@ -3,7 +3,7 @@
 
 use std::{
   collections::HashSet,
-  io::{self, IsTerminal, Write},
+  io::{self, Write},
 };
 
 use anyhow::bail;
@@ -27,6 +27,7 @@ pub struct LogsArgs {
   pub since_ms: Option<u64>,
   pub prefix: bool,
   pub json: bool,
+  pub color: bool,
 }
 
 /// Prints the tasks' last records and, with `follow`, the new ones until
@@ -51,7 +52,7 @@ async fn print_logs(runner: &RunnerSpec, args: LogsArgs) -> anyhow::Result<()> {
       conn.hello().app
     );
   }
-  let color = io::stdout().is_terminal() && crate::help::help::color_enabled();
+  let color = args.color;
   let mut remaining = args.lines;
   let mut after_seq = None;
   let mut since_ms = args.since_ms;
@@ -178,7 +179,13 @@ impl Printer {
     };
     let text = match dim && self.color {
       true => format!("\x1b[2m{text}\x1b[0m"),
-      false => text,
+      false => {
+        if self.color && text.contains('\x1b') {
+          format!("{text}\x1b[0m")
+        } else {
+          text
+        }
+      }
     };
     if !self.prefix {
       return text;

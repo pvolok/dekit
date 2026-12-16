@@ -56,11 +56,16 @@ impl TestRunner {
   }
 
   pub fn cmd(&self, args: &[&str]) -> Command {
+    let mut cmd = self.raw_cmd();
+    cmd.arg("-C").arg(&self.work.path).args(args);
+    cmd
+  }
+
+  /// The isolated test environment without a preselected runner.
+  pub fn raw_cmd(&self) -> Command {
     let mut cmd = Command::new(DEKIT);
     cmd
-      .arg("-C")
-      .arg(&self.work.path)
-      .args(args)
+      .env_remove("DEKIT_DATA_DIR")
       .env("XDG_RUNTIME_DIR", self.runtime.path.join("run"))
       .env("XDG_CONFIG_HOME", self.runtime.path.join("config"))
       .env("XDG_DATA_HOME", self.runtime.path.join("data"));

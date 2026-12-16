@@ -276,6 +276,11 @@ impl TasksDiff {
 
   /// The lines as text, the values in a column.
   pub fn text(&self) -> String {
+    self.render(&crate::dekit::output::StreamStyle::plain())
+  }
+
+  /// The lines rendered with optional ANSI styling.
+  pub fn render(&self, style: &crate::dekit::output::StreamStyle) -> String {
     let lines = self.lines();
     let keys = lines.iter().filter_map(|line| match line {
       Line::Key { key, .. } => Some(key.chars().count()),
@@ -286,12 +291,19 @@ impl TasksDiff {
     for line in lines {
       match line {
         Line::Blank => (),
-        Line::File(file) => text.push_str(&file),
+        Line::File(file) => text.push_str(&style.bold(&file)),
         Line::Task { mark, path } => {
-          text.push_str(&format!("  {mark} {path}"));
+          let styled_mark = style.change_mark(mark);
+          let styled_path = match mark {
+            "+" => style.green(&path),
+            "-" => style.red(&path),
+            _ => style.bold(&path),
+          };
+          text.push_str(&format!("  {styled_mark} {styled_path}"));
         }
         Line::Key { key, value } => {
-          text.push_str(&format!("      {key:width$}  {value}"));
+          let pad = " ".repeat(width.saturating_sub(key.chars().count()));
+          text.push_str(&format!("      {}{pad}  {value}", style.dim(&key)));
         }
       }
       text.push('\n');

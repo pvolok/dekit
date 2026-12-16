@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 
+use crate::dekit::output::Output;
 use crate::runner::user_data_dir;
 
 const INSTALL_URL: &str = if cfg!(windows) {
@@ -21,7 +22,7 @@ const INSTALL_URL: &str = if cfg!(windows) {
   "https://dekit.run/install.sh"
 };
 
-pub fn update(version: Option<&str>, json: bool) -> anyhow::Result<()> {
+pub fn update(version: Option<&str>, out: &Output) -> anyhow::Result<()> {
   // Read before the install: a replaced binary has no path on Linux.
   let exe = dunce::canonicalize(std::env::current_exe()?)?;
   if !installed_by_script(&exe) {
@@ -31,18 +32,20 @@ pub fn update(version: Option<&str>, json: bool) -> anyhow::Result<()> {
   }
   let version = version.unwrap_or("latest");
   // With --json, stdout carries only the runners' results.
-  let out = if json {
+  let stdio_out = if out.json {
     Stdio::from(std::io::stderr())
   } else {
     Stdio::inherit()
   };
-  run_installer(&exe, version, out)?;
+  run_installer(&exe, version, stdio_out)?;
 
   let mut upgrade = Command::new(&exe);
   upgrade.args(["runner", "upgrade", "--all"]);
-  if json {
+  if out.json {
     upgrade.arg("--json");
   }
+  // The installed dekit may predate `--color`.
+  out.color_mode.pass_to(&mut upgrade);
   let status = upgrade
     .status()
     .with_context(|| format!("cannot run {}", exe.display()))?;

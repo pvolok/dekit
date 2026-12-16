@@ -4,7 +4,7 @@
 use std::{
   cell::RefCell,
   collections::HashMap,
-  io::{IsTerminal, Write},
+  io::Write,
   time::{Duration, Instant},
 };
 
@@ -12,7 +12,7 @@ use anyhow::bail;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-  dekit::rpc_client::RpcConn,
+  dekit::{output::Output, rpc_client::RpcConn},
   kernel::task::TaskId,
   protocol::{
     CtlMsg, RpcRequest, RpcWaitTask, RpcWhy, ScreenResult, WaitDoneEvent,
@@ -24,7 +24,6 @@ use crate::{
   },
   runner::RunnerSpec,
   target::Target,
-  term::vt::{ScanMode, Scanner, Seq},
 };
 
 /// The exit status of a wait that ran out of time, as `timeout(1)` has.
@@ -112,14 +111,14 @@ pub async fn cli_wait(
   runner: &RunnerSpec,
   request: RpcRequest,
   start_runner: bool,
-  json: bool,
+  out: &Output,
 ) -> anyhow::Result<i32> {
   let started = Instant::now();
-  let live = !json && std::io::stderr().is_terminal();
-  let view = RefCell::new(View::new(live, started));
+  let live = !out.json && out.stderr.is_tty;
+  let view = RefCell::new(View::new(live, out.stderr, started));
   let result = {
     let waiting = wait(runner, request, start_runner, |progress| {
-      if !json {
+      if !out.json {
         view.borrow_mut().apply(progress);
       }
     });
@@ -132,17 +131,17 @@ pub async fn cli_wait(
       }
     }
   };
-  if json {
-    println!("{}", serde_json::to_string(&result)?);
+  if out.json {
+    out.emit_json(&result)?;
     return Ok(exit_code(result.wait));
   }
   view.borrow_mut().finish(&result);
   match result.wait {
     WaitOutcome::Met => {}
     WaitOutcome::Timeout => {
-      explain_timeout(runner, &result, started.elapsed()).await
+      explain_timeout(runner, &result, started.elapsed(), out).await
     }
-    WaitOutcome::Failed => explain_failure(runner, &result).await,
+    WaitOutcome::Failed => explain_failure(runner, &result, out).await,
   }
   Ok(exit_code(result.wait))
 }
@@ -152,6 +151,7 @@ pub async fn cli_wait(
 /// line goes out as each task is met or fails.
 struct View {
   live: bool,
+  style: crate::dekit::output::StreamStyle,
   started: Instant,
   tasks: Vec<RpcWaitTask>,
   /// When each task stopped pending, for its line's time.
@@ -161,9 +161,14 @@ struct View {
 }
 
 impl View {
-  fn new(live: bool, started: Instant) -> Self {
+  fn new(
+    live: bool,
+    style: crate::dekit::output::StreamStyle,
+    started: Instant,
+  ) -> Self {
     View {
       live,
+      style,
       started,
       tasks: Vec::new(),
       settled: HashMap::new(),
@@ -235,11 +240,17 @@ impl View {
     if self.drawn > 0 {
       out.push_str(&format!("\x1b[{}F", self.drawn));
     }
+    let sym = self.style.symbols();
     for task in &self.tasks {
-      let (mark, color) = match task.wait {
-        WaitMark::Met => ("✓", "\x1b[32m"),
-        WaitMark::Failed => ("✗", "\x1b[31m"),
-        WaitMark::Pending => ("…", "\x1b[2m"),
+      let mark = match task.wait {
+        WaitMark::Met => self.style.green(sym.ok),
+        WaitMark::Failed => self.style.red(sym.fail),
+        WaitMark::Pending => self.style.dim(sym.pending),
+      };
+      let mark_w = match task.wait {
+        WaitMark::Met => sym.ok.width(),
+        WaitMark::Failed => sym.fail.width(),
+        WaitMark::Pending => sym.pending.width(),
       };
       let time = match self.settled.get(&task.info.id) {
         Some(at) if at.is_zero() => String::new(),
@@ -250,8 +261,8 @@ impl View {
       let path = &task.info.path;
       let fill = " ".repeat(pad.saturating_sub(path.width()));
       let text = format!("{path}{fill}  {}  {time}", state_text(task));
-      let text = clip(text.trim_end(), width.saturating_sub(2));
-      out.push_str(&format!("\x1b[2K{color}{mark}\x1b[0m {text}\n"));
+      let text = clip(text.trim_end(), width.saturating_sub(mark_w + 1));
+      out.push_str(&format!("\x1b[2K{mark} {text}\n"));
     }
     self.drawn = self.tasks.len();
     let mut stderr = std::io::stderr();
@@ -362,7 +373,11 @@ impl<'a> Asker<'a> {
 
 /// Says what failed and why, then the end of the screen of each task at
 /// the root of a failure, once.
-async fn explain_failure(runner: &RunnerSpec, result: &WaitDoneEvent) {
+async fn explain_failure(
+  runner: &RunnerSpec,
+  result: &WaitDoneEvent,
+  out: &Output,
+) {
   let mut asker = Asker::new(runner);
   let mut roots: Vec<String> = Vec::new();
   for task in result.tasks.iter().filter(|t| t.wait == WaitMark::Failed) {
@@ -379,7 +394,7 @@ async fn explain_failure(runner: &RunnerSpec, result: &WaitDoneEvent) {
       }
       None => why_text(task, result.quitting),
     };
-    eprintln!("{path}: {text}");
+    out.writeln_stderr(&format!("{}: {}", out.stderr.bold_red(path), text));
     if !task.removed {
       let root = task.blocked_by.clone().unwrap_or_else(|| path.clone());
       if !roots.contains(&root) {
@@ -391,9 +406,11 @@ async fn explain_failure(runner: &RunnerSpec, result: &WaitDoneEvent) {
     if let Some(tail) = screen_tail(&mut asker, &root).await
       && !tail.is_empty()
     {
-      eprintln!("--- {root}, last lines ---");
+      out.writeln_stderr(
+        &out.stderr.dim(&format!("--- {root}, last lines ---")),
+      );
       for line in tail {
-        eprintln!("{line}");
+        out.writeln_stderr(&line);
       }
     }
   }
@@ -451,38 +468,45 @@ async fn explain_timeout(
   runner: &RunnerSpec,
   result: &WaitDoneEvent,
   waited: Duration,
+  out: &Output,
 ) {
-  eprintln!("Timed out after {}.", duration_text(waited));
+  out.writeln_stderr(
+    &out
+      .stderr
+      .bold_yellow(&format!("Timed out after {}.", duration_text(waited))),
+  );
   let mut asker = Asker::new(runner);
   for task in result.tasks.iter().filter(|t| t.wait == WaitMark::Pending) {
     let path = &task.info.path;
-    let mut line = format!("{path}: {}", state_text(task));
+    let mut detail = state_text(task);
     if let Some(why) = why(&mut asker, path).await {
       if let Some(dep) = why.deps.iter().find(|dep| !dep.satisfied) {
         // The dep named here says what the state's note would.
         let state = crate::dekit::main::human_state_bare(&task.info.state);
-        line = format!(
-          "{path}: {state}, waiting for {} ({})",
+        detail = format!(
+          "{state}, waiting for {} ({})",
           dep.path,
           crate::dekit::main::human_state(&dep.state)
         );
       }
       if why.attempts > 0 {
-        line.push_str(&format!(", {} failed starts", why.attempts));
+        detail.push_str(&format!(", {} failed starts", why.attempts));
       }
-      eprintln!("{line}");
+      out.writeln_stderr(&format!("{}: {detail}", out.stderr.bold(path)));
       // A task retrying after failures shows why it fails.
       if why.attempts > 0
         && let Some(tail) = screen_tail(&mut asker, path).await
         && !tail.is_empty()
       {
-        eprintln!("--- {path}, last lines ---");
+        out.writeln_stderr(
+          &out.stderr.dim(&format!("--- {path}, last lines ---")),
+        );
         for line in tail {
-          eprintln!("{line}");
+          out.writeln_stderr(&line);
         }
       }
     } else {
-      eprintln!("{line}");
+      out.writeln_stderr(&format!("{}: {detail}", out.stderr.bold(path)));
     }
   }
 }
@@ -499,7 +523,7 @@ async fn screen_tail(asker: &mut Asker<'_>, path: &str) -> Option<Vec<String>> {
   let target: Target = path.parse().ok()?;
   let reply = asker.ask(RpcRequest::Screen { target }).await?;
   let screen: ScreenResult = serde_json::from_value(reply).ok()?;
-  let text = plain_text(&screen.screen);
+  let text = crate::term::ansi::plain_text(&screen.screen);
   let lines: Vec<&str> = text
     .lines()
     .map(str::trim_end)
@@ -509,31 +533,9 @@ async fn screen_tail(asker: &mut Asker<'_>, path: &str) -> Option<Vec<String>> {
   Some(lines[start..].iter().map(|line| line.to_string()).collect())
 }
 
-/// The text of ANSI output, without its escape sequences.
-fn plain_text(ansi: &str) -> String {
-  let mut text = String::new();
-  let mut scanner = Scanner::new(ScanMode::Output);
-  let mut take = |seq: Seq<'_>| match seq {
-    Seq::Text(s) => text.push_str(s),
-    Seq::Ctl(b'\n') => text.push('\n'),
-    _ => (),
-  };
-  scanner.feed(ansi.as_bytes(), &mut take);
-  scanner.flush(&mut take);
-  text
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn plain_text_drops_escapes() {
-    assert_eq!(
-      plain_text("\x1b[31merror\x1b[0m: bad\r\n\x1b]0;title\x07next"),
-      "error: bad\nnext"
-    );
-  }
 
   #[test]
   fn timeouts_take_durations_and_any_zero() {
@@ -639,7 +641,11 @@ mod tests {
       removed,
       why: None,
     };
-    let mut view = View::new(false, Instant::now());
+    let mut view = View::new(
+      false,
+      crate::dekit::output::StreamStyle::plain(),
+      Instant::now(),
+    );
     view.apply(Progress::Set(vec![task(WaitMark::Pending, false)]));
     assert!(view.settled.is_empty());
     view.apply(Progress::Changed(Box::new(task(WaitMark::Met, true))));

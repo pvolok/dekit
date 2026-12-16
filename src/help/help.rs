@@ -1,13 +1,15 @@
 //! The `dekit help` subcommand.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 
 use anyhow::anyhow;
+
+use crate::dekit::output::{CliError, Output, suggest_closest};
 
 use super::ir::{Block, DocsIr, Topic};
 use super::{layout, markdown, term};
 
-pub fn run(words: &[String], json: bool) -> anyhow::Result<()> {
+pub fn run(words: &[String], out: &Output) -> anyhow::Result<()> {
   let docs = super::load().map_err(|errors| {
     anyhow!(
       "the embedded docs failed to compile:\n{}",
@@ -18,31 +20,42 @@ pub fn run(words: &[String], json: bool) -> anyhow::Result<()> {
   let query = query.trim();
 
   if query.is_empty() {
-    if json {
-      return print_json(&docs.export());
+    if out.json {
+      return out.emit_json(&docs.export());
     }
     return show(
+      out,
       || markdown::index(&docs),
       |width| layout::index(&docs, width),
     );
   }
 
   let Some(topic) = resolve(&docs, query) else {
-    eprintln!("no help topic '{query}'.");
+    let mut err = CliError::new(format!("no help topic `{query}`"));
     let hits = search(&docs, query);
     if !hits.is_empty() {
-      eprintln!("Did you mean:");
-      for topic in hits {
-        eprintln!("  {:<28} {}", topic.id, topic.title);
+      let mut list = String::from("matching topics:");
+      for topic in hits.iter().take(6) {
+        list.push_str(&format!("\n  {:<28} {}", topic.id, topic.title));
+      }
+      err = err.with_hint(list);
+    } else {
+      let names = names(&docs);
+      let candidates: Vec<&str> =
+        names.iter().map(|(name, _)| name.as_str()).collect();
+      let close = suggest_closest(query, candidates, 4);
+      if let Some(hint) = crate::dekit::output::did_you_mean_hint(&close) {
+        err = err.with_hint(hint);
       }
     }
-    eprintln!("Run `dekit help` for the index.");
-    std::process::exit(1);
+    err = err.with_hint("run `dekit help` for the topic index");
+    return Err(err.into());
   };
-  if json {
-    return print_json(topic);
+  if out.json {
+    return out.emit_json(topic);
   }
   show(
+    out,
     || markdown::topic(topic, &docs),
     |width| layout::topic(topic, &docs, width),
   )
@@ -70,10 +83,7 @@ pub fn resolve<'a>(docs: &'a DocsIr, query: &str) -> Option<&'a Topic> {
         .and_then(|target| docs.topic(&target.topic))
     })
     .or_else(|| {
-      let mut matches = docs
-        .topics
-        .iter()
-        .filter(|t| t.id.rsplit('/').next() == Some(query));
+      let mut matches = docs.topics.iter().filter(|t| last_segment(t) == query);
       match (matches.next(), matches.next()) {
         (Some(topic), None) => Some(topic),
         _ => None,
@@ -85,6 +95,33 @@ pub fn resolve<'a>(docs: &'a DocsIr, query: &str) -> Option<&'a Topic> {
         .iter()
         .find(|t| t.title.eq_ignore_ascii_case(query))
     })
+}
+
+/// The names that open the visible topics, each with its topic: commands
+/// (`up`, `runner stop`), ids, and last path segments. A name is kept only
+/// if `resolve` opens its topic with it, so what suggests topics (typos,
+/// completion) offers only names that work.
+pub fn names(docs: &DocsIr) -> Vec<(String, &Topic)> {
+  let mut seen = std::collections::HashSet::new();
+  let mut names = Vec::new();
+  for topic in docs.topics.iter().filter(|t| !t.hidden) {
+    let cmd = topic.cli.as_deref().and_then(|c| c.strip_prefix("dekit "));
+    let seg = last_segment(topic);
+    for name in [cmd, Some(seg), Some(topic.id.as_str())]
+      .into_iter()
+      .flatten()
+    {
+      let opens = resolve(docs, name).is_some_and(|t| t.id == topic.id);
+      if opens && seen.insert(name.to_string()) {
+        names.push((name.to_string(), topic));
+      }
+    }
+  }
+  names
+}
+
+fn last_segment(topic: &Topic) -> &str {
+  topic.id.rsplit('/').next().unwrap_or(&topic.id)
 }
 
 /// Visible topics whose id, title, tags, headings, command, or record
@@ -132,42 +169,28 @@ fn record_keys(blocks: &[Block]) -> impl Iterator<Item = &str> {
     })
 }
 
-fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
-  println!("{}", serde_json::to_string(value)?);
-  Ok(())
-}
-
 /// Markdown when piped; styled, wrapped, and paged on a terminal.
 fn show(
+  out: &Output,
   as_markdown: impl FnOnce() -> String,
   as_lines: impl FnOnce(usize) -> Vec<layout::Line>,
 ) -> anyhow::Result<()> {
-  if !std::io::stdout().is_terminal() {
-    print!("{}", as_markdown());
-    return Ok(());
+  if !out.stdout.is_tty {
+    return out.write_stdout(&as_markdown());
   }
   let width = terminal_width().unwrap_or(80).min(layout::MAX_WIDTH);
-  let text = term::render(&as_lines(width), color_enabled());
-  page(&text)
-}
-
-/// Whether styled output is wanted, where it can be shown: neither
-/// `NO_COLOR` nor a dumb terminal says otherwise.
-pub(crate) fn color_enabled() -> bool {
-  let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-  let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
-  !no_color && !dumb
+  let text = term::render(&as_lines(width), out.stdout.color);
+  page(out, &text)
 }
 
 /// Writes through `$PAGER` (default `less`). `LESS=FRX` when unset, as
 /// git does, so one screen prints without waiting for `q`.
-fn page(text: &str) -> anyhow::Result<()> {
+fn page(out: &Output, text: &str) -> anyhow::Result<()> {
   let pager = std::env::var("PAGER").unwrap_or_else(|_| "less".to_string());
   let mut parts = pager.split_whitespace();
   let program = parts.next().unwrap_or("");
   if program.is_empty() || program == "cat" {
-    print!("{text}");
-    return Ok(());
+    return out.write_stdout(text);
   }
   let mut command = std::process::Command::new(program);
   command.args(parts).stdin(std::process::Stdio::piped());
@@ -177,8 +200,7 @@ fn page(text: &str) -> anyhow::Result<()> {
   let mut child = match command.spawn() {
     Ok(child) => child,
     Err(_) => {
-      print!("{text}");
-      return Ok(());
+      return out.write_stdout(text);
     }
   };
   if let Some(mut stdin) = child.stdin.take() {
@@ -214,4 +236,20 @@ fn terminal_width() -> Option<usize> {
   }
   let width = info.srWindow.Right - info.srWindow.Left + 1;
   (width > 0).then_some(width as usize)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn every_name_opens_its_topic() {
+    let docs = crate::help::load().expect("docs compile");
+    let names = names(&docs);
+    assert!(names.iter().any(|(name, _)| name == "runner stop"));
+    for (name, topic) in names {
+      let opened = resolve(&docs, &name).map(|t| t.id.as_str());
+      assert_eq!(opened, Some(topic.id.as_str()), "`dekit help {name}`");
+    }
+  }
 }
