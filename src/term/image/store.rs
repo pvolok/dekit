@@ -103,7 +103,14 @@ pub struct Image {
   pub commands: Vec<AnimationCommand>,
   /// Total number of animation frames (1 for the root frame alone).
   pub frames: u32,
+  /// Sent with neither id nor number (or drawn as sixel): no program
+  /// can name it again, so its data goes once nothing shows it. Its id
+  /// is one `ImageStore::allocate_id` gave out.
+  pub anonymous: bool,
 }
+
+/// Where `ImageStore::allocate_id` hands out ids: kitty's own range.
+const ALLOCATED_IDS: u32 = 0x8000_0000;
 
 impl Image {
   pub fn bytes(&self) -> usize {
@@ -232,11 +239,11 @@ impl ImageStore {
     self.images.keys().copied()
   }
 
-  /// An unused id for an image sent by number.
+  /// An unused id, above 2^31 as in kitty, for an image the program
+  /// sent by number or without any id.
   pub fn allocate_id(&mut self) -> u32 {
     loop {
-      // Ids above 2^31 are kitty's own range for this.
-      let id = 0x8000_0000u32.wrapping_add(self.next_id);
+      let id = ALLOCATED_IDS.wrapping_add(self.next_id);
       self.next_id = self.next_id.wrapping_add(1);
       if !self.by_id.contains_key(&id) && id != 0 {
         return id;
@@ -245,16 +252,50 @@ impl ImageStore {
   }
 
   /// Stores an image under `id` (and `number`, when not 0), replacing
-  /// one with the same id. Returns the image.
+  /// one with the same id. An anonymous image that holds `id` is not the
+  /// program's: it moves to another id instead. Returns the image.
   pub fn insert(
     &mut self,
     id: u32,
     number: u32,
     data: ImageData,
   ) -> Arc<Image> {
+    self.free_id_of_anonymous(id);
     if let Some(old) = self.by_id.remove(&id) {
       self.remove_key(old);
     }
+    self.insert_new(id, number, data, false)
+  }
+
+  /// Stores an image no program can name, under an id of its own.
+  pub fn insert_anonymous(&mut self, data: ImageData) -> Arc<Image> {
+    let id = self.allocate_id();
+    self.insert_new(id, 0, data, true)
+  }
+
+  /// Moves an anonymous image off `id`, which a program now uses.
+  fn free_id_of_anonymous(&mut self, id: u32) {
+    let Some(key) = self.by_id.get(&id).copied() else {
+      return;
+    };
+    if !self.images.get(&key).is_some_and(|image| image.anonymous) {
+      return;
+    }
+    let new_id = self.allocate_id();
+    self.by_id.remove(&id);
+    self.by_id.insert(new_id, key);
+    let table = Arc::make_mut(&mut self.images);
+    let image = table.get_mut(&key).expect("image checked above");
+    Arc::make_mut(image).id = new_id;
+  }
+
+  fn insert_new(
+    &mut self,
+    id: u32,
+    number: u32,
+    data: ImageData,
+    anonymous: bool,
+  ) -> Arc<Image> {
     let image = Arc::new(Image {
       key: next_key(),
       id,
@@ -262,6 +303,7 @@ impl ImageStore {
       data,
       commands: Vec::new(),
       frames: 1,
+      anonymous,
     });
     self.bytes += image.bytes();
     self.by_id.insert(id, image.key);
@@ -386,7 +428,7 @@ impl ImageStore {
     Some(key)
   }
 
-  fn remove_key(&mut self, key: ImageKey) {
+  pub fn remove_key(&mut self, key: ImageKey) {
     if let Some(image) = Arc::make_mut(&mut self.images).remove(&key) {
       self.bytes = self.bytes.saturating_sub(image.bytes());
       self.by_id.retain(|_, k| *k != key);

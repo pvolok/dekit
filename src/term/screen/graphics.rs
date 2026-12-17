@@ -205,29 +205,19 @@ impl Screen {
     Some((img.id, img.frames, img.data.width, img.data.height))
   }
 
-  /// Frees any image in `keys` that has no remaining placements on either
-  /// screen.
+  /// Frees the images in `keys` that no placement on either screen shows
+  /// any more: all of them when `all`, else only anonymous ones, which
+  /// kitty frees on any delete since nothing can place them again.
   fn free_unplaced_images(
     &mut self,
     mut keys: Vec<crate::term::image::ImageKey>,
+    all: bool,
   ) {
     if keys.is_empty() {
       return;
     }
     keys.sort_unstable();
     keys.dedup();
-    if keys.len() == 1 {
-      let key = keys[0];
-      if let Some(image) = self.images.get_by_key(key) {
-        let id = image.id;
-        let placed = self.grid.placements().iter().any(|p| p.key == key)
-          || self.alt_grid.placements().iter().any(|p| p.key == key);
-        if !placed {
-          self.images.remove(id);
-        }
-      }
-      return;
-    }
     let placed: std::collections::HashSet<_> = self
       .grid
       .placements()
@@ -238,21 +228,26 @@ impl Screen {
     for key in keys {
       if !placed.contains(&key)
         && let Some(image) = self.images.get_by_key(key)
+        && (all || image.anonymous)
       {
-        self.images.remove(image.id);
+        self.images.remove_key(key);
       }
     }
   }
 
-  /// Drains dropped image keys (overwritten cell-bound placements and
-  /// cascaded orphaned relative children) from both grids and frees any
-  /// that have no remaining placements.
-  pub(super) fn free_dropped_images(&mut self) {
+  /// Takes the images the grids dropped (cell-bound placements written
+  /// over, relative children gone with their parent).
+  fn take_dropped_images(&mut self) -> Vec<crate::term::image::ImageKey> {
     let mut dropped = self.grid.take_dropped_images();
     dropped.append(&mut self.alt_grid.take_dropped_images());
-    if !dropped.is_empty() {
-      self.free_unplaced_images(dropped);
-    }
+    dropped
+  }
+
+  /// Frees the dropped images that are anonymous and shown nowhere; an
+  /// image the program can name keeps its data until a delete frees it.
+  pub(super) fn free_dropped_images(&mut self) {
+    let dropped = self.take_dropped_images();
+    self.free_unplaced_images(dropped, false);
   }
 
   /// Removes placements (and relative children) of images evicted by
@@ -399,22 +394,27 @@ impl Screen {
     }
     if command.id == 0 {
       // An image with no id or number: anonymous, placement id ignored,
-      // and no OK acknowledgement sent.
-      let allocated = self.images.allocate_id();
-      let image = self.images.insert(allocated, 0, image_data);
+      // and no OK acknowledgement sent. Unless it is shown, nothing can
+      // name it again, so it is not kept.
+      if command.action != b'T' {
+        return;
+      }
+      let image = self.images.insert_anonymous(image_data);
       self.prune_evicted_images();
       command.placement = 0;
-      if command.action == b'T'
-        && let Err(error) = self.place_image(&image, &command, false)
-      {
+      if let Err(error) = self.place_image(&image, &command, false) {
+        self.images.remove_key(image.key);
         self.graphics_reply(&command, error);
       }
       return;
     }
     // Replacing an existing image id removes any placements of the old
     // image (and their relative children), freeing any child images left
-    // without placements.
-    if let Some(old_key) = self.images.key_of(command.id) {
+    // without placements. An anonymous image only moves to another id.
+    if let Some(old) = self.images.get_ref(command.id)
+      && !old.anonymous
+    {
+      let old_key = old.key;
       self.grid.remove_placements(|p| p.key == old_key);
       self.alt_grid.remove_placements(|p| p.key == old_key);
       self.free_dropped_images();
@@ -643,9 +643,12 @@ impl Screen {
       };
       match self.images.delete_frame(target_id, free, control) {
         Ok(FrameDeleteOutcome::RemoveImage(key)) => {
+          // Only an uppercase `F` gets here: like `I`, it frees the
+          // children that go with the image's placements.
           self.grid.remove_placements(|p| p.key == key);
           self.alt_grid.remove_placements(|p| p.key == key);
-          self.free_dropped_images();
+          let dropped = self.take_dropped_images();
+          self.free_unplaced_images(dropped, true);
         }
         Ok(FrameDeleteOutcome::DeletedFrame | FrameDeleteOutcome::Noop) => (),
         Err(error) => {
@@ -745,10 +748,13 @@ impl Screen {
       }
       _ => Vec::new(),
     };
+    // An uppercase delete frees the data of the images it removed, and
+    // of relative children that went with them, once nothing shows them.
+    let mut freed = freed;
     if free {
-      // Image data goes once nothing shows it anywhere.
-      self.free_unplaced_images(freed);
+      freed.append(&mut self.take_dropped_images());
     }
+    self.free_unplaced_images(freed, free);
     self.free_dropped_images();
     self.graphics_delete_reply(&command, what);
   }

@@ -100,13 +100,12 @@ impl Screen {
       height: image.height,
       bytes: bytes::Bytes::from(image.pixels),
     };
-    let id = self.images.allocate_id();
-    let stored = self.images.insert(id, 0, data);
+    let stored = self.images.insert_anonymous(data);
     self.prune_evicted_images();
     let command = crate::term::image::kitty::Command {
       action: b'T',
       quiet: 2,
-      id,
+      id: stored.id,
       ..crate::term::image::kitty::Command::default()
     };
     // A sixel image lives in its cells: writing over them erases it.

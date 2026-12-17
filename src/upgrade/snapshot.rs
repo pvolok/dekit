@@ -297,6 +297,9 @@ pub mod v2 {
     pub id: u32,
     #[serde(default, skip_serializing_if = "is_default")]
     pub number: u32,
+    /// Sent with neither id nor number, or drawn as sixel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous: bool,
     /// 24 RGB, 32 RGBA, 100 PNG.
     pub format: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

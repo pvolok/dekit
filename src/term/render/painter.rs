@@ -587,6 +587,7 @@ mod tests {
       },
       commands: Vec::new(),
       frames: 1,
+      anonymous: false,
     });
     grid.add_image(image);
     grid.put_placement(crate::term::image::VisiblePlacement {

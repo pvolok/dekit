@@ -1146,8 +1146,8 @@ fn quota_eviction_removes_parent_and_relative_children() {
   feed(&mut s, b"\x1b_Ga=a,i=3,s=1,q=2\x1b\\");
   assert!(s.images().get(1).is_none());
   assert!(
-    s.images().get(2).is_none(),
-    "orphaned child image must be freed when its parent is evicted"
+    s.images().get(2).is_some(),
+    "a child image with an id keeps its data when its parent is evicted"
   );
   assert!(s.images().get(3).is_some());
   assert_eq!(s.frame().placements.len(), 1);
@@ -1395,7 +1395,7 @@ fn moving_parent_with_scroll_preserves_relative_children() {
 }
 
 #[test]
-fn replacing_or_removing_parent_frees_orphaned_child_images() {
+fn replacing_or_removing_parent_orphans_child_images() {
   let mut s = screen(10, 4);
   let data = b64(&rgb_2x1());
   // Parent i=1 with relative child i=2.
@@ -1409,18 +1409,20 @@ fn replacing_or_removing_parent_frees_orphaned_child_images() {
     format!("\x1b_Ga=T,f=24,s=2,v=1,i=2,p=2,P=1,Q=1,H=1,q=2;{data}\x1b\\")
       .as_bytes(),
   );
-  // Retransmitting i=1 replaces the old parent and frees unplaced child i=2.
+  // Retransmitting i=1 replaces the old parent; child i=2 loses its
+  // placement but keeps its data.
   feed(
     &mut s,
     format!("\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1,q=2;{data}\x1b\\").as_bytes(),
   );
   assert!(s.images().get(1).is_some());
+  assert_eq!(s.frame().placements.len(), 1);
   assert!(
-    s.images().get(2).is_none(),
-    "orphaned child image must be freed"
+    s.images().get(2).is_some(),
+    "a child image with an id keeps its data"
   );
 
-  // Sole-frame d=F on parent also frees orphaned child image.
+  // Sole-frame d=F on the parent frees it and its orphaned child image.
   feed(
     &mut s,
     format!("\x1b_Ga=T,f=24,s=2,v=1,i=3,p=3,P=1,Q=1,H=1,q=2;{data}\x1b\\")
@@ -1546,12 +1548,11 @@ fn frame_delete_reports_enospc_when_at_store_quota() {
 }
 
 #[test]
-fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
+fn orphaned_relative_child_images_kept_on_delete_scroll_and_reflow() {
   let data = b64(&rgb_2x1());
 
-  // 1. Lowercase d=i keeps parent image data, frees orphaned child image
-  //    even within the same output chunk, and keeps a child with another
-  //    placement elsewhere.
+  // 1. Lowercase d=i keeps the data of the parent and of its children,
+  //    including when the parent is another placement of the same image.
   let mut s = screen(10, 5);
   feed(
     &mut s,
@@ -1559,7 +1560,8 @@ fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
       "\x1b[1;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1,q=2;{data}\x1b\\\
        \x1b_Ga=T,f=24,s=2,v=1,i=2,p=2,P=1,Q=1,H=1,q=2;{data}\x1b\\\
        \x1b_Ga=T,f=24,s=2,v=1,i=3,p=3,P=1,Q=1,H=2,q=2;{data}\x1b\\\
-       \x1b[3;1H\x1b_Ga=p,i=3,p=4,q=2\x1b\\"
+       \x1b[3;1H\x1b_Ga=p,i=3,p=4,q=2\x1b\\\
+       \x1b_Ga=p,i=1,p=5,P=1,Q=1,H=4,q=2\x1b\\"
     )
     .as_bytes(),
   );
@@ -1567,12 +1569,12 @@ fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
   // and a=p,i=1.
   let replies = feed(
     &mut s,
-    b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\\
+    b"\x1b_Ga=d,d=i,i=1,p=1,q=2\x1b\\\
       \x1b_Ga=p,i=2\x1b\\\
       \x1b_Ga=p,i=1\x1b\\",
   );
   assert!(s.images().get(1).is_some(), "parent kept on lowercase d=i");
-  assert!(s.images().get(2).is_none(), "orphaned child freed");
+  assert!(s.images().get(2).is_some(), "orphaned child kept");
   assert!(
     s.images().get(3).is_some(),
     "child with another placement kept"
@@ -1580,12 +1582,12 @@ fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
   assert_eq!(
     replies,
     vec![
-      b"\x1b_Gi=2;ENOENT:no such image\x1b\\".to_vec(),
+      b"\x1b_Gi=2;OK\x1b\\".to_vec(),
       b"\x1b_Gi=1;OK\x1b\\".to_vec(),
     ]
   );
 
-  // 2. Scrolling a parent off a 0-scrollback screen frees its orphaned child.
+  // 2. Scrolling a parent off a 0-scrollback screen keeps its child's data.
   let mut s = Screen::new(
     Size {
       width: 10,
@@ -1603,12 +1605,13 @@ fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
   );
   feed(&mut s, b"\x1b[3;1H\n");
   assert!(s.images().get(1).is_some(), "classic parent stays in store");
+  assert!(s.frame().placements.is_empty());
   assert!(
-    s.images().get(2).is_none(),
-    "child orphaned by scroll is freed"
+    s.images().get(2).is_some(),
+    "child orphaned by scroll is kept"
   );
 
-  // 3. Reflow dropping a parent frees its orphaned child immediately.
+  // 3. Reflow dropping a parent keeps its child's data.
   let mut s = Screen::new(
     Size {
       width: 10,
@@ -1627,9 +1630,25 @@ fn orphaned_relative_child_images_freed_on_delete_scroll_and_reflow() {
   );
   s.set_size(2, 10);
   assert!(
-    s.images().get(2).is_none(),
-    "child orphaned by reflow is freed"
+    s.images().get(2).is_some(),
+    "child orphaned by reflow is kept"
   );
+
+  // 4. An anonymous child goes with its parent's placement, even on a
+  //    lowercase delete: nothing could place it again.
+  let mut s = screen(10, 4);
+  feed(
+    &mut s,
+    format!(
+      "\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1,q=2;{data}\x1b\\\
+       \x1b_Ga=T,f=24,s=2,v=1,P=1,Q=1,H=2;{data}\x1b\\"
+    )
+    .as_bytes(),
+  );
+  assert_eq!(s.images().len(), 2);
+  feed(&mut s, b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\");
+  assert_eq!(s.images().len(), 1);
+  assert!(s.images().get(1).is_some());
 }
 
 #[test]
@@ -1817,7 +1836,7 @@ fn discarded_chunked_upload_releases_buffer_capacity() {
 }
 
 #[test]
-fn overlapping_positional_delete_frees_orphaned_relative_child_image() {
+fn overlapping_positional_delete_frees_relative_child_image_on_uppercase() {
   let mut s = screen(10, 4);
   let data = b64(&rgb_2x1());
   // Parent i=1 at (0, 0), overlapping child i=2 at H=0, V=0, and
@@ -1836,14 +1855,13 @@ fn overlapping_positional_delete_frees_orphaned_relative_child_image() {
   feed(&mut s, b"\x1b_Ga=d,d=p,x=4,y=1\x1b\\");
   assert!(s.images().get(3).is_some());
 
-  // Lowercase positional delete at (0, 0) hits both parent i=1 and overlapping
-  // child i=2: parent image stays in store, orphaned child i=2 is freed.
-  feed(&mut s, b"\x1b_Ga=d,d=p,x=1,y=1\x1b\\");
-  assert!(s.images().get(1).is_some(), "parent kept on lowercase d=p");
-  assert!(
-    s.images().get(2).is_none(),
-    "directly-matched overlapping child whose parent disappeared is freed"
-  );
+  // Uppercase positional delete at (0, 0) hits both parent i=1 and
+  // overlapping child i=2 and frees both; i=3, already unplaced by a
+  // lowercase delete, keeps its data.
+  feed(&mut s, b"\x1b_Ga=d,d=P,x=1,y=1\x1b\\");
+  assert!(s.images().get(1).is_none());
+  assert!(s.images().get(2).is_none());
+  assert!(s.images().get(3).is_some());
 }
 
 #[test]
@@ -2168,4 +2186,60 @@ fn out_of_range_frame_delete_clamps_to_last_frame_and_edit_ignores_base_frame()
   assert_eq!(s.images().get(1).unwrap().frames, 1);
   feed(&mut s, b"\x1b_Ga=d,d=F,i=1,r=9\x1b\\");
   assert!(s.images().get(1).is_none());
+}
+
+/// An id the program picks in the range ids are allocated from still
+/// names its image: a lowercase delete keeps the data.
+#[test]
+fn program_ids_in_the_allocated_range_are_not_anonymous() {
+  let mut s = screen(10, 4);
+  let data = b64(&rgb_2x1());
+  feed(
+    &mut s,
+    format!("\x1b_Ga=T,f=24,s=2,v=1,i=3000000000,q=2;{data}\x1b\\").as_bytes(),
+  );
+  feed(&mut s, b"\x1b_Ga=d,d=i,i=3000000000\x1b\\");
+  let replies = feed(&mut s, b"\x1b_Ga=p,i=3000000000\x1b\\");
+  assert_eq!(replies, vec![b"\x1b_Gi=3000000000;OK\x1b\\".to_vec()]);
+}
+
+/// A program id that an anonymous image happens to hold moves the
+/// anonymous image aside instead of replacing it.
+#[test]
+fn program_ids_do_not_replace_anonymous_images() {
+  let mut s = screen(10, 4);
+  let data = b64(&rgb_2x1());
+  feed(
+    &mut s,
+    format!("\x1b_Ga=T,f=24,s=2,v=1;{data}\x1b\\").as_bytes(),
+  );
+  let anonymous = s.frame().placements[0].key;
+  let taken = s.images().get_by_key(anonymous).unwrap().id;
+  feed(
+    &mut s,
+    format!("\x1b_Ga=t,f=24,s=2,v=1,i={taken},q=2;{data}\x1b\\").as_bytes(),
+  );
+  let moved = s.images().get_by_key(anonymous).unwrap();
+  assert_ne!(moved.id, taken);
+  assert_eq!(s.images().get(moved.id).unwrap().key, anonymous);
+  assert_ne!(s.images().key_of(taken), Some(anonymous));
+  assert_eq!(s.frame().placements.len(), 1);
+}
+
+/// An anonymous image that is not shown is not kept: nothing could
+/// name it again.
+#[test]
+fn unshown_anonymous_images_are_not_kept() {
+  let mut s = screen(10, 4);
+  let data = b64(&rgb_2x1());
+  let replies = feed(
+    &mut s,
+    format!("\x1b_Ga=T,f=24,s=2,v=1,P=99;{data}\x1b\\").as_bytes(),
+  );
+  assert!(String::from_utf8_lossy(&replies[0]).contains("ENOPARENT"));
+  feed(
+    &mut s,
+    format!("\x1b_Ga=t,f=24,s=2,v=1;{data}\x1b\\").as_bytes(),
+  );
+  assert!(s.images().is_empty());
 }

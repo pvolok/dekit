@@ -388,6 +388,7 @@ fn image_snapshot(image: &Image) -> snap::ImageSnapshot {
   let mut saved = snap::ImageSnapshot {
     id: image.id,
     number: image.number,
+    anonymous: image.anonymous,
     format: image.data.format.code(),
     zlib: image.data.zlib,
     width: image.data.width,
@@ -513,6 +514,7 @@ fn image_from_snapshot(saved: &snap::ImageSnapshot) -> anyhow::Result<Image> {
     )?,
     commands,
     frames: frame_count,
+    anonymous: saved.anonymous,
   };
   anyhow::ensure!(
     image.bytes() <= MAX_STORE_BYTES,

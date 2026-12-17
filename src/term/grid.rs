@@ -57,8 +57,9 @@ pub struct Grid {
   placements: Vec<Placement>,
   /// `(image id, placement id)` pairs placeholder cells refer to.
   placeholder_slots: Vec<(u32, u32)>,
-  /// Images whose cell-bound placements were written over, for the
-  /// screen to free (`take_dropped_images`).
+  /// Images of placements that went with their cells or with their
+  /// parent, for the screen to free if nothing else keeps them
+  /// (`take_dropped_images`).
   dropped_images: Vec<ImageKey>,
   /// Images composed into this grid from other frames (a UI grid),
   /// shared with the frames published of it.
@@ -1209,8 +1210,7 @@ impl Grid {
     }
   }
 
-  /// Images whose cell-bound placements were written over since the last
-  /// call; the screen frees those nothing shows any more.
+  /// Images dropped since the last call (see `dropped_images`).
   pub fn take_dropped_images(&mut self) -> Vec<ImageKey> {
     std::mem::take(&mut self.dropped_images)
   }
@@ -1224,9 +1224,9 @@ impl Grid {
   }
 
   /// Removes the placements `pick` picks, and cascades to any relative
-  /// placements whose parent was removed (recording cascaded orphan
-  /// image keys in `dropped_images` so the screen frees them when
-  /// unplaced). Returns the image keys of the directly removed placements.
+  /// placements whose parent was removed (recording their image keys in
+  /// `dropped_images`). Returns the image keys of the directly removed
+  /// placements.
   pub fn remove_placements(
     &mut self,
     mut pick: impl FnMut(&Placement) -> bool,
@@ -1261,7 +1261,7 @@ impl Grid {
 
   /// Removes relative placements whose parent placement is no longer on
   /// this grid (transitively), recording their image keys in
-  /// `dropped_images` so unplaced child images are freed.
+  /// `dropped_images`.
   pub fn prune_orphan_placements(&mut self) {
     if !self.placements.iter().any(|p| p.parent.is_some()) {
       return;
