@@ -586,6 +586,7 @@ mod tests {
         bytes: bytes::Bytes::from_static(&[255, 0, 0, 0, 255, 0]),
       },
       commands: Vec::new(),
+      frames: 1,
     });
     grid.add_image(image);
     grid.put_placement(crate::term::image::VisiblePlacement {

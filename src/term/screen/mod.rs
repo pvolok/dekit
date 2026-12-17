@@ -269,6 +269,7 @@ impl Screen {
     }
     self.grid.set_size(size);
     self.alt_grid.set_size(size);
+    self.free_dropped_images();
     if self.modes.inband_resize {
       self.report_size_inband();
     }
@@ -614,15 +615,7 @@ impl Screen {
   fn settle_views(&mut self) {
     self.grid.settle_view();
     self.alt_grid.settle_view();
-    let mut dropped = self.grid.take_dropped_images();
-    dropped.append(&mut self.alt_grid.take_dropped_images());
-    for key in dropped {
-      let placed = self.grid.placements().iter().any(|p| p.key == key)
-        || self.alt_grid.placements().iter().any(|p| p.key == key);
-      if !placed && let Some(image) = self.images.get_by_key(key) {
-        self.images.remove(image.id);
-      }
-    }
+    self.free_dropped_images();
   }
 
   #[cfg(test)]

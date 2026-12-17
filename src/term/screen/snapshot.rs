@@ -1,6 +1,9 @@
 //! The screen in an upgrade snapshot, and back.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+  collections::{HashMap, HashSet},
+  sync::Arc,
+};
 
 use crate::upgrade::snapshot as snap;
 
@@ -13,8 +16,13 @@ use crate::term::{
   grid::{Grid, Pos},
   history::push_run,
   image::{
-    Format, Image, ImageData, ImageKey, ImageStore, Placement, SrcRect,
-    store::{AnimationCommand, AnimationFrame, MAX_STORE_BYTES, fresh_key},
+    Format, Image, ImageData, ImageKey, ImageStore, Placement, RelativeParent,
+    SrcRect,
+    placement::fresh_placement_key,
+    store::{
+      AnimationCommand, AnimationFrame, MAX_STORE_BYTES, fresh_key,
+      last_frame_number,
+    },
   },
   modes::{MouseProtocolEncoding, MouseProtocolMode},
   row::Row,
@@ -201,45 +209,179 @@ fn split_chars(s: &str, n: usize) -> Option<(&str, &str)> {
   Some(s.split_at(end))
 }
 
-fn placement_snapshot(p: &Placement, image_id: u32) -> snap::PlacementSnapshot {
-  snap::PlacementSnapshot {
-    image: image_id,
-    id: p.id,
-    row: p.row,
-    col: p.col,
-    cols: p.cols,
-    rows: p.rows,
-    src: (p.src.x, p.src.y, p.src.w, p.src.h),
-    offset: (p.offset_x, p.offset_y),
-    z: p.z,
-    virtual_: p.virtual_,
-    cells: p.cells,
+fn placements_snapshot(
+  placements: &[Placement],
+  images: &ImageStore,
+) -> Vec<snap::PlacementSnapshot> {
+  // First collect placements whose images still exist (transitively
+  // excluding relative placements whose parent wasn't kept), so indices
+  // into the serialized vector are exact.
+  let mut kept: Vec<(&Placement, u32)> = Vec::new();
+  for p in placements {
+    if let Some(image) = images.get_by_key(p.key) {
+      kept.push((p, image.id));
+    }
   }
+  if kept.iter().any(|(p, _)| p.parent.is_some()) {
+    loop {
+      let uids: HashSet<u64> = kept.iter().map(|(p, _)| p.uid).collect();
+      let before = kept.len();
+      kept.retain(|(p, _)| {
+        p.parent.is_none_or(|parent| uids.contains(&parent.uid))
+      });
+      if kept.len() == before {
+        break;
+      }
+    }
+  }
+  let uid_to_index: HashMap<u64, usize> = kept
+    .iter()
+    .enumerate()
+    .map(|(i, (p, _))| (p.uid, i))
+    .collect();
+  kept
+    .iter()
+    .map(|&(p, image_id)| {
+      let relative = p.parent.and_then(|parent| {
+        let parent_img = images.get_by_key(parent.key)?;
+        let parent_index = uid_to_index.get(&parent.uid).copied()?;
+        Some(snap::RelativePlacementSnapshot {
+          image: parent_img.id,
+          placement: parent.placement,
+          parent_index: Some(parent_index),
+          offset_cols: parent.offset_cols,
+          offset_rows: parent.offset_rows,
+        })
+      });
+      snap::PlacementSnapshot {
+        image: image_id,
+        id: p.id,
+        row: p.row,
+        col: p.col,
+        cols: p.cols,
+        rows: p.rows,
+        src: (p.src.x, p.src.y, p.src.w, p.src.h),
+        offset: (p.offset_x, p.offset_y),
+        z: p.z,
+        virtual_: p.virtual_,
+        cells: p.cells,
+        relative,
+      }
+    })
+    .collect()
 }
 
-fn placement_from_snapshot(
-  p: &snap::PlacementSnapshot,
-  key: ImageKey,
-) -> Placement {
-  Placement {
-    key,
-    id: p.id,
-    row: p.row,
-    col: p.col,
-    cols: p.cols,
-    rows: p.rows,
-    src: SrcRect {
-      x: p.src.0,
-      y: p.src.1,
-      w: p.src.2,
-      h: p.src.3,
-    },
-    offset_x: p.offset.0,
-    offset_y: p.offset.1,
-    z: p.z,
-    virtual_: p.virtual_,
-    cells: p.cells,
+fn placements_from_snapshot(
+  saved: &[snap::PlacementSnapshot],
+  images: &ImageStore,
+) -> Vec<Placement> {
+  // First pass: assign fresh uids and remember original snapshot index.
+  let mut pending: Vec<(
+    usize,
+    Placement,
+    Option<&snap::RelativePlacementSnapshot>,
+  )> = saved
+    .iter()
+    .enumerate()
+    .filter_map(|(orig_idx, p)| {
+      let key = images.key_of(p.image)?;
+      Some((
+        orig_idx,
+        Placement {
+          uid: fresh_placement_key(),
+          key,
+          id: p.id,
+          row: p.row,
+          col: p.col,
+          cols: p.cols,
+          rows: p.rows,
+          src: SrcRect {
+            x: p.src.0,
+            y: p.src.1,
+            w: p.src.2,
+            h: p.src.3,
+          },
+          offset_x: p.offset.0,
+          offset_y: p.offset.1,
+          z: p.z,
+          virtual_: p.virtual_,
+          cells: p.cells,
+          parent: None,
+        },
+        p.relative.as_ref(),
+      ))
+    })
+    .collect();
+  // Second pass: resolve each relative placement's parent uid (never self).
+  let mut by_index: Vec<Option<(u64, ImageKey, u32)>> = vec![None; saved.len()];
+  for &(orig_idx, ref p, _) in &pending {
+    by_index[orig_idx] = Some((p.uid, p.key, p.id));
   }
+  let has_legacy_rel = pending
+    .iter()
+    .any(|(_, _, rel)| rel.is_some_and(|r| r.parent_index.is_none()));
+  let meta: Vec<(usize, u64, ImageKey, u32, bool)> = if has_legacy_rel {
+    pending
+      .iter()
+      .map(|(orig_idx, p, rel)| (*orig_idx, p.uid, p.key, p.id, rel.is_some()))
+      .collect()
+  } else {
+    Vec::new()
+  };
+  let mut resolved = Vec::with_capacity(pending.len());
+  for (orig_idx, mut p, rel) in pending.drain(..) {
+    if let Some(rel) = rel {
+      let Some(parent_key) = images.key_of(rel.image) else {
+        continue;
+      };
+      // Prefer O(1) exact snapshot-local parent_index when present; fall back
+      // to (parent_key, rel.placement) for older snapshots without it.
+      let parent = rel
+        .parent_index
+        .and_then(|pi| {
+          (pi != orig_idx)
+            .then(|| by_index.get(pi).copied().flatten())
+            .flatten()
+            .filter(|&(_, k, _)| k == parent_key)
+            .map(|(uid, _, id)| (uid, id))
+        })
+        .or_else(|| {
+          meta
+            .iter()
+            .find(|&&(oi, _, k, id, is_rel)| {
+              oi != orig_idx
+                && k == parent_key
+                && id == rel.placement
+                && !is_rel
+            })
+            .or_else(|| {
+              meta.iter().find(|&&(oi, _, k, id, _)| {
+                oi != orig_idx && k == parent_key && id == rel.placement
+              })
+            })
+            .or_else(|| {
+              (rel.placement == 0).then(|| {
+                meta
+                  .iter()
+                  .find(|&&(oi, _, k, _, _)| oi != orig_idx && k == parent_key)
+              })?
+            })
+            .map(|&(_, uid, _, id, _)| (uid, id))
+        });
+      let Some((parent_uid, parent_pid)) = parent else {
+        continue;
+      };
+      p.parent = Some(RelativeParent {
+        uid: parent_uid,
+        key: parent_key,
+        placement: parent_pid,
+        offset_cols: rel.offset_cols,
+        offset_rows: rel.offset_rows,
+      });
+    }
+    resolved.push(p);
+  }
+  resolved
 }
 
 fn image_snapshot(image: &Image) -> snap::ImageSnapshot {
@@ -338,6 +480,26 @@ fn image_from_snapshot(saved: &snap::ImageSnapshot) -> anyhow::Result<Image> {
     frames.next().is_none() && controls.next().is_none(),
     "image command order omits commands"
   );
+  let frame_count = commands.iter().fold(1u32, |count, cmd| match cmd {
+    AnimationCommand::Frame(frame) => {
+      let r = last_frame_number(&frame.control);
+      if r == 0 || r > count {
+        count.saturating_add(1)
+      } else {
+        count
+      }
+    }
+    AnimationCommand::Control(control) => {
+      let is_frame_delete = control.starts_with("a=d,")
+        && control
+          .split(',')
+          .any(|pair| pair == "d=f" || pair == "d=F");
+      if !is_frame_delete {
+        return count;
+      }
+      if count > 1 { count - 1 } else { count }
+    }
+  });
   let image = Image {
     key: fresh_key(),
     id: saved.id,
@@ -350,6 +512,7 @@ fn image_from_snapshot(saved: &snap::ImageSnapshot) -> anyhow::Result<Image> {
       &saved.data,
     )?,
     commands,
+    frames: frame_count,
   };
   anyhow::ensure!(
     image.bytes() <= MAX_STORE_BYTES,
@@ -419,15 +582,7 @@ fn grid_snapshot(
     } else {
       grid.row_base()
     },
-    placements: grid
-      .placements()
-      .iter()
-      .filter_map(|p| {
-        images
-          .get_by_key(p.key)
-          .map(|image| placement_snapshot(p, image.id))
-      })
-      .collect(),
+    placements: placements_snapshot(grid.placements(), images),
     placeholder_slots: grid.placeholder_slots().to_vec(),
     image_cells: grid.image_cells(),
   }
@@ -492,15 +647,7 @@ fn grid_from_snapshot(
   }
   grid.cursor_pos = saved.cursor_pos.map(clamp);
   grid.cursor_style = CursorStyle::from_u16(u16::from(saved.cursor_style));
-  let placements = saved
-    .placements
-    .iter()
-    .filter_map(|p| {
-      images
-        .get(p.image)
-        .map(|image| placement_from_snapshot(p, image.key))
-    })
-    .collect();
+  let placements = placements_from_snapshot(&saved.placements, images);
   grid.restore_images(
     saved.row_base,
     placements,
@@ -522,13 +669,18 @@ impl Screen {
       self.cursor_style,
       &self.images,
     );
-    let mut images: Vec<snap::ImageSnapshot> = self
+    // Keep images in transmission order (monotonic `key`) so image-number
+    // stacks (`I=`) and quota eviction order survive snapshots intact.
+    let mut stored_images: Vec<Arc<Image>> = self
       .images
       .keys()
       .filter_map(|key| self.images.get_by_key(key))
-      .map(|image| image_snapshot(&image))
       .collect();
-    images.sort_by_key(|image| image.id);
+    stored_images.sort_by_key(|image| image.key);
+    let images: Vec<snap::ImageSnapshot> = stored_images
+      .iter()
+      .map(|image| image_snapshot(image))
+      .collect();
     let no_links = LinkTable::default();
     let m = &self.modes;
     snap::Screen {

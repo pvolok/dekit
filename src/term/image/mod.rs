@@ -8,5 +8,7 @@ pub mod png;
 pub mod sixel;
 pub mod store;
 
-pub use placement::{Placement, SrcRect, VisiblePlacement};
+pub use placement::{
+  Placement, PlacementKey, RelativeParent, SrcRect, VisiblePlacement,
+};
 pub use store::{Format, Image, ImageData, ImageKey, ImageStore, ImageTable};

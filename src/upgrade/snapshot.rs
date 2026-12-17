@@ -336,6 +336,23 @@ pub mod v2 {
 
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
   #[serde(deny_unknown_fields)]
+  pub struct RelativePlacementSnapshot {
+    /// Parent image's id in `Screen::images`.
+    pub image: u32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub placement: u32,
+    /// Snapshot-local index of the parent placement in `Grid::placements`,
+    /// preserving exact identity across multiple anonymous placements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub offset_cols: i32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub offset_rows: i32,
+  }
+
+  #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+  #[serde(deny_unknown_fields)]
   pub struct PlacementSnapshot {
     /// The image's id in `Screen::images`.
     pub image: u32,
@@ -354,6 +371,9 @@ pub mod v2 {
     /// Drawn into its cells (sixel): erased by writing over them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cells: bool,
+    /// Relative placement parent (`P`/`Q`/`H`/`V`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<RelativePlacementSnapshot>,
   }
 
   #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

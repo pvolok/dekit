@@ -100,10 +100,11 @@ impl Screen {
   /// A kitty image placeholder (U+10EEEE): the cell shows part of the
   /// image whose id is in the foreground color (and placement id in the
   /// underline color). Which part, the diacritics after it say; without
-  /// them it continues the cell to its left.
+  /// them it continues the cell to its left, inheriting its row,
+  /// column + 1, and image id's most significant byte.
   fn write_placeholder(&mut self) {
-    let image_id = color_id(self.style.fg);
-    let placement_id = color_id(self.style.ul);
+    let fg24 = color_id(self.style.fg);
+    let ul24 = color_id(self.style.ul);
     let style = self.style_id();
     let autowrap = self.modes.autowrap;
     let grid = self.grid_mut();
@@ -116,24 +117,31 @@ impl Screen {
       }
     }
     let pos = grid.pos();
-    let Some(slot) = grid.placeholder_slot(image_id, placement_id) else {
-      return;
-    };
-    // Continue the placeholder to the left, if it is one of the same
-    // image: next column, same row.
-    let (row, col) = match pos.col.checked_sub(1).and_then(|c| {
-      grid.drawing_cell(Pos {
+    // Continue the placeholder to the left if it has the same 24-bit
+    // foreground and underline colors: same row, next column, same MSB.
+    let continued = pos.col.checked_sub(1).and_then(|c| {
+      let cell = grid.drawing_cell(Pos {
         row: pos.row,
         col: c,
-      })
-    }) {
-      Some(cell) => match cell.text.kind() {
-        TextKind::Image { slot: s, row, col } if s == slot => {
-          (row, col.saturating_add(1))
-        }
-        _ => (0, 0),
-      },
-      None => (0, 0),
+      })?;
+      let TextKind::Image { slot, row, col } = cell.text.kind() else {
+        return None;
+      };
+      let (l_img, l_pid) = grid.placeholder_ids(slot)?;
+      ((l_img & 0x00FF_FFFF) == fg24 && l_pid == ul24).then_some((
+        slot,
+        row,
+        col.saturating_add(1),
+      ))
+    });
+    let (slot, row, col) = match continued {
+      Some(inherited) => inherited,
+      None => {
+        let Some(slot) = grid.placeholder_slot(fg24, ul24) else {
+          return;
+        };
+        (slot, 0, 0)
+      }
     };
     grid.write_cell(pos, CellText::image(slot, row, col), style);
     grid.col_inc(1);
@@ -142,7 +150,8 @@ impl Screen {
   }
 
   /// Applies a row/column/id diacritic to the placeholder at `pos`;
-  /// false when that cell is not a placeholder.
+  /// false when that cell is not a placeholder. Follows kitty's
+  /// inheritance rules for omitted column and MSB diacritics.
   fn mark_placeholder(&mut self, pos: Pos, mark: u16) -> bool {
     let marks = self.placeholder_marks;
     let grid = self.grid_mut();
@@ -152,19 +161,67 @@ impl Screen {
     let TextKind::Image { slot, row, col } = cell.text.kind() else {
       return false;
     };
+    let Some((cur_img, cur_pid)) = grid.placeholder_ids(slot) else {
+      return true;
+    };
+    let fg24 = cur_img & 0x00FF_FFFF;
+    let left = pos.col.checked_sub(1).and_then(|c| {
+      let cell = grid.drawing_cell(Pos {
+        row: pos.row,
+        col: c,
+      })?;
+      let TextKind::Image {
+        slot: ls,
+        row: lr,
+        col: lc,
+      } = cell.text.kind()
+      else {
+        return None;
+      };
+      let (l_img, l_pid) = grid.placeholder_ids(ls)?;
+      ((l_img & 0x00FF_FFFF) == fg24 && l_pid == cur_pid)
+        .then_some((ls, lr, lc))
+    });
     let text = match marks {
-      0 => CellText::image(slot, mark, col),
-      1 => CellText::image(slot, row, mark),
+      0 => {
+        // Only row diacritic so far: inherit col+1 and MSB if left
+        // cell has the same row; otherwise reset col and MSB to 0.
+        if let Some((ls, lr, lc)) = left
+          && lr == mark
+        {
+          CellText::image(ls, mark, lc.saturating_add(1))
+        } else {
+          let Some(s) = grid.placeholder_slot(fg24, cur_pid) else {
+            return true;
+          };
+          CellText::image(s, mark, 0)
+        }
+      }
+      1 => {
+        // Row and column diacritics: inherit MSB if left cell has the
+        // same row and col == mark - 1; otherwise MSB is 0.
+        if let Some((ls, lr, lc)) = left
+          && lr == row
+          && lc.saturating_add(1) == mark
+        {
+          CellText::image(ls, row, mark)
+        } else {
+          let Some(s) = grid.placeholder_slot(fg24, cur_pid) else {
+            return true;
+          };
+          CellText::image(s, row, mark)
+        }
+      }
       2 => {
-        // The third diacritic is the image id's high byte.
-        let Some((image_id, placement_id)) = grid.placeholder_ids(slot) else {
+        // Third diacritic is the image id's high byte (0..=255).
+        if mark > 0xFF {
+          return true;
+        }
+        let image_id = fg24 | ((mark as u32) << 24);
+        let Some(s) = grid.placeholder_slot(image_id, cur_pid) else {
           return true;
         };
-        let image_id = (image_id & 0x00FF_FFFF) | ((mark as u32 & 0xFF) << 24);
-        match grid.placeholder_slot(image_id, placement_id) {
-          Some(slot) => CellText::image(slot, row, col),
-          None => return true,
-        }
+        CellText::image(s, row, col)
       }
       _ => return true,
     };

@@ -82,6 +82,19 @@ impl ImagePainter {
         delete_image(out, sent.id);
       }
     }
+    // Transmit any newly referenced images in source image-id order so
+    // attached Kitty terminals preserve equal-z stacking order.
+    let mut unsent: Vec<&Image> = frame
+      .placements
+      .iter()
+      .filter(|p| !self.sent.contains_key(&p.key))
+      .filter_map(|p| frame.images.get(&p.key).map(AsRef::as_ref))
+      .collect();
+    unsent.sort_unstable_by_key(|img| (img.id, img.key));
+    unsent.dedup_by_key(|img| img.key);
+    for image in unsent {
+      self.ensure_sent(out, image);
+    }
     // New placements, transmitting their images first.
     for placement in &frame.placements {
       if kept.iter().any(|(shown, _)| shown == placement) {
@@ -144,7 +157,12 @@ fn data_control(action: char, id: u32, data: &ImageData) -> String {
 }
 
 fn transmit(out: &mut Vec<u8>, id: u32, image: &Image) {
-  chunks(out, &data_control('t', id, &image.data), &image.data.bytes);
+  chunks(
+    out,
+    &data_control('t', id, &image.data),
+    "q=2",
+    &image.data.bytes,
+  );
 }
 
 fn send_updates(
@@ -179,13 +197,15 @@ fn send_updates(
         }
       }
     }
-    chunks(out, &control, &data.bytes);
+    // Kitty requires `a=f` on every continuation chunk of an animation frame.
+    chunks(out, &control, "a=f,q=2", &data.bytes);
   }
   sent.commands = image.commands.len();
 }
 
-/// Writes `data` base64-encoded in chunks after `control`.
-fn chunks(out: &mut Vec<u8>, control: &str, data: &[u8]) {
+/// Writes `data` base64-encoded in chunks after `control`, using
+/// `continuation` keys on subsequent chunks.
+fn chunks(out: &mut Vec<u8>, control: &str, continuation: &str, data: &[u8]) {
   let encoded = base64::engine::general_purpose::STANDARD.encode(data);
   let bytes = encoded.as_bytes();
   if bytes.is_empty() {
@@ -197,7 +217,7 @@ fn chunks(out: &mut Vec<u8>, control: &str, data: &[u8]) {
   while offset < bytes.len() {
     let end = (offset + CHUNK).min(bytes.len());
     let more = if end < bytes.len() { 1 } else { 0 };
-    let keys = if first { control } else { "q=2" };
+    let keys = if first { control } else { continuation };
     first = false;
     emit::kitty_graphics(out, &format!("{keys},m={more}"), &bytes[offset..end]);
     offset = end;

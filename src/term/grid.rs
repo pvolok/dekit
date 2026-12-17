@@ -5,7 +5,10 @@
 //! copies the row (`Arc::make_mut`); the interned tables are shared the
 //! same way.
 
-use std::sync::Arc;
+use std::{
+  collections::{HashMap, HashSet},
+  sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +17,10 @@ use super::{
   common::{CursorStyle, Size},
   frame::Tables,
   history::{History, Line},
-  image::{Image, ImageKey, ImageTable, Placement, VisiblePlacement},
+  image::{
+    Image, ImageKey, ImageTable, Placement, PlacementKey, VisiblePlacement,
+    placement::fresh_placement_key,
+  },
   row::Row,
   style::{Link, LinkId, Style, StyleId, StyleTable},
 };
@@ -616,8 +622,9 @@ impl Grid {
       if p.cells {
         dropped.push(p.key);
       }
-      p.virtual_
+      p.virtual_ || p.parent.is_some()
     });
+    self.prune_orphan_placements();
     if !self.extra_images.is_empty() {
       self.extra_images = Arc::default();
     }
@@ -1138,9 +1145,10 @@ impl Grid {
     self.view_offset = 0;
     self.view_above.clear();
     let base = self.row_base;
-    self
-      .placements
-      .retain(|p| p.virtual_ || p.row + u64::from(p.rows) > base);
+    self.placements.retain(|p| {
+      p.virtual_ || p.parent.is_some() || p.row + u64::from(p.rows) > base
+    });
+    self.prune_orphan_placements();
   }
 
   fn refresh_view(&mut self) {
@@ -1170,6 +1178,10 @@ impl Grid {
     &self.placements
   }
 
+  pub fn placements_mut(&mut self) -> &mut [Placement] {
+    &mut self.placements
+  }
+
   /// Cells `cols` of live row `row` are about to be written: a placement
   /// drawn into its cells (sixel) goes if it is one of them.
   fn touch(&mut self, row: u16, start: u16, end: u16) {
@@ -1178,17 +1190,23 @@ impl Grid {
     }
     let abs = self.row_base + u64::from(row);
     let dropped = &mut self.dropped_images;
+    let mut removed = false;
     self.placements.retain(|p| {
       let hit = p.cells
+        && p.parent.is_none()
         && p.row <= abs
         && abs < p.row + u64::from(p.rows)
         && p.col < end
         && start < p.col.saturating_add(p.cols);
       if hit {
         dropped.push(p.key);
+        removed = true;
       }
       !hit
     });
+    if removed {
+      self.prune_orphan_placements();
+    }
   }
 
   /// Images whose cell-bound placements were written over since the last
@@ -1205,21 +1223,264 @@ impl Grid {
     self.placements.retain(f);
   }
 
-  /// Removes the placements `pick` picks; returns their image keys.
+  /// Removes the placements `pick` picks, and cascades to any relative
+  /// placements whose parent was removed (recording cascaded orphan
+  /// image keys in `dropped_images` so the screen frees them when
+  /// unplaced). Returns the image keys of the directly removed placements.
   pub fn remove_placements(
     &mut self,
     mut pick: impl FnMut(&Placement) -> bool,
   ) -> Vec<ImageKey> {
     let mut keys = Vec::new();
+    let mut removed_relative = Vec::new();
     self.placements.retain(|p| {
       if pick(p) {
         keys.push(p.key);
+        if let Some(parent) = p.parent {
+          removed_relative.push((parent.uid, p.key));
+        }
         false
       } else {
         true
       }
     });
+    if !keys.is_empty() {
+      self.prune_orphan_placements();
+      if !removed_relative.is_empty() {
+        let alive: HashSet<PlacementKey> =
+          self.placements.iter().map(|p| p.uid).collect();
+        for (parent_uid, key) in removed_relative {
+          if !alive.contains(&parent_uid) {
+            self.dropped_images.push(key);
+          }
+        }
+      }
+    }
     keys
+  }
+
+  /// Removes relative placements whose parent placement is no longer on
+  /// this grid (transitively), recording their image keys in
+  /// `dropped_images` so unplaced child images are freed.
+  pub fn prune_orphan_placements(&mut self) {
+    if !self.placements.iter().any(|p| p.parent.is_some()) {
+      return;
+    }
+    loop {
+      let mut dropped_any = false;
+      let existing: HashSet<PlacementKey> =
+        self.placements.iter().map(|p| p.uid).collect();
+      let dropped = &mut self.dropped_images;
+      self.placements.retain(|p| {
+        let Some(parent) = p.parent else {
+          return true;
+        };
+        let alive = existing.contains(&parent.uid);
+        if !alive {
+          dropped.push(p.key);
+          dropped_any = true;
+        }
+        alive
+      });
+      if !dropped_any {
+        break;
+      }
+    }
+  }
+
+  /// Resolves the parent placement `(parent_key, parent_id)` on this grid
+  /// (when `parent_id == 0`, matching an anonymous placement first or any
+  /// placement of `parent_key`), checks for cycles and max chain depth,
+  /// and returns `(parent_uid, resolved_parent_id)`.
+  pub fn resolve_relative_parent(
+    &self,
+    child_key: ImageKey,
+    child_id: u32,
+    parent_key: ImageKey,
+    parent_id: u32,
+  ) -> Result<(PlacementKey, u32), &'static str> {
+    use super::image::placement::MAX_RELATIVE_DEPTH;
+    let resolved = if parent_id != 0 {
+      self
+        .placements
+        .iter()
+        .find(|p| p.key == parent_key && p.id == parent_id)
+    } else {
+      self
+        .placements
+        .iter()
+        .find(|p| p.key == parent_key && p.id == 0)
+        .or_else(|| self.placements.iter().find(|p| p.key == parent_key))
+    };
+    let Some(parent_placement) = resolved else {
+      return Err("ENOPARENT:parent placement not found");
+    };
+    let child_uid = (child_id != 0)
+      .then(|| {
+        self
+          .placements
+          .iter()
+          .find(|p| p.key == child_key && p.id == child_id)
+          .map(|p| p.uid)
+      })
+      .flatten();
+    // Walk ancestors from parent to root, checking cycles and depth.
+    let mut cur = parent_placement;
+    let mut ancestors = 1usize;
+    loop {
+      if child_uid == Some(cur.uid) {
+        return Err("ECYCLE:relative placement cycle");
+      }
+      let Some(parent) = cur.parent else {
+        break;
+      };
+      ancestors += 1;
+      if ancestors > MAX_RELATIVE_DEPTH + 1 {
+        return Err("ETOODEEP:relative placement chain too deep");
+      }
+      let Some(next) = self.placements.iter().find(|p| p.uid == parent.uid)
+      else {
+        break;
+      };
+      cur = next;
+    }
+    // If replacing an existing placement, include the deepest subtree
+    // anchored beneath it so total chain length stays within the limit.
+    let descendants = child_uid.map_or(0, |uid| {
+      let mut children: HashMap<PlacementKey, Vec<PlacementKey>> =
+        HashMap::new();
+      for p in &self.placements {
+        if let Some(parent) = p.parent {
+          children.entry(parent.uid).or_default().push(p.uid);
+        }
+      }
+      relative_subtree_depth(uid, &children, 0)
+    });
+    if ancestors + descendants > MAX_RELATIVE_DEPTH {
+      return Err("ETOODEEP:relative placement chain too deep");
+    }
+    Ok((parent_placement.uid, parent_placement.id))
+  }
+
+  /// Builds a `uid -> &Placement` index for O(1) relative-ancestor walks.
+  pub fn placement_index(&self) -> HashMap<PlacementKey, &Placement> {
+    self.placements.iter().map(|p| (p.uid, p)).collect()
+  }
+
+  /// Resolves a non-virtual placement's top-left `(absolute_row, col)`
+  /// coordinates, including relative placements anchored to a classic
+  /// placement or a live virtual placement (`virtual_origins` maps
+  /// virtual placement `uid` to its live-row `(min_row, min_col)`).
+  /// Returns `None` for virtual prototypes themselves.
+  pub fn placement_origin(
+    &self,
+    p: &Placement,
+    by_uid: &HashMap<PlacementKey, &Placement>,
+    virtual_origins: &HashMap<PlacementKey, (i64, i64)>,
+  ) -> Option<(i64, i64)> {
+    if p.virtual_ {
+      return None;
+    }
+    let Some(mut parent) = p.parent else {
+      return Some((p.row as i64, i64::from(p.col)));
+    };
+    let mut off_row = i64::from(parent.offset_rows);
+    let mut off_col = i64::from(parent.offset_cols);
+    for _ in 0..=super::image::placement::MAX_RELATIVE_DEPTH {
+      let anc = *by_uid.get(&parent.uid)?;
+      match anc.parent {
+        Some(next) => {
+          off_row += i64::from(next.offset_rows);
+          off_col += i64::from(next.offset_cols);
+          parent = next;
+        }
+        None => {
+          if anc.virtual_ {
+            let &(vr, vc) = virtual_origins.get(&anc.uid)?;
+            return Some((self.row_base as i64 + vr + off_row, vc + off_col));
+          }
+          return Some((
+            anc.row as i64 + off_row,
+            i64::from(anc.col) + off_col,
+          ));
+        }
+      }
+    }
+    None
+  }
+
+  fn find_virtual_placement(
+    &self,
+    key: ImageKey,
+    placement_id: u32,
+  ) -> Option<&Placement> {
+    if placement_id == 0 {
+      self
+        .placements
+        .iter()
+        .find(|p| p.virtual_ && p.key == key && p.id == 0)
+        .or_else(|| self.placements.iter().find(|p| p.virtual_ && p.key == key))
+    } else {
+      self
+        .placements
+        .iter()
+        .find(|p| p.virtual_ && p.key == key && p.id == placement_id)
+    }
+  }
+
+  /// Minimum `(row, col)` origin on the live screen for each virtual
+  /// placement that has valid placeholder cells.
+  pub fn live_virtual_origins(
+    &self,
+    image_of: &dyn Fn(u32) -> Option<ImageKey>,
+  ) -> HashMap<PlacementKey, (i64, i64)> {
+    let mut origins = HashMap::new();
+    if self.placeholder_slots.is_empty()
+      || !self.placements.iter().any(|p| p.parent.is_some())
+    {
+      return origins;
+    }
+    let slot_targets: Vec<Option<(PlacementKey, u16, u16)>> = self
+      .placeholder_slots
+      .iter()
+      .map(|&(image_id, placement_id)| {
+        let key = image_of(image_id)?;
+        let p = self.find_virtual_placement(key, placement_id)?;
+        Some((p.uid, p.cols, p.rows))
+      })
+      .collect();
+    if slot_targets.iter().all(Option::is_none) {
+      return origins;
+    }
+    for (r, row) in self.rows.iter().enumerate() {
+      for (c, cell) in row.cells.iter().enumerate() {
+        let TextKind::Image {
+          slot,
+          row: ir,
+          col: ic,
+        } = cell.text.kind()
+        else {
+          continue;
+        };
+        let Some(&(uid, cols, rows)) =
+          slot_targets.get(slot as usize).and_then(Option::as_ref)
+        else {
+          continue;
+        };
+        if ir >= rows || ic >= cols {
+          continue;
+        }
+        let (r, c) = (r as i64, c as i64);
+        origins
+          .entry(uid)
+          .and_modify(|(mr, mc): &mut (i64, i64)| {
+            *mr = (*mr).min(r);
+            *mc = (*mc).min(c);
+          })
+          .or_insert((r, c));
+      }
+    }
+    origins
   }
 
   /// Images this grid shows that are not its screen's own (a UI grid
@@ -1243,6 +1504,7 @@ impl Grid {
   /// row it names.
   pub fn put_placement(&mut self, shown: VisiblePlacement) {
     self.placements.push(Placement {
+      uid: fresh_placement_key(),
       key: shown.key,
       id: 0,
       cells: false,
@@ -1255,6 +1517,7 @@ impl Grid {
       offset_y: shown.offset_y,
       z: shown.z,
       virtual_: false,
+      parent: None,
     });
   }
 
@@ -1266,29 +1529,42 @@ impl Grid {
     }
     let base = self.row_base;
     let (top, bottom) = (base + u64::from(top), base + u64::from(bottom));
+    let mut removed = false;
     self.placements.retain_mut(|p| {
-      if p.virtual_ || p.row < top || p.row > bottom {
+      if p.virtual_ || p.parent.is_some() || p.row < top || p.row > bottom {
         return true;
       }
       let moved = p.row as i64 + delta;
       if moved < top as i64 || moved > bottom as i64 {
+        removed = true;
         return false;
       }
       p.row = moved as u64;
       true
     });
+    if removed {
+      self.prune_orphan_placements();
+    }
   }
 
   /// Placements that scrolled out of what history keeps are gone.
   fn drop_scrolled_placements(&mut self) {
-    if self.placements.iter().all(|p| p.virtual_) {
+    if self
+      .placements
+      .iter()
+      .all(|p| p.virtual_ || p.parent.is_some())
+    {
       return;
     }
     let kept = self.max_scrollback() as u64;
     let first = self.row_base.saturating_sub(kept);
-    self
-      .placements
-      .retain(|p| p.virtual_ || p.row + u64::from(p.rows) > first);
+    let before = self.placements.len();
+    self.placements.retain(|p| {
+      p.virtual_ || p.parent.is_some() || p.row + u64::from(p.rows) > first
+    });
+    if self.placements.len() != before {
+      self.prune_orphan_placements();
+    }
   }
 
   /// The slot placeholder cells of image `image_id` (placement
@@ -1304,10 +1580,67 @@ impl Grid {
     }
     if self.placeholder_slots.len() as u32 >= super::cell::MAX_PLACEHOLDER_SLOTS
     {
-      return None;
+      self.compact_placeholder_slots();
+      if let Some(i) = self.placeholder_slots.iter().position(|s| *s == pair) {
+        return Some(i as u32);
+      }
+      if self.placeholder_slots.len() as u32
+        >= super::cell::MAX_PLACEHOLDER_SLOTS
+      {
+        return None;
+      }
     }
     self.placeholder_slots.push(pair);
     Some(self.placeholder_slots.len() as u32 - 1)
+  }
+
+  /// Drops placeholder slots no live cell refers to, remapping the rest,
+  /// so long sessions never hit `MAX_PLACEHOLDER_SLOTS`.
+  fn compact_placeholder_slots(&mut self) {
+    let n = self.placeholder_slots.len();
+    let mut used = vec![false; n];
+    for row in &self.rows {
+      for cell in &row.cells {
+        if let TextKind::Image { slot, .. } = cell.text.kind()
+          && let Some(flag) = used.get_mut(slot as usize)
+        {
+          *flag = true;
+        }
+      }
+    }
+    let mut remap = vec![0u32; n];
+    let mut kept = Vec::new();
+    for (old, &pair) in self.placeholder_slots.iter().enumerate() {
+      if used[old] {
+        remap[old] = kept.len() as u32;
+        kept.push(pair);
+      }
+    }
+    if kept.len() == n {
+      return;
+    }
+    self.placeholder_slots = kept;
+    for row_arc in &mut self.rows {
+      let needs_remap = row_arc
+        .cells
+        .iter()
+        .any(|cell| matches!(cell.text.kind(), TextKind::Image { .. }));
+      if !needs_remap {
+        continue;
+      }
+      let row = Arc::make_mut(row_arc);
+      for cell in &mut row.cells {
+        if let TextKind::Image {
+          slot,
+          row: ir,
+          col: ic,
+        } = cell.text.kind()
+          && let Some(&new_slot) = remap.get(slot as usize)
+        {
+          cell.text = CellText::image(new_slot, ir, ic);
+        }
+      }
+    }
   }
 
   pub fn placeholder_ids(&self, slot: u32) -> Option<(u32, u32)> {
@@ -1363,47 +1696,37 @@ impl Grid {
   }
 
   /// Everything images show in the view (`rows`, as `visible_rows`
-  /// gives them): classic placements on screen, and the rectangles
-  /// placeholder cells draw of virtual ones.
+  /// gives them): classic placements on screen, the rectangles
+  /// placeholder cells draw of virtual ones, and relative placements
+  /// resolved against either.
   pub fn visible_placements(
     &self,
     rows: &[Arc<Row>],
     image_of: &dyn Fn(u32) -> Option<ImageKey>,
   ) -> Vec<VisiblePlacement> {
     let mut out = Vec::new();
-    let height = u64::from(self.size.height);
-    // The absolute row shown on view row 0.
-    let view_top = self.row_base.saturating_sub(self.view_offset as u64);
+    // Signed absolute row shown on view row 0 (can be negative when wrapped
+    // scrollback rows exceed `row_base`).
+    let view_top = self.row_base as i64 - self.view_offset as i64;
+    let has_relative = self
+      .placements
+      .iter()
+      .any(|p| !p.virtual_ && p.parent.is_some());
+    let (by_uid, virtual_origins) = if has_relative {
+      (self.placement_index(), self.live_virtual_origins(image_of))
+    } else {
+      (HashMap::new(), HashMap::new())
+    };
+    // Emit classic and relative placements in their original placement order
+    // so stacking order on equal-z overlaps is preserved.
     for p in &self.placements {
-      if p.virtual_ || p.col >= self.size.width {
-        continue;
+      if let Some((abs_row, left)) =
+        self.placement_origin(p, &by_uid, &virtual_origins)
+        && let Some(shown) =
+          clip_to_view(p, abs_row - view_top, left, self.size)
+      {
+        out.push(shown);
       }
-      let top = p.row as i64 - view_top as i64;
-      let rows = u64::from(p.rows.max(1));
-      if top >= height as i64 || top + rows as i64 <= 0 {
-        continue;
-      }
-      let mut shown = VisiblePlacement {
-        key: p.key,
-        row: top.max(0) as u16,
-        col: p.col,
-        cols: p.cols,
-        rows: p.rows,
-        src: p.src,
-        offset_x: p.offset_x,
-        offset_y: p.offset_y,
-        z: p.z,
-      };
-      if top < 0 {
-        // Starts above the view: the rows above are cut off, and the
-        // source in proportion.
-        let cut = (-top) as u32;
-        let kept = (rows as u32) - cut;
-        shown.rows = kept as u16;
-        shown.src = p.src.part(p.cols, p.rows, 0, cut, u32::from(p.cols), kept);
-        shown.offset_y = 0;
-      }
-      out.push(shown);
     }
     if !self.placeholder_slots.is_empty() {
       self.placeholder_rects(rows, image_of, &mut out);
@@ -1493,27 +1816,28 @@ impl Grid {
       let Some(key) = image_of(image_id) else {
         continue;
       };
-      let Some(p) = self.placements.iter().find(|p| {
-        p.virtual_
-          && p.key == key
-          && (placement_id == 0 || p.id == placement_id)
-      }) else {
+      let Some(p) = self.find_virtual_placement(key, placement_id) else {
         continue;
       };
+      if run.img_row >= p.rows || run.img_col >= p.cols {
+        continue;
+      }
+      let shown_cols = run.cols.min(p.cols - run.img_col);
+      let shown_rows = run.rows.min(p.rows - run.img_row);
       let src = p.src.part(
         p.cols,
         p.rows,
         u32::from(run.img_col),
         u32::from(run.img_row),
-        u32::from(run.cols),
-        u32::from(run.rows),
+        u32::from(shown_cols),
+        u32::from(shown_rows),
       );
       out.push(VisiblePlacement {
         key,
         row: run.row,
         col: run.col,
-        cols: run.cols,
-        rows: run.rows,
+        cols: shown_cols,
+        rows: shown_rows,
         src,
         offset_x: 0,
         offset_y: 0,
@@ -1833,12 +2157,16 @@ impl Grid {
   ) -> (Vec<(usize, Anchor)>, Vec<usize>) {
     let mut anchors = Vec::new();
     let mut gone = Vec::new();
-    if self.placements.iter().all(|p| p.virtual_) {
+    if self
+      .placements
+      .iter()
+      .all(|p| p.virtual_ || p.parent.is_some())
+    {
       return (anchors, gone);
     }
     let base = self.row_base;
     for (pi, p) in self.placements.iter().enumerate() {
-      if p.virtual_ {
+      if p.virtual_ || p.parent.is_some() {
         continue;
       }
       let col = usize::from(p.col);
@@ -1926,6 +2254,7 @@ impl Grid {
     for pi in gone.into_iter().rev() {
       self.placements.remove(pi);
     }
+    self.prune_orphan_placements();
   }
 
   /// Rows from the top up to the last one with content or the cursor.
@@ -2132,6 +2461,69 @@ fn blank_in_place(row: &mut Arc<Row>, width: u16, style: StyleId) {
     Some(row) => row.clear(style),
     None => *row = Arc::new(Row::blank(width, style)),
   }
+}
+
+fn relative_subtree_depth(
+  parent_uid: PlacementKey,
+  children: &HashMap<PlacementKey, Vec<PlacementKey>>,
+  depth: usize,
+) -> usize {
+  if depth > super::image::placement::MAX_RELATIVE_DEPTH {
+    return depth;
+  }
+  let Some(kids) = children.get(&parent_uid) else {
+    return 0;
+  };
+  let mut max = 0;
+  for &kid in kids {
+    let sub = relative_subtree_depth(kid, children, depth + 1);
+    max = max.max(1 + sub);
+  }
+  max
+}
+
+/// Clips a placement positioned at view coordinates `(top, left)` against
+/// the top and left edges of `size`, dropping placements completely
+/// outside the view.
+fn clip_to_view(
+  p: &Placement,
+  top: i64,
+  left: i64,
+  size: Size,
+) -> Option<VisiblePlacement> {
+  let cols = i64::from(p.cols.max(1));
+  let rows = i64::from(p.rows.max(1));
+  if top >= i64::from(size.height)
+    || top + rows <= 0
+    || left >= i64::from(size.width)
+    || left + cols <= 0
+  {
+    return None;
+  }
+  let cut_top = (-top).max(0) as u32;
+  let cut_left = (-left).max(0) as u32;
+  let kept_rows = (rows as u32).saturating_sub(cut_top);
+  let kept_cols = (cols as u32).saturating_sub(cut_left);
+  if kept_rows == 0 || kept_cols == 0 {
+    return None;
+  }
+  let src = if cut_top > 0 || cut_left > 0 {
+    p.src
+      .part(p.cols, p.rows, cut_left, cut_top, kept_cols, kept_rows)
+  } else {
+    p.src
+  };
+  Some(VisiblePlacement {
+    key: p.key,
+    row: top.max(0) as u16,
+    col: left.max(0) as u16,
+    cols: kept_cols as u16,
+    rows: kept_rows as u16,
+    src,
+    offset_x: if cut_left == 0 { p.offset_x } else { 0 },
+    offset_y: if cut_top == 0 { p.offset_y } else { 0 },
+    z: p.z,
+  })
 }
 
 /// Where a placement's top-left cell was before a reflow.
@@ -2488,6 +2880,7 @@ mod tests {
 
   fn placement(row: u64, col: u16) -> Placement {
     Placement {
+      uid: fresh_placement_key(),
       key: 1,
       id: 0,
       row,
@@ -2505,6 +2898,7 @@ mod tests {
       z: 0,
       virtual_: false,
       cells: false,
+      parent: None,
     }
   }
 

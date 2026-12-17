@@ -66,6 +66,7 @@ bytes = "1.5.0"
 log-panics = { version = "2.1.0", features = ["with-backtrace"] }
 scopeguard = "1.2.0"
 itoa = "1"
+miniz_oxide = "0.7"
 rquickjs = { version = "0.12", features = ["full-async"] }
 rustix = { version = "1", features = ["all-apis"] }
 

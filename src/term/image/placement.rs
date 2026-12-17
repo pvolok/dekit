@@ -1,8 +1,19 @@
 //! Where images show: placements on a grid, and what of them a frame
 //! shows.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::store::ImageKey;
 use crate::term::grid::Rect;
+
+/// Unique internal identity of one placement instance, distinguishing
+/// anonymous (`id == 0`) placements of the same image.
+pub type PlacementKey = u64;
+
+pub fn fresh_placement_key() -> PlacementKey {
+  static NEXT: AtomicU64 = AtomicU64::new(1);
+  NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A rectangle of an image's pixels; `w == 0 || h == 0` is the whole
 /// image.
@@ -54,10 +65,29 @@ impl SrcRect {
   }
 }
 
+/// Maximum chain depth of relative placements (kitty requires at least 8).
+pub const MAX_RELATIVE_DEPTH: usize = 8;
+
+/// The parent placement a relative placement is positioned against
+/// (`P`, `Q`, `H`, `V`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelativeParent {
+  /// Internal unique identity of the resolved parent placement.
+  pub uid: PlacementKey,
+  pub key: ImageKey,
+  /// Resolved protocol placement id of the parent placement (may be 0
+  /// when the parent itself was anonymous).
+  pub placement: u32,
+  pub offset_cols: i32,
+  pub offset_rows: i32,
+}
+
 /// A classic placement on a grid, anchored to an absolute row (rows
 /// count from the first the grid ever had, so it scrolls with its line).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Placement {
+  /// Internal unique identity of this placement instance.
+  pub uid: PlacementKey,
   pub key: ImageKey,
   /// The program's placement id (`p`), 0 when none.
   pub id: u32,
@@ -75,6 +105,9 @@ pub struct Placement {
   /// Drawn into its cells, as a sixel image is: it goes once any of them
   /// is written over, the way a program erases such an image.
   pub cells: bool,
+  /// Relative placement (`P`, `Q`, `H`, `V`): positioned relative to its
+  /// parent placement rather than at `(row, col)`.
+  pub parent: Option<RelativeParent>,
 }
 
 /// A placement as a frame shows it: in view coordinates, clipped.
@@ -136,11 +169,13 @@ impl VisiblePlacement {
 
 /// How many cells an image takes, from the program's request and the
 /// cell size: both given, one given (the other keeps the aspect ratio),
-/// or neither (its natural pixel size).
+/// or neither (its natural pixel size plus any sub-cell offset).
 pub fn cell_size(
   src: SrcRect,
   cols: u32,
   rows: u32,
+  offset_x: u32,
+  offset_y: u32,
   cell_px: (u16, u16),
 ) -> (u16, u16) {
   let (cw, ch) = (u32::from(cell_px.0.max(1)), u32::from(cell_px.1.max(1)));
@@ -159,7 +194,14 @@ pub fn cell_size(
       let px_w = w * px_h / h;
       (clamp(px_w.div_ceil(cw as u64)), clamp(r as u64))
     }
-    _ => (clamp(w.div_ceil(cw as u64)), clamp(h.div_ceil(ch as u64))),
+    _ => {
+      let ox = offset_x.min(cw - 1) as u64;
+      let oy = offset_y.min(ch - 1) as u64;
+      (
+        clamp((w + ox).div_ceil(cw as u64)),
+        clamp((h + oy).div_ceil(ch as u64)),
+      )
+    }
   }
 }
 
@@ -175,10 +217,12 @@ mod tests {
       w: 100,
       h: 50,
     };
-    assert_eq!(cell_size(src, 0, 0, (10, 20)), (10, 3));
-    assert_eq!(cell_size(src, 5, 0, (10, 20)), (5, 2));
-    assert_eq!(cell_size(src, 0, 5, (10, 20)), (20, 5));
-    assert_eq!(cell_size(src, 3, 7, (10, 20)), (3, 7));
+    assert_eq!(cell_size(src, 0, 0, 0, 0, (10, 20)), (10, 3));
+    assert_eq!(cell_size(src, 0, 0, 5, 11, (10, 20)), (11, 4));
+    assert_eq!(cell_size(src, 0, 0, u32::MAX, u32::MAX, (10, 20)), (11, 4));
+    assert_eq!(cell_size(src, 5, 0, 0, 0, (10, 20)), (5, 2));
+    assert_eq!(cell_size(src, 0, 5, 0, 0, (10, 20)), (20, 5));
+    assert_eq!(cell_size(src, 3, 7, 0, 0, (10, 20)), (3, 7));
     assert_eq!(
       SrcRect::default().resolve(40, 30),
       SrcRect {

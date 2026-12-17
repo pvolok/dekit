@@ -102,6 +102,7 @@ impl Screen {
     };
     let id = self.images.allocate_id();
     let stored = self.images.insert(id, 0, data);
+    self.prune_evicted_images();
     let command = crate::term::image::kitty::Command {
       action: b'T',
       quiet: 2,
@@ -109,7 +110,7 @@ impl Screen {
       ..crate::term::image::kitty::Command::default()
     };
     // A sixel image lives in its cells: writing over them erases it.
-    self.place_image(&stored, &command, true);
+    let _ = self.place_image(&stored, &command, true);
     // Sixel leaves the cursor on the line after the image.
     let style = self.style_id();
     let (left, _) = self.grid().margins();

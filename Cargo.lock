@@ -534,6 +534,7 @@ dependencies = [
  "libc",
  "log",
  "log-panics",
+ "miniz_oxide",
  "notify",
  "phf 0.12.1",
  "proptest",

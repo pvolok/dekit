@@ -101,6 +101,8 @@ pub struct Image {
   pub number: u32,
   pub data: ImageData,
   pub commands: Vec<AnimationCommand>,
+  /// Total number of animation frames (1 for the root frame alone).
+  pub frames: u32,
 }
 
 impl Image {
@@ -125,11 +127,26 @@ pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub struct ImageStore {
   by_id: HashMap<u32, ImageKey>,
-  by_number: HashMap<u32, ImageKey>,
+  /// Images per number (`I`), oldest to newest; lookups take the newest.
+  by_number: HashMap<u32, Vec<ImageKey>>,
   images: Arc<ImageTable>,
   bytes: usize,
   /// The next id to give an image transmitted by number.
   next_id: u32,
+  /// Keys evicted by `enforce_quota` since the last `take_evicted`.
+  evicted: Vec<ImageKey>,
+}
+
+/// Result of deleting a single animation frame (`d=f` / `d=F`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameDeleteOutcome {
+  /// Unknown image/frame, or `d=f` on a single-frame image (preserved).
+  Noop,
+  /// Deleted one frame from a multi-frame image.
+  DeletedFrame,
+  /// `d=F` deleted the sole frame: the image has been removed and its
+  /// placements should be removed too.
+  RemoveImage(ImageKey),
 }
 
 impl ImageStore {
@@ -145,17 +162,54 @@ impl ImageStore {
       .cloned()
   }
 
+  pub fn get_ref(&self, id: u32) -> Option<&Image> {
+    self
+      .by_id
+      .get(&id)
+      .and_then(|key| self.images.get(key))
+      .map(Arc::as_ref)
+  }
+
   /// The key of the image with id `id`.
   pub fn key_of(&self, id: u32) -> Option<ImageKey> {
     self.by_id.get(&id).copied()
+  }
+
+  /// Keys of all stored images whose id is in `lo..=hi`.
+  pub fn keys_in_id_range(&self, lo: u32, hi: u32) -> Vec<ImageKey> {
+    if lo > hi {
+      return Vec::new();
+    }
+    self
+      .by_id
+      .iter()
+      .filter(|&(&id, _)| id >= lo && id <= hi)
+      .map(|(_, &key)| key)
+      .collect()
   }
 
   pub fn get_by_number(&self, number: u32) -> Option<Arc<Image>> {
     self
       .by_number
       .get(&number)
+      .and_then(|keys| keys.last())
       .and_then(|key| self.images.get(key))
       .cloned()
+  }
+
+  pub fn get_by_number_ref(&self, number: u32) -> Option<&Image> {
+    self
+      .by_number
+      .get(&number)
+      .and_then(|keys| keys.last())
+      .and_then(|key| self.images.get(key))
+      .map(Arc::as_ref)
+  }
+
+  /// Keys evicted by quota enforcement since the last call, for screens
+  /// to remove their placements (and relative children).
+  pub fn take_evicted(&mut self) -> Vec<ImageKey> {
+    std::mem::take(&mut self.evicted)
   }
 
   pub fn get_by_key(&self, key: ImageKey) -> Option<Arc<Image>> {
@@ -207,24 +261,71 @@ impl ImageStore {
       number,
       data,
       commands: Vec::new(),
+      frames: 1,
     });
     self.bytes += image.bytes();
     self.by_id.insert(id, image.key);
     if number != 0 {
-      self.by_number.insert(number, image.key);
+      self.by_number.entry(number).or_default().push(image.key);
     }
     Arc::make_mut(&mut self.images).insert(image.key, image.clone());
     self.enforce_quota(image.key);
     image
   }
 
+  /// Adds an animation frame: creates a new frame when `target_frame` is
+  /// 0 or greater than the current frame count, or edits the existing
+  /// 1-based frame when `1 <= target_frame <= frames`. Returns the
+  /// affected 1-based frame number.
+  /// Adds an animation frame (`a=f`). When `target_frame == 0` or
+  /// `target_frame > frames`, creates a new frame and increments
+  /// `frames`; otherwise edits `target_frame` in place. Returns the
+  /// 1-based frame number that was created or edited.
+  pub fn append_frame(
+    &mut self,
+    id: u32,
+    frame: AnimationFrame,
+    target_frame: u32,
+  ) -> Result<u32, &'static str> {
+    let key = self.push_command(id, AnimationCommand::Frame(frame))?;
+    let table = Arc::make_mut(&mut self.images);
+    let img = Arc::make_mut(table.get_mut(&key).expect("image checked above"));
+    let frame_num = if target_frame == 0 || target_frame > img.frames {
+      img.frames = img.frames.saturating_add(1);
+      img.frames
+    } else {
+      target_frame
+    };
+    self.enforce_quota(key);
+    Ok(frame_num)
+  }
+
   /// Adds an animation operation. Refuse growth beyond the quota before
   /// changing the image, including histories made only of controls.
+  /// Frame additions keep `Image::frames` consistent with `append_frame`.
   pub fn append(
     &mut self,
     id: u32,
     command: AnimationCommand,
   ) -> Result<(), &'static str> {
+    match command {
+      AnimationCommand::Frame(frame) => {
+        let target = last_frame_number(&frame.control);
+        self.append_frame(id, frame, target).map(|_| ())
+      }
+      AnimationCommand::Control(_) => {
+        let key = self.push_command(id, command)?;
+        self.enforce_quota(key);
+        Ok(())
+      }
+    }
+  }
+
+  fn push_command(
+    &mut self,
+    id: u32,
+    command: AnimationCommand,
+  ) -> Result<ImageKey, &'static str> {
     let Some(key) = self.by_id.get(&id).copied() else {
       return Err("ENOENT:no such image");
     };
@@ -237,8 +338,46 @@ impl ImageStore {
     let image = table.get_mut(&key).expect("image checked above");
     Arc::make_mut(image).commands.push(command);
     self.bytes += added;
+    Ok(key)
+  }
+
+  /// Deletes a single animation frame (`d=f` / `d=F`). Per Kitty's rules,
+  /// out-of-range frame numbers clamp to the last frame (and `0` defaults to
+  /// `1`). On a multi-frame image, records the control command in arrival
+  /// order and decrements `frames`; on a sole frame, `d=f` preserves it
+  /// while `d=F` removes the image from the store.
+  pub fn delete_frame(
+    &mut self,
+    id: u32,
+    free: bool,
+    control: String,
+  ) -> Result<FrameDeleteOutcome, &'static str> {
+    let Some(key) = self.by_id.get(&id).copied() else {
+      return Ok(FrameDeleteOutcome::Noop);
+    };
+    let Some(image) = self.images.get(&key) else {
+      return Ok(FrameDeleteOutcome::Noop);
+    };
+    if image.frames <= 1 {
+      if free {
+        self.remove(id);
+        return Ok(FrameDeleteOutcome::RemoveImage(key));
+      }
+      return Ok(FrameDeleteOutcome::Noop);
+    }
+    let command = AnimationCommand::Control(control);
+    let added = command.bytes();
+    if added > MAX_STORE_BYTES.saturating_sub(image.bytes()) {
+      return Err("ENOSPC:animation exceeds image store quota");
+    }
+    let table = Arc::make_mut(&mut self.images);
+    let image = table.get_mut(&key).expect("image checked above");
+    let img = Arc::make_mut(image);
+    img.commands.push(command);
+    img.frames -= 1;
+    self.bytes += added;
     self.enforce_quota(key);
-    Ok(())
+    Ok(FrameDeleteOutcome::DeletedFrame)
   }
 
   pub fn remove(&mut self, id: u32) -> Option<ImageKey> {
@@ -251,7 +390,10 @@ impl ImageStore {
     if let Some(image) = Arc::make_mut(&mut self.images).remove(&key) {
       self.bytes = self.bytes.saturating_sub(image.bytes());
       self.by_id.retain(|_, k| *k != key);
-      self.by_number.retain(|_, k| *k != key);
+      self.by_number.retain(|_, keys| {
+        keys.retain(|k| *k != key);
+        !keys.is_empty()
+      });
     }
   }
 
@@ -267,7 +409,9 @@ impl ImageStore {
       else {
         break;
       };
-      self.remove_key(*oldest);
+      let oldest = *oldest;
+      self.remove_key(oldest);
+      self.evicted.push(oldest);
     }
   }
 
@@ -276,7 +420,11 @@ impl ImageStore {
     self.bytes += image.bytes();
     self.by_id.insert(image.id, image.key);
     if image.number != 0 {
-      self.by_number.insert(image.number, image.key);
+      self
+        .by_number
+        .entry(image.number)
+        .or_default()
+        .push(image.key);
     }
     Arc::make_mut(&mut self.images).insert(image.key, Arc::new(image));
   }
@@ -285,6 +433,17 @@ impl ImageStore {
 /// A fresh identity for an image restored or composed.
 pub fn fresh_key() -> ImageKey {
   next_key()
+}
+
+/// Parses the last `r=<n>` key in a replay control string, matching the
+/// live parser's last-value-wins precedence.
+pub(crate) fn last_frame_number(control: &str) -> u32 {
+  control
+    .split(',')
+    .filter_map(|pair| pair.strip_prefix("r="))
+    .filter_map(|val| val.parse::<u32>().ok())
+    .next_back()
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -360,5 +519,7 @@ mod tests {
     assert_eq!(store.len(), 1);
     assert!(store.bytes() <= MAX_STORE_BYTES);
     assert_eq!(store.bytes(), store.get(2).unwrap().bytes());
+    assert_eq!(store.take_evicted().len(), 1);
+    assert!(store.take_evicted().is_empty());
   }
 }
