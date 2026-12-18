@@ -646,19 +646,9 @@ impl TaskScreen {
     let modes = self.screen.observed_modes();
 
     if modes.mouse != MouseProtocolMode::None && self.copy.is_none() {
-      if mouse_forwarded(modes.mouse, event.kind) {
-        let mut event = event;
-        // X10 mode predates modifier reporting.
-        if modes.mouse == MouseProtocolMode::Press {
-          event.mods = KeyMods::NONE;
-        }
-        let mut seq = Vec::new();
-        emit::mouse(
-          &mut seq,
-          &event,
-          modes.mouse_encoding,
-          self.screen.cell_pixels(),
-        );
+      let mut seq = Vec::new();
+      self.screen.encode_mouse(&mut seq, event);
+      if !seq.is_empty() {
         effects.push(TaskScreenEffect::Write(seq));
       }
       return;
@@ -953,44 +943,6 @@ impl TaskScreen {
       effects.push(TaskScreenEffect::Resize(size));
     }
     changed
-  }
-}
-
-/// Whether the child asked to receive this kind of mouse event under the
-/// mouse mode it enabled.
-fn mouse_forwarded(mode: MouseProtocolMode, kind: MouseEventKind) -> bool {
-  match mode {
-    MouseProtocolMode::None => false,
-    MouseProtocolMode::Press => match kind {
-      MouseEventKind::Down(_)
-      | MouseEventKind::ScrollDown
-      | MouseEventKind::ScrollUp
-      | MouseEventKind::ScrollLeft
-      | MouseEventKind::ScrollRight => true,
-      MouseEventKind::Up(_)
-      | MouseEventKind::Drag(_)
-      | MouseEventKind::Moved => false,
-    },
-    MouseProtocolMode::PressRelease => match kind {
-      MouseEventKind::Down(_)
-      | MouseEventKind::Up(_)
-      | MouseEventKind::ScrollDown
-      | MouseEventKind::ScrollUp
-      | MouseEventKind::ScrollLeft
-      | MouseEventKind::ScrollRight => true,
-      MouseEventKind::Drag(_) | MouseEventKind::Moved => false,
-    },
-    MouseProtocolMode::ButtonMotion => match kind {
-      MouseEventKind::Down(_)
-      | MouseEventKind::Up(_)
-      | MouseEventKind::ScrollDown
-      | MouseEventKind::Drag(_)
-      | MouseEventKind::ScrollUp
-      | MouseEventKind::ScrollLeft
-      | MouseEventKind::ScrollRight => true,
-      MouseEventKind::Moved => false,
-    },
-    MouseProtocolMode::AnyMotion => true,
   }
 }
 

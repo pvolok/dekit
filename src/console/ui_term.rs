@@ -83,14 +83,21 @@ pub fn render_term(
     render_copied(copied.chars, shown, grid, &theme.palette);
   }
 
-  if active
-    && let Some(cursor) = frame.cursor
-    && cursor.col < inner.width
-    && cursor.row < inner.height
+  if active {
+    place_cursor(frame, inner, grid);
+  }
+}
+
+/// Puts the grid's cursor where the frame's is, drawn over `area`, when
+/// it shows there.
+pub fn place_cursor(frame: &Frame, area: Rect, grid: &mut Grid) {
+  if let Some(cursor) = frame.cursor
+    && cursor.col < area.width
+    && cursor.row < area.height
   {
     grid.cursor_pos = Some(Pos {
-      col: inner.x + cursor.col,
-      row: inner.y + cursor.row,
+      col: area.x + cursor.col,
+      row: area.y + cursor.row,
     });
     grid.cursor_style = frame.cursor_style;
   }

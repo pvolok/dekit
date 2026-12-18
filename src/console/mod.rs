@@ -1,6 +1,7 @@
 pub mod action;
 pub mod app;
 pub mod app_layout;
+pub mod editor;
 pub mod host;
 pub mod keymap;
 pub mod link;

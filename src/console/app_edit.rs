@@ -217,6 +217,44 @@ impl App {
         self.yank(text);
         self.toast(toast, false);
       }
+      ModalResult::Edit { text, suffix, size } => {
+        self.edit_for_modal(text, suffix, size)
+      }
+    }
+  }
+
+  /// Opens the user's editor for the modal that asked, which shows it,
+  /// then gives it the text back while it is open.
+  fn edit_for_modal(
+    &mut self,
+    text: String,
+    suffix: &'static str,
+    size: crate::term::Size,
+  ) {
+    let issuer = self.modal_seq;
+    let poster = self.poster();
+    let render = poster.clone();
+    let opened = crate::console::editor::Editor::open(
+      &text,
+      suffix,
+      size,
+      move || render.post(|app| app.dirty = true),
+      move |edited| {
+        poster.post(move |app| {
+          if issuer == app.modal_seq
+            && let Some(modal) = &mut app.modal
+          {
+            modal.edited(edited.map_err(|err| format!("{err:#}")));
+            app.dirty = true;
+          }
+        })
+      },
+    );
+    if let Some(modal) = &mut self.modal {
+      match opened {
+        Ok(editor) => modal.editor(editor),
+        Err(err) => modal.edited(Err(format!("{err:#}"))),
+      }
     }
   }
 

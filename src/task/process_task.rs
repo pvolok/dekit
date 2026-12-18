@@ -35,7 +35,7 @@ use crate::task::ready::command;
 use crate::task::ready::wait_sd_notify;
 use crate::task::ready::{ReadyCheck, ReadyConfig, wait_ready};
 use crate::term::key::Key;
-use crate::term::vt::emit::{self, KeyEncodeModes};
+use crate::term::vt::emit;
 use crate::term::{Screen, ScreenHandle, Winsize};
 use crate::upgrade::snapshot as snap;
 
@@ -960,15 +960,8 @@ async fn send_key(
   key: Key,
   buf: &mut Vec<u8>,
 ) {
-  // Keys are encoded as the program asked: the kitty flags it pushed,
-  // or the legacy encoding.
-  let modes = KeyEncodeModes {
-    kitty_flags: vt.kitty_flags(),
-    application_cursor_keys: vt.application_cursor(),
-    newline_mode: vt.modes().newline,
-  };
   buf.clear();
-  emit::key(buf, &key, modes);
+  vt.encode_key(buf, &key);
   if !buf.is_empty() {
     process.write_all(buf).await.log_ignore();
   }

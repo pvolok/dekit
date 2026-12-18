@@ -25,10 +25,12 @@ use super::{
   frame::{Frame, FrameColors, Tables},
   grid::{Grid, Pos},
   image::{ImageStore, kitty::Pending},
+  key::{Key, KeyMods},
   modes::{MouseProtocolEncoding, MouseProtocolMode, ObservedModes},
+  mouse::{MouseEvent, MouseEventKind},
   palette::Palette,
   style::{Link, LinkId, Style, StyleId, StyleTable},
-  vt::{Scanner, Seq, emit},
+  vt::{Scanner, Seq, emit, emit::KeyEncodeModes},
 };
 
 /// The active grid's style table as frames show it, with the screen
@@ -475,6 +477,30 @@ impl Screen {
     }
   }
 
+  /// Writes `key` as the program asked for it: the kitty flags it
+  /// pushed, or the legacy encoding.
+  pub fn encode_key(&self, out: &mut Vec<u8>, key: &Key) {
+    let modes = KeyEncodeModes {
+      kitty_flags: self.kitty_flags(),
+      application_cursor_keys: self.application_cursor(),
+      newline_mode: self.modes.newline,
+    };
+    emit::key(out, key, modes);
+  }
+
+  /// Writes a mouse report, at the screen's own cells, when the program
+  /// asked for this kind of event.
+  pub fn encode_mouse(&self, out: &mut Vec<u8>, mut event: MouseEvent) {
+    if !mouse_forwarded(self.mouse_mode, event.kind) {
+      return;
+    }
+    // X10 mode predates modifier reporting.
+    if self.mouse_mode == MouseProtocolMode::Press {
+      event.mods = KeyMods::NONE;
+    }
+    emit::mouse(out, &event, self.mouse_encoding, self.cell_pixels());
+  }
+
   /// Whether a synchronized update is holding paints.
   pub fn in_sync_update(&self) -> bool {
     self.modes.sync
@@ -846,3 +872,41 @@ impl Screen {
 mod graphics_tests;
 #[cfg(test)]
 mod tests;
+
+/// Whether the child asked to receive this kind of mouse event under the
+/// mouse mode it enabled.
+fn mouse_forwarded(mode: MouseProtocolMode, kind: MouseEventKind) -> bool {
+  match mode {
+    MouseProtocolMode::None => false,
+    MouseProtocolMode::Press => match kind {
+      MouseEventKind::Down(_)
+      | MouseEventKind::ScrollDown
+      | MouseEventKind::ScrollUp
+      | MouseEventKind::ScrollLeft
+      | MouseEventKind::ScrollRight => true,
+      MouseEventKind::Up(_)
+      | MouseEventKind::Drag(_)
+      | MouseEventKind::Moved => false,
+    },
+    MouseProtocolMode::PressRelease => match kind {
+      MouseEventKind::Down(_)
+      | MouseEventKind::Up(_)
+      | MouseEventKind::ScrollDown
+      | MouseEventKind::ScrollUp
+      | MouseEventKind::ScrollLeft
+      | MouseEventKind::ScrollRight => true,
+      MouseEventKind::Drag(_) | MouseEventKind::Moved => false,
+    },
+    MouseProtocolMode::ButtonMotion => match kind {
+      MouseEventKind::Down(_)
+      | MouseEventKind::Up(_)
+      | MouseEventKind::ScrollDown
+      | MouseEventKind::Drag(_)
+      | MouseEventKind::ScrollUp
+      | MouseEventKind::ScrollLeft
+      | MouseEventKind::ScrollRight => true,
+      MouseEventKind::Moved => false,
+    },
+    MouseProtocolMode::AnyMotion => true,
+  }
+}

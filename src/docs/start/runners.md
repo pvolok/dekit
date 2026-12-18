@@ -69,6 +69,13 @@ resets the field to the config's value: on an environment variable just
 that one, on the empty row after them all of them. The values of variables
 are hidden; `<Space>` on one, or a click, shows it.
 
+`<M-e>` or `<C-x><C-e>` opens the field in your editor, inside the
+dialog: `$VISUAL`, else `$EDITOR`, else `vi`. Save and quit to take the
+text back on one line: a line that ends in `\` goes on with the next, as
+in the shell, and other line breaks become spaces. Quit with an error, as
+vim's `:cq`, to leave the field as it was. Editors that open a window of
+their own need to wait for it to close, as `code --wait` does.
+
 A duplicate is a task of its own: it has what the original has at that
 moment, and nothing done to the original later changes it.
 

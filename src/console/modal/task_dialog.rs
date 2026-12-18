@@ -18,8 +18,10 @@ use crate::command::Command;
 use crate::config::duration::parse_duration;
 use crate::config::stop_signal::{Sig, StopSignal};
 use crate::console::{
+  editor::Editor,
   keymap::Keymap,
   theme::Theme,
+  ui_term,
   widgets::{
     border::draw_hints,
     form::{Completion, Field, FieldKind, Form, FormEvent},
@@ -105,6 +107,10 @@ pub struct TaskDialog {
   error: Option<String>,
   submission: Submission,
   buttons: [Rect; 2],
+  /// Inside the border, as last drawn: where an editor goes.
+  body: Rect,
+  /// The editor the focused field is out in.
+  editor: Option<Editor>,
 }
 
 /// The ready checks: config key, how the dialog says it, and what the
@@ -234,6 +240,8 @@ impl TaskDialog {
       error: None,
       submission: Submission::Idle,
       buttons: [Rect::default(); 2],
+      body: Rect::default(),
+      editor: None,
     };
     let here = &dialog.here;
     let stop = here.stop.parts().unwrap_or_default();
@@ -1041,6 +1049,15 @@ fn env_name(row: &str) -> &str {
   row.split_once('=').map_or(row, |(name, _)| name).trim()
 }
 
+/// The editor's screen over `area`, with its cursor.
+fn render_editor(editor: &Editor, area: Rect, grid: &mut Grid, theme: &Theme) {
+  editor.resize(area.size());
+  let frame = editor.frame();
+  ui_term::render_frame(&frame, area, grid, &theme.palette);
+  grid.cursor_pos = None;
+  ui_term::place_cursor(&frame, area, grid);
+}
+
 fn stop_options() -> Vec<String> {
   let options = SIGNALS.into_iter().chain([STOP_KEYS, STOP_CMD]);
   options.map(String::from).collect()
@@ -1049,6 +1066,10 @@ fn stop_options() -> Vec<String> {
 impl Modal for TaskDialog {
   fn handle_key(&mut self, key: &Key) -> ModalResult {
     if self.busy() {
+      return ModalResult::Keep;
+    }
+    if let Some(editor) = &self.editor {
+      editor.key(key.clone());
       return ModalResult::Keep;
     }
     if (key.code, key.mods) == (KeyCode::Char('r'), KeyMods::CONTROL) {
@@ -1061,11 +1082,43 @@ impl Modal for TaskDialog {
       FormEvent::Submit => self.submit(),
       FormEvent::Cancel => ModalResult::Close,
       FormEvent::Keep => ModalResult::Keep,
+      FormEvent::Edit => match self.form.focused() {
+        Some(field) => ModalResult::Edit {
+          text: field.value().to_string(),
+          // The command is shell, for the editor to color.
+          suffix: if field.id == "cmd" { ".sh" } else { ".txt" },
+          size: self.body.size(),
+        },
+        None => ModalResult::Keep,
+      },
+    }
+  }
+
+  fn editor(&mut self, editor: Editor) {
+    self.editor = Some(editor);
+  }
+
+  fn edited(&mut self, edited: Result<String, String>) {
+    self.editor = None;
+    match edited {
+      Ok(text) => {
+        self.form.edited(&text);
+        self.error = None;
+        self.update();
+      }
+      Err(err) => self.error = Some(err),
     }
   }
 
   fn handle_mouse(&mut self, mouse: &MouseEvent) -> ModalResult {
     if self.busy() {
+      return ModalResult::Keep;
+    }
+    if let Some(editor) = &self.editor {
+      let (x, y) = (mouse.x as u16, mouse.y as u16);
+      if self.body.contains(x, y) {
+        editor.mouse(mouse.clone().translate(self.body));
+      }
       return ModalResult::Keep;
     }
     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1083,6 +1136,10 @@ impl Modal for TaskDialog {
   }
 
   fn handle_paste(&mut self, text: &str) -> ModalResult {
+    if let Some(editor) = &self.editor {
+      editor.paste(text);
+      return ModalResult::Keep;
+    }
     if !self.busy() {
       self.form.paste(text);
       self.update();
@@ -1094,7 +1151,7 @@ impl Modal for TaskDialog {
   /// what is being saved.
   fn click_outside(&mut self) -> ModalResult {
     let edited = self.form.fields.iter().any(|field| field.touched);
-    if self.busy() || edited {
+    if self.busy() || edited || self.editor.is_some() {
       ModalResult::Keep
     } else {
       ModalResult::Close
@@ -1145,6 +1202,13 @@ impl Modal for TaskDialog {
     let area = self.area(grid.area());
     let style = theme.block.modal();
     let mut block = style.draw(grid, area);
+    self.body = block.inner();
+    if let Some(editor) = &self.editor {
+      let label = self.form.focused_label().trim();
+      let title = format!(" {} -> {label} ", self.title().trim());
+      block.title(&title, style.title);
+      return render_editor(editor, self.body, grid, theme);
+    }
     block.title(self.title(), style.title);
     let mut inner = block.inner().inner((0, 1));
     if let Some(note) = self.note() {
@@ -1181,8 +1245,15 @@ impl Modal for TaskDialog {
 
     let submit = self.action().to_lowercase();
     let mut hints = vec![("<Tab>", "next")];
-    if self.form.focused().is_some_and(|f| f.mask().is_some()) {
-      hints.push(("<Space>", "show the value"));
+    match self.form.focused() {
+      Some(f) if f.mask().is_some() => {
+        hints.push(("<Space>", "show the value"))
+      }
+      Some(Field {
+        kind: FieldKind::Text { .. },
+        ..
+      }) => hints.push(("<M-e>", "editor")),
+      _ => (),
     }
     match self.form.focused().map(|f| &f.kind) {
       Some(FieldKind::Text { complete, .. })

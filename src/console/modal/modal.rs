@@ -22,6 +22,15 @@ pub enum ModalResult {
     text: String,
     toast: &'static str,
   },
+  /// Keep the modal open, and edit the text in the user's editor, in a
+  /// file named to end in `suffix`, on a screen of `size`: the modal
+  /// shows it (`Modal::editor`), then gets the text back
+  /// (`Modal::edited`).
+  Edit {
+    text: String,
+    suffix: &'static str,
+    size: crate::term::Size,
+  },
 }
 
 /// Commands a modal issued, one of which failed.
@@ -69,6 +78,12 @@ pub trait Modal: Send {
       Err(_) => ModalResult::Keep,
     }
   }
+
+  /// The editor it asked for, open until it exits or is dropped.
+  fn editor(&mut self, _editor: crate::console::editor::Editor) {}
+
+  /// The text it asked to edit, as the editor left it, or why not.
+  fn edited(&mut self, _edited: Result<String, String>) {}
 
   /// What the runner gives a task added now where its entry says
   /// nothing.

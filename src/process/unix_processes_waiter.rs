@@ -53,7 +53,7 @@ fn fatal() -> ! {
   std::process::abort()
 }
 
-fn exit_info(status: WaitStatus) -> ExitInfo {
+pub(crate) fn exit_info(status: WaitStatus) -> ExitInfo {
   ExitInfo {
     code: status.exit_status(),
     signal: status.terminating_signal(),

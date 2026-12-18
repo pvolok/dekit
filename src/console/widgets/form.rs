@@ -48,6 +48,8 @@ pub struct Form {
   popup: Option<Popup>,
   /// A dropdown's open list: the field, and the cursor over its options.
   list: Option<(usize, ListState)>,
+  /// `C-x` was pressed, and `C-e` next opens the editor.
+  ctrl_x: bool,
 }
 
 /// One visible line of the form: its leading field, and the range in
@@ -136,6 +138,9 @@ enum Spot {
 pub enum FormEvent {
   Submit,
   Cancel,
+  /// Edit the focused text field in the user's editor, back to
+  /// `edited`.
+  Edit,
   /// Nothing for the owner to do.
   Keep,
 }
@@ -344,6 +349,7 @@ impl Form {
       hits: Vec::new(),
       popup: None,
       list: None,
+      ctrl_x: false,
     };
     form.settle_focus();
     form
@@ -547,7 +553,18 @@ impl Form {
     if let Some(event) = self.popup_key(key) {
       return event;
     }
+    let ctrl_x = std::mem::take(&mut self.ctrl_x);
     match (key.code, key.mods) {
+      (KeyCode::Char('x'), KeyMods::CONTROL) => {
+        self.ctrl_x = true;
+        return FormEvent::Keep;
+      }
+      (KeyCode::Char('e'), KeyMods::CONTROL) if ctrl_x => {
+        return self.begin_edit();
+      }
+      (KeyCode::Char('e'), KeyMods::ALT | KeyMods::META) => {
+        return self.begin_edit();
+      }
       (KeyCode::Esc, KeyMods::NONE) => return FormEvent::Cancel,
       (KeyCode::Enter, KeyMods::NONE) => return FormEvent::Submit,
       (KeyCode::Tab, KeyMods::NONE) | (KeyCode::Down, KeyMods::NONE) => {
@@ -637,6 +654,49 @@ impl Form {
       _ => (),
     }
     FormEvent::Keep
+  }
+
+  /// Asks for the focused text field to go out to the editor, unless
+  /// its value is hidden; `edited` takes it back.
+  fn begin_edit(&mut self) -> FormEvent {
+    self.settle_focus();
+    let Some(field) = self.fields.get(self.focus) else {
+      return FormEvent::Keep;
+    };
+    if !matches!(field.kind, FieldKind::Text { .. }) || field.mask().is_some() {
+      return FormEvent::Keep;
+    }
+    self.popup = None;
+    FormEvent::Edit
+  }
+
+  /// What the focused field is called: its label, or the label of the
+  /// row it is on or under.
+  pub fn focused_label(&self) -> &str {
+    let end = self.fields.len().min(self.focus + 1);
+    self.fields[..end]
+      .iter()
+      .rev()
+      .map(|field| field.label.as_str())
+      .find(|label| !label.trim().is_empty())
+      .unwrap_or("")
+  }
+
+  /// The text the focused field came back from the editor with, on one
+  /// line: a `\` that continues a line joins it with the next, as the
+  /// shell does, and other line breaks are spaces, as a paste puts them.
+  /// The same text leaves the field as it was.
+  pub fn edited(&mut self, text: &str) {
+    let Some(field) = self.fields.get_mut(self.focus) else {
+      return;
+    };
+    let mut line = Input::default();
+    paste_line(&mut line, &join_continued_lines(text));
+    if field.value() != line.value() {
+      field.set_text(line.value());
+      field.touch();
+      self.follow = true;
+    }
   }
 
   /// Keys while a dropdown's list is open: the list's, and `j`/`k`,
@@ -1262,6 +1322,25 @@ fn dir_candidates(base: &Path, typed: &str) -> Vec<String> {
   found
 }
 
+/// Joins each line that ends in `\` with the next. The next one's
+/// indentation, there only for the eye, is one space.
+fn join_continued_lines(text: &str) -> String {
+  let text = text.replace("\r\n", "\n");
+  let mut joined = String::with_capacity(text.len());
+  let mut rest = text.as_str();
+  while let Some(at) = rest.find("\\\n") {
+    let (line, next) = (&rest[..at], &rest[at + 2..]);
+    joined.push_str(line);
+    let unindented = next.trim_start_matches([' ', '\t']);
+    if unindented.len() < next.len() && !line.ends_with([' ', '\t']) {
+      joined.push(' ');
+    }
+    rest = unindented;
+  }
+  joined.push_str(rest);
+  joined
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1279,6 +1358,48 @@ mod tests {
     for c in text.chars() {
       form.handle_key(&key(KeyCode::Char(c)));
     }
+  }
+
+  #[test]
+  fn continued_lines_join_as_the_shell_joins_them() {
+    let join = join_continued_lines;
+    assert_eq!(join("a \\\n  b \\\r\n\tc\n"), "a b c\n");
+    assert_eq!(join("a\\\n  b"), "a b");
+    assert_eq!(join("a\\\nb"), "ab");
+    assert_eq!(join("a\nb \\"), "a\nb \\");
+  }
+
+  /// `C-x C-e` or `M-e` puts a text field out to the editor; what comes
+  /// back is one line, and the same text leaves the field untouched.
+  #[test]
+  fn a_text_field_goes_to_the_editor_and_back() {
+    let mut masked = Field::text("env", "Env", "KEY=secret");
+    masked.masked = true;
+    let mut form = Form::new(vec![
+      Field::text("cmd", "Command", "npm run dev"),
+      Field::toggle("auto", "Auto", false),
+      masked,
+    ]);
+    assert_eq!(form.handle_key(&ctrl('x')), FormEvent::Keep);
+    assert_eq!(form.handle_key(&ctrl('e')), FormEvent::Edit);
+    assert_eq!(form.focused_label(), "Command");
+    form.edited("npm run dev\n");
+    assert!(!form.field("cmd").unwrap().touched);
+
+    let alt_e = Key::new(KeyCode::Char('e'), KeyMods::ALT);
+    assert_eq!(form.handle_key(&alt_e), FormEvent::Edit);
+    form.edited("npm run dev \\\n  --port 3000\n\n");
+    let cmd = form.field("cmd").unwrap();
+    assert_eq!(cmd.value(), "npm run dev --port 3000");
+    assert!(cmd.touched);
+
+    // `C-e` alone goes to the end of the line.
+    assert_eq!(form.handle_key(&ctrl('e')), FormEvent::Keep);
+    // Not a toggle, nor a value that is hidden.
+    form.handle_key(&key(KeyCode::Tab));
+    assert_eq!(form.handle_key(&alt_e), FormEvent::Keep);
+    form.handle_key(&key(KeyCode::Tab));
+    assert_eq!(form.handle_key(&alt_e), FormEvent::Keep);
   }
 
   #[test]

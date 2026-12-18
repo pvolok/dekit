@@ -1,5 +1,10 @@
 ## Unreleased
 
+- The task dialog edits a text field in your editor (`$VISUAL`, else
+  `$EDITOR`, else `vi`), run inside the dialog, with `<M-e>` or
+  `<C-x><C-e>`: long commands get room, and what comes back is one line
+  (#262)
+
 ## 0.12.0 - 2026-12-15
 
 - Windows: a task's program is found on the task's own PATH, with
