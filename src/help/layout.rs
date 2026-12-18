@@ -221,7 +221,7 @@ fn blocks(blocks: &[Block], width: usize, out: &mut Vec<Line>) {
         for item in items {
           out.push(vec![plain("  "), span(&item.cmd, bold())]);
           out.extend(wrap(
-            vec![plain(&item.desc)],
+            self::inlines(&item.desc, Style::default()),
             width,
             vec![spaces(6)],
             vec![spaces(6)],
@@ -252,7 +252,7 @@ fn blocks(blocks: &[Block], width: usize, out: &mut Vec<Line>) {
           }
           out.push(head);
           out.extend(wrap(
-            vec![plain(&item.desc)],
+            self::inlines(&item.desc, Style::default()),
             width,
             vec![spaces(6)],
             vec![spaces(6)],

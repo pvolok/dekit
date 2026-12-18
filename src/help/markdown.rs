@@ -124,7 +124,7 @@ fn blocks(blocks: &[Block], quote: &str, out: &mut String) {
           out.push_str(&format!(
             "{quote}| {} | {} |\n",
             code(&cell(&item.cmd)),
-            cell(&item.desc)
+            cell(&inlines(&item.desc))
           ));
         }
       }
@@ -142,7 +142,7 @@ fn blocks(blocks: &[Block], quote: &str, out: &mut String) {
         out.push_str(&format!("{quote}{header}\n{quote}{rule}\n"));
         for item in items {
           let key = code(&cell(&item.key));
-          let desc = cell(&item.desc);
+          let desc = cell(&inlines(&item.desc));
           let row = match kind {
             FieldKind::Config => {
               let default = if item.required == Some(true) {

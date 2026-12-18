@@ -3,7 +3,7 @@
 
 use clap::{Arg, ArgAction, Command};
 
-use super::ir::{Block, CommandRecord, FieldKind, FieldRecord};
+use super::ir::{Block, CommandRecord, FieldKind, FieldRecord, Inline};
 
 /// The words after `dekit` in a `cli:` binding; None unless it starts
 /// with `dekit`.
@@ -47,6 +47,14 @@ pub fn about(cmd: &Command) -> String {
     .unwrap_or_default()
 }
 
+/// Help text from clap, taken as written: it is not doc markup.
+fn text(help: Option<String>) -> Vec<Inline> {
+  help
+    .filter(|text| !text.is_empty())
+    .map(|text| vec![Inline::Text { text }])
+    .unwrap_or_default()
+}
+
 /// The `:::usage` expansion for `cli` (`dekit runner stop`): the usage
 /// line, the command's own arguments and flags, and its subcommands.
 pub fn usage(built: &mut Command, cli: &str, topic: &str) -> Vec<Block> {
@@ -75,10 +83,7 @@ pub fn usage(built: &mut Command, cli: &str, topic: &str) -> Vec<Block> {
     let record = FieldRecord {
       kind: FieldKind::CliFlag,
       key: arg_key(arg),
-      desc: arg
-        .get_help()
-        .map(|help| help.to_string())
-        .unwrap_or_default(),
+      desc: text(arg.get_help().map(|help| help.to_string())),
       topic: topic.to_string(),
       ty: None,
       default: None,
@@ -97,7 +102,7 @@ pub fn usage(built: &mut Command, cli: &str, topic: &str) -> Vec<Block> {
     .filter(|sub| !sub.is_hide_set())
     .map(|sub| CommandRecord {
       cmd: format!("{cli} {}", sub.get_name()),
-      desc: about(sub),
+      desc: text(Some(about(sub))),
       topic: topic.to_string(),
       tag: None,
     })

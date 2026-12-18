@@ -4,6 +4,7 @@ use serde_yaml::{Mapping, Value};
 
 use super::error::{DocError, err};
 use super::generate;
+use super::inline::parse_inlines;
 use super::ir::{
   Block, CommandRecord, DocsIr, FieldKind, FieldRecord, Heading, Inline,
   NavSection, TagTarget, Topic, plain_text,
@@ -344,7 +345,7 @@ pub fn compile(
   }
 
   Ok(DocsIr {
-    version: 1,
+    version: 2,
     dekit: env!("CARGO_PKG_VERSION").to_string(),
     home: "index".to_string(),
     topics,
@@ -619,10 +620,17 @@ fn collect_tag_links(blocks: &[Block], out: &mut Vec<String>) {
         }
       }
       Block::Callout { blocks, .. } => collect_tag_links(blocks, out),
-      Block::Code { .. }
-      | Block::Commands { .. }
-      | Block::Fields { .. }
-      | Block::Image { .. } => {}
+      Block::Commands { items } => {
+        for item in items {
+          walk_inlines(&item.desc, out);
+        }
+      }
+      Block::Fields { items, .. } => {
+        for item in items {
+          walk_inlines(&item.desc, out);
+        }
+      }
+      Block::Code { .. } | Block::Image { .. } => {}
     }
   }
 }
@@ -973,6 +981,23 @@ fn record_tag(
   Some(tag)
 }
 
+/// A record's description reads like a paragraph: code, emphasis, and
+/// `|tag|` links.
+fn record_desc(
+  desc: &str,
+  path: &str,
+  line: usize,
+  errors: &mut Vec<DocError>,
+) -> Vec<Inline> {
+  let (inlines, desc_errors) = parse_inlines(desc, path, line);
+  // A column inside the YAML string means nothing on the block's line.
+  errors.extend(desc_errors.into_iter().map(|error| DocError {
+    column: None,
+    ..error
+  }));
+  inlines
+}
+
 fn parse_commands(
   yaml: &str,
   path: &str,
@@ -1003,7 +1028,7 @@ fn parse_commands(
     if let (Some(cmd), Some(desc)) = (cmd, desc) {
       items.push(CommandRecord {
         cmd,
-        desc,
+        desc: record_desc(&desc, path, line, errors),
         topic: topic.to_string(),
         tag,
       });
@@ -1074,7 +1099,7 @@ fn parse_fields(
     items.push(FieldRecord {
       kind,
       key,
-      desc,
+      desc: record_desc(&desc, path, line, errors),
       topic: topic.to_string(),
       ty,
       default,

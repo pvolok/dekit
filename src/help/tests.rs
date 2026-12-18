@@ -250,6 +250,18 @@ fn forbidden_constructs_fail() {
     ("## ???\n", "slugifiable"),
     ("See |missing-tag|.\n", "unknown tag"),
     (
+      ":::commands\n- cmd: dekit up\n  desc: See |missing-tag|.\n:::\n",
+      "unknown tag",
+    ),
+    (
+      ":::fields kind=config\n- key: x\n  type: string\n  desc: See |missing-tag|.\n:::\n",
+      "unknown tag",
+    ),
+    (
+      ":::commands\n- cmd: dekit up\n  desc: See `x.\n:::\n",
+      "index.md:7: unclosed code span",
+    ),
+    (
       "A ![alt](https://x.com/i.png) picture.\n",
       "images are a block",
     ),
@@ -412,7 +424,48 @@ fn commands_dedupe_by_nav_order() {
   );
   let ir = one(&[("index.md", &home), ("start/a.md", &a)]);
   assert_eq!(ir.commands.len(), 1);
-  assert_eq!(ir.commands[0].desc, "From index.");
+  assert_eq!(
+    ir.commands[0].desc,
+    vec![Inline::Text {
+      text: "From index.".to_string()
+    }]
+  );
+}
+
+/// A record's description takes the same markup as a paragraph: a tag
+/// in it is a link, not a literal `|tag|`, in every renderer.
+#[test]
+fn record_descriptions_link_tags() {
+  let home = home(
+    ":::commands\n- cmd: dekit up\n  desc: Starts (|start/a|).\n:::\n\n\
+     :::fields kind=config\n- key: x\n  type: string\n  desc: See |start/a| or `a|b`.\n:::\n",
+  );
+  let a = topic("title: A\nsummary: A.", "Hello.\n");
+  let ir = one(&[("index.md", &home), ("start/a.md", &a)]);
+  let link = Inline::TagLink {
+    tag: "start/a".to_string(),
+  };
+  assert!(ir.commands[0].desc.contains(&link));
+  assert!(ir.fields[0].desc.contains(&link));
+
+  let topic = ir.topic("index").unwrap();
+  let markdown = super::markdown::topic(topic, &ir);
+  assert!(
+    markdown.contains("| `dekit up` | Starts (`start/a`). |"),
+    "{markdown}"
+  );
+  assert!(
+    markdown.contains("| See `start/a` or `a\\|b`. |"),
+    "{markdown}"
+  );
+
+  let text: String = super::layout::topic(topic, &ir, 80)
+    .iter()
+    .flatten()
+    .map(|span| span.text.as_str())
+    .collect();
+  assert!(text.contains("Starts (start/a)."), "{text}");
+  assert!(text.contains("See start/a or a|b."), "{text}");
 }
 
 #[test]
@@ -474,7 +527,7 @@ fn export_json_shape() {
   let ir = one(&[("index.md", &home), ("start/a.md", &a)]);
   // Field order is the wire shape dekit-web reads; pin it as text.
   let json = serde_json::to_string(&ir.export()).unwrap();
-  assert!(json.starts_with("{\"version\":1,\"dekit\":\""), "{json}");
+  assert!(json.starts_with("{\"version\":2,\"dekit\":\""), "{json}");
   let home = "\"home\":\"index\",\"topics\":[{\"id\":\"index\",\"title\":\"Home\",\
     \"slug\":\"index\",\"section\":\"\",\"summary\":\"Home page.\",\"tags\":[\"index\"],\
     \"related\":[],\"headings\":[],\"blocks\":[{\"type\":\"paragraph\",\"inlines\":\

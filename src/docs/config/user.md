@@ -233,7 +233,7 @@ Default bindings in `tasks`:
 - cmd: h <Left>, l <Right>
   desc: collapse, expand, a group in the task list
 - cmd: H, L
-  desc: "fold {op: close, target: '**'}, fold {op: open, target: '**'}: every group"
+  desc: "`fold {op: close, target: '**'}`, `fold {op: open, target: '**'}`: every group"
 - cmd: <M-1> ... <M-8>
   desc: "select-task {index: 0} ... 7"
 - cmd: s, x, X

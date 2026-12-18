@@ -162,7 +162,7 @@ pub enum Inline {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CommandRecord {
   pub cmd: String,
-  pub desc: String,
+  pub desc: Vec<Inline>,
   pub topic: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub tag: Option<String>,
@@ -199,7 +199,7 @@ impl FieldKind {
 pub struct FieldRecord {
   pub kind: FieldKind,
   pub key: String,
-  pub desc: String,
+  pub desc: Vec<Inline>,
   pub topic: String,
   #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
   pub ty: Option<String>,
