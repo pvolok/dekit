@@ -26,6 +26,10 @@ macOS, Linux:
 curl -fsSL https://dekit.run/install.sh | sh
 ```
 
+On 32-bit ARMv7 Linux (`armv7l`), use `install.sh` or download
+`dekit-armv7-unknown-linux-musleabihf.tar.gz` from the
+[GitHub release](https://github.com/pvolok/dekit/releases).
+
 Windows (PowerShell):
 
 ```powershell

@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const config = JSON.parse(readFileSync(join(root, 'packaging/platforms.json'), 'utf8'));
+const npmPlatforms = config.platforms.filter((platform) => platform.npmPackage);
 
 function usage() {
   console.error(`usage:
@@ -105,7 +106,7 @@ function rootPackage(outDir, version) {
   copyFileSync(join(root, 'LICENSE'), join(workDir, 'LICENSE'));
 
   const optionalDependencies = Object.fromEntries(
-    config.platforms.map((platform) => [platform.npmPackage, version]),
+    npmPlatforms.map((platform) => [platform.npmPackage, version]),
   );
 
   writeJson(join(workDir, 'package.json'), {
@@ -137,7 +138,7 @@ function rootPackage(outDir, version) {
 
 function packAll(archivesDir, outDir, version) {
   mkdirSync(outDir, { recursive: true });
-  for (const platform of config.platforms) {
+  for (const platform of npmPlatforms) {
     const binary = extractBinary(archivesDir, platform, join(outDir, '.work', 'bin', platform.target));
     platformPackage(platform, binary, outDir, version);
   }
@@ -156,7 +157,7 @@ function isPublished(name, version) {
 // pin their exact versions. Re-running after a partial failure skips what is already up.
 function publishAll(dir, distTag, version, dryRun) {
   const packages = [
-    ...config.platforms.map((platform) => ({
+    ...npmPlatforms.map((platform) => ({
       name: platform.npmPackage,
       file: `${packageDirName(platform.npmPackage)}-${version}.tgz`,
     })),

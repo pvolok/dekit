@@ -1,5 +1,7 @@
 ## Unreleased
 
+- GitHub releases and canary builds now include a static Linux ARMv7
+  binary, also available through the shell installer (#261).
 - The task dialog edits a text field in your editor (`$VISUAL`, else
   `$EDITOR`, else `vi`), run inside the dialog, with `<M-e>` or
   `<C-x><C-e>`: long commands get room, and what comes back is one line

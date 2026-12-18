@@ -44,11 +44,30 @@ jobs:
           key: ${{ inputs.cache-prefix }}-${{ matrix.target }}
 
       - name: Install musl tools
-        if: matrix.musl
+        if: matrix.musl && !matrix.zig
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: matrix.zig
+        with:
+          version: 0.17.0
+
+      - name: Install ARMv7 cross-build tools
+        if: matrix.zig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm qemu-user
+          cargo install cargo-zigbuild --version 0.23.0 --locked
+
       - name: Build
+        if: ${{ !matrix.zig }}
         run: cargo build -p dekit --release --locked --target ${{ matrix.target }}
+
+      - name: Cross-build ARMv7
+        if: matrix.zig
+        env:
+          AR_armv7_unknown_linux_musleabihf: llvm-ar
+        run: cargo zigbuild -p dekit --release --locked --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
@@ -65,6 +84,14 @@ jobs:
           else
             tar -czf "out/${name}.tar.gz" -C staging "${{ matrix.binary }}" LICENSE
           fi
+
+      - name: Smoke-test ARMv7
+        if: matrix.zig
+        shell: bash
+        run: |
+          qemu-arm -cpu cortex-a7 ./staging/dekit --version
+          echo 'export function main() { std.log(`armv7-${6 * 7}`); }' > "$RUNNER_TEMP/armv7-smoke.js"
+          qemu-arm -cpu cortex-a7 ./staging/dekit "$RUNNER_TEMP/armv7-smoke.js" 2>&1 | grep -Fx armv7-42
 
       - uses: actions/upload-artifact@v4
         with:

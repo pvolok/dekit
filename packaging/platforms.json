@@ -26,6 +26,14 @@
       "pypiPlatform": "manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64"
     },
     {
+      "target": "armv7-unknown-linux-musleabihf",
+      "runner": "ubuntu-24.04",
+      "musl": true,
+      "zig": true,
+      "archive": "tar.gz",
+      "binary": "dekit"
+    },
+    {
       "target": "x86_64-apple-darwin",
       "runner": "macos-15-intel",
       "musl": false,

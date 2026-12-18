@@ -51,6 +51,11 @@ main() {
   case "$(uname -m)" in
     x86_64 | amd64) cpu=x86_64 ;;
     arm64 | aarch64) cpu=aarch64 ;;
+    armv7l)
+      [ "$os" = unknown-linux-musl ] || err "unsupported CPU: $(uname -m)"
+      cpu=armv7
+      os=unknown-linux-musleabihf
+      ;;
     *) err "unsupported CPU: $(uname -m)" ;;
   esac
   # A shell running under Rosetta reports x86_64 on Apple silicon.

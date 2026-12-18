@@ -105,7 +105,8 @@ def main():
     version = pep440(args.version)
     args.out.mkdir(parents=True, exist_ok=True)
     for platform in CONFIG["platforms"]:
-        wheel(platform, read_binary(args.archives, platform), args.out, version)
+        if platform.get("pypiPlatform"):
+            wheel(platform, read_binary(args.archives, platform), args.out, version)
 
 
 if __name__ == "__main__":

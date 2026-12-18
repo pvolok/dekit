@@ -69,11 +69,10 @@ impl Installed {
   /// Publishes this build as the latest release. `sums` replaces the real
   /// checksum.
   fn publish(&self, sums: Option<&str>) {
-    let cpu = std::env::consts::ARCH;
-    let os = if cfg!(target_os = "macos") {
-      "apple-darwin"
-    } else {
-      "unknown-linux-musl"
+    let (cpu, os) = match (std::env::consts::OS, std::env::consts::ARCH) {
+      ("linux", "arm") => ("armv7", "unknown-linux-musleabihf"),
+      ("macos", cpu) => (cpu, "apple-darwin"),
+      (_, cpu) => (cpu, "unknown-linux-musl"),
     };
     let asset = format!("dekit-{cpu}-{os}.tar.gz");
     let dir = self.release().join("latest/download");
