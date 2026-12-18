@@ -10,7 +10,7 @@ use crate::config::hook::watch_idle;
 #[cfg(unix)]
 use crate::error::ResultLogger;
 use crate::kernel::kernel::Kernel;
-use crate::kernel::kernel_message::TaskSelector;
+use crate::kernel::kernel_message::{KernelCommand, TaskContext, TaskSelector};
 use crate::mprocs::config::{
   CmdConfig, Config, ConfigContext, ProcConfig, ServerConfig, default_stop,
 };
@@ -35,6 +35,21 @@ use anyhow::{Result, bail};
 use clap::{ArgMatches, arg, command};
 use serde_yaml::Value;
 use std::sync::Arc;
+
+/// mprocs is foreground: its console leaving ends the run, and the tasks
+/// must come down in order rather than with the process. A quit the
+/// console asked for is already under way: it left only on the kernel's
+/// answer, sent after the kernel marked the quit begun. A second quit
+/// would cut that quit's graceful stops short, so the run is quit only
+/// when nothing has begun to.
+pub(crate) fn end_run(
+  pc: &TaskContext,
+  quitting: &tokio::sync::watch::Receiver<bool>,
+) {
+  if !*quitting.borrow() {
+    pc.send(KernelCommand::Quit);
+  }
+}
 
 pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
   let matches = command!()
@@ -219,6 +234,7 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
       crate::process::unix_processes_waiter::UnixProcessesWaiter::init()?;
       let kernel = Kernel::new();
       let pc = kernel.context();
+      let quitting = kernel.quitting();
       let server = config.server.take();
       let config =
         std::sync::Arc::new(crate::config::config::Config::from(config));
@@ -283,9 +299,7 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
         started
       })
       .await;
-      // mprocs is foreground: its console leaving ends the run, and the
-      // tasks must come down in order rather than with the process.
-      pc.send(crate::kernel::kernel_message::KernelCommand::Quit);
+      end_run(&pc, &quitting);
       let _ = kernel_handle.await;
       drop(logger);
       match ret? {

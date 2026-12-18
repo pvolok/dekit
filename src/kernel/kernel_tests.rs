@@ -1785,6 +1785,65 @@ async fn unresponsive_task_is_killed_then_given_up() {
   fx.quit(handle).await;
 }
 
+/// mprocs ends its run once the console leaves; a quit the console
+/// asked for keeps its graceful stops instead of turning into an exit.
+#[tokio::test(start_paused = true)]
+async fn mprocs_end_of_run_leaves_a_quit_under_way() {
+  let mut fx = Fixture::new();
+  let tx = fx.tx.clone();
+  let kernel = fx.kernel.as_mut().unwrap();
+  let quitting = kernel.quitting();
+  let a = kernel.register_task(path_def("a"), move |ctx| {
+    Box::new(StubbornTask { name: "a", tx, ctx })
+  });
+  let handle = fx.run();
+
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(a), None));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Start));
+
+  // The console's quit, taken before it leaves.
+  fx.pc.send(KernelCommand::Quit);
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Stop));
+  fx.flush().await;
+  crate::mprocs::mprocs::end_run(&fx.pc, &quitting);
+  fx.flush().await;
+
+  // The task keeps its whole grace period.
+  tokio::time::advance(STOP_TIMEOUT - Duration::from_millis(1)).await;
+  fx.flush().await;
+  fx.assert_no_cmd();
+  assert!(!handle.is_finished());
+  tokio::time::advance(Duration::from_millis(2)).await;
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Kill));
+
+  tokio::time::advance(KILL_WAIT + Duration::from_millis(1)).await;
+  tokio::time::timeout(Duration::from_secs(1), handle)
+    .await
+    .expect("timed out waiting for kernel to quit")
+    .unwrap();
+}
+
+/// A console that leaves without quitting still ends the run, gracefully.
+#[tokio::test]
+async fn mprocs_end_of_run_quits_when_nothing_has() {
+  let mut fx = Fixture::new();
+  let quitting = fx.kernel.as_ref().unwrap().quitting();
+  let a = fx.add("a", path_def("a"));
+  let handle = fx.run();
+
+  fx.pc
+    .send(KernelCommand::Act(Verb::Start, TaskSelector::Id(a), None));
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Start));
+
+  crate::mprocs::mprocs::end_run(&fx.pc, &quitting);
+  assert_eq!(fx.recv().await, ("a", RecordedCmd::Stop));
+  tokio::time::timeout(Duration::from_secs(1), handle)
+    .await
+    .expect("timed out waiting for kernel to quit")
+    .unwrap();
+}
+
 #[tokio::test]
 async fn stop_while_starting_stops_it() {
   let mut fx = Fixture::new();
