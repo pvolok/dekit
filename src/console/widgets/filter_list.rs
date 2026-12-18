@@ -5,7 +5,7 @@ use tui_input::Input;
 use crate::console::theme::{BlockStyle, BlockTheme};
 use crate::console::widgets::{
   list::{ListState, paint_row},
-  text_input::{paste_line, render_filter_row, to_input_request},
+  text_input::{handle_input_key, paste_line, render_filter_row},
 };
 use crate::term::{
   Grid,
@@ -16,6 +16,7 @@ use crate::term::{
 
 pub struct FilterList {
   input: Input,
+  scroll: usize,
   pub list: ListState,
   /// The owner's items the filter keeps, by index, in order.
   shown: Vec<usize>,
@@ -37,6 +38,7 @@ impl Default for FilterList {
   fn default() -> Self {
     FilterList {
       input: Input::default(),
+      scroll: 0,
       list: ListState::new(0),
       shown: Vec::new(),
     }
@@ -50,6 +52,7 @@ impl FilterList {
 
   pub fn set_value(&mut self, value: String) {
     self.input = Input::new(value);
+    self.scroll = 0;
   }
 
   /// Shows these items, the first one selected.
@@ -73,8 +76,8 @@ impl FilterList {
     if self.list.handle_key(key) {
       return FilterInput::Moved;
     }
-    match to_input_request(key).and_then(|req| self.input.handle(req)) {
-      Some(change) if change.value => FilterInput::Edited,
+    match handle_input_key(&mut self.input, key) {
+      Some(true) => FilterInput::Edited,
       Some(_) | None => FilterInput::Ignored,
     }
   }
@@ -100,14 +103,22 @@ impl FilterList {
   /// The filter row, `prompt` first and a counter last; returns where
   /// the cursor goes.
   pub fn render_input(
-    &self,
+    &mut self,
     grid: &mut Grid,
     row: Rect,
     prompt: &str,
     style: &BlockStyle,
   ) -> Pos {
     let counter = self.list.selected().map(|i| (i, self.shown.len()));
-    render_filter_row(grid, row, prompt, &self.input, counter, style)
+    render_filter_row(
+      grid,
+      row,
+      prompt,
+      &self.input,
+      &mut self.scroll,
+      counter,
+      style,
+    )
   }
 
   /// Lays the rows in view out in `area`, the selected one lit and

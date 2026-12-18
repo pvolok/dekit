@@ -1,14 +1,14 @@
 //! A scrollable form: fields one under another, one of them focused.
 //! Tab and S-Tab, or Up and Down, move the focus; PageUp and PageDown
 //! jump by a page; a text field takes the readline keys of
-//! `to_input_request`; Space toggles; Left and Right choose. A dropdown
+//! `handle_input_key`; Space toggles; Left and Right choose. A dropdown
 //! opens its list on Space. A text field with completions offers them on
 //! `C-n`/`C-p`, as vim's insert mode does: each press puts the next one
 //! in.
 
 use std::path::{Path, PathBuf};
 
-use tui_input::Input;
+use tui_input::{Input, InputRequest};
 use unicode_width::UnicodeWidthStr;
 
 use crate::console::theme::{BlockStyle, Theme};
@@ -16,7 +16,10 @@ use crate::console::widgets::{
   is_dir,
   list::ListState,
   split_path,
-  text_input::{paste_line, render_text_field, to_input_request},
+  text_input::{
+    cursor_at_column, handle_input_key, paste_line, render_text_field,
+    snap_cursor,
+  },
 };
 use crate::spec::HIDDEN_VALUE;
 use crate::term::{
@@ -86,6 +89,9 @@ pub struct Field {
 pub enum FieldKind {
   Text {
     input: Input,
+    /// Horizontal visual-column offset, kept across renders so cursor
+    /// movement inside the visible window does not shift the text.
+    scroll: usize,
     /// Dim text shown while the field is empty.
     placeholder: String,
     /// The value the field stands for while what is typed leads up to it.
@@ -119,6 +125,8 @@ struct Popup {
   index: usize,
   /// Where the word being completed starts, in chars.
   start: usize,
+  /// Where the current candidate ends, before snapping the caret.
+  end: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +160,7 @@ impl Field {
       label: label.to_string(),
       kind: FieldKind::Text {
         input: Input::new(value.to_string()),
+        scroll: 0,
         placeholder: String::new(),
         suggestion: None,
         complete: Completion::None,
@@ -225,8 +234,9 @@ impl Field {
   }
 
   pub fn set_text(&mut self, text: &str) {
-    if let FieldKind::Text { input, .. } = &mut self.kind {
+    if let FieldKind::Text { input, scroll, .. } = &mut self.kind {
       *input = Input::new(text.to_string());
+      *scroll = 0;
     }
   }
 
@@ -609,8 +619,7 @@ impl Form {
         self.open_popup(c == 'n');
       }
       (FieldKind::Text { input, .. }, ..) => {
-        if let Some(req) = to_input_request(key) {
-          let changed = input.handle(req).is_some_and(|change| change.value);
+        if let Some(changed) = handle_input_key(input, key) {
           field.error = None;
           if changed {
             field.touch();
@@ -695,6 +704,7 @@ impl Form {
     if field.value() != line.value() {
       field.set_text(line.value());
       field.touch();
+      self.popup = None;
       self.follow = true;
     }
   }
@@ -750,8 +760,8 @@ impl Form {
       | (KeyCode::Char('e'), KeyMods::CONTROL) => {
         // The first candidate is what was typed.
         popup.index = 0;
-        let popup = self.popup.take()?;
-        self.put_candidate(&popup);
+        let mut popup = self.popup.take()?;
+        self.put_candidate(&mut popup);
         return Some(FormEvent::Keep);
       }
       _ => {
@@ -759,8 +769,8 @@ impl Form {
         return None;
       }
     }
-    let popup = self.popup.take()?;
-    self.put_candidate(&popup);
+    let mut popup = self.popup.take()?;
+    self.put_candidate(&mut popup);
     self.popup = Some(popup);
     Some(FormEvent::Keep)
   }
@@ -807,19 +817,20 @@ impl Form {
     let typed: String = value[start..cursor].iter().collect();
     let mut all = vec![typed];
     all.extend(candidates);
-    let popup = Popup {
+    let mut popup = Popup {
       field: self.focus,
       index: if forward { 1 } else { all.len() - 1 },
       candidates: all,
       start,
+      end: cursor,
     };
-    self.put_candidate(&popup);
+    self.put_candidate(&mut popup);
     self.popup = Some(popup);
   }
 
   /// Puts the current candidate in place of the word being completed, as
   /// far as the cursor: what follows it stays, as in vim.
-  fn put_candidate(&mut self, popup: &Popup) {
+  fn put_candidate(&mut self, popup: &mut Popup) {
     let Some(field) = self.fields.get_mut(popup.field) else {
       return;
     };
@@ -827,13 +838,18 @@ impl Form {
       return;
     };
     let value: Vec<char> = input.value().chars().collect();
-    let cursor = input.cursor().min(value.len());
-    let before: String = value[..popup.start].iter().collect();
-    let after: String = value[cursor..].iter().collect();
+    let (Some(before), Some(after)) =
+      (value.get(..popup.start), value.get(popup.end..))
+    else {
+      return;
+    };
+    let before: String = before.iter().collect();
+    let after: String = after.iter().collect();
     let candidate = &popup.candidates[popup.index];
     let new = format!("{before}{candidate}{after}");
-    let cursor = before.chars().count() + candidate.chars().count();
-    *input = Input::new(new).with_cursor(cursor);
+    popup.end = popup.start + candidate.chars().count();
+    *input = Input::new(new).with_cursor(popup.end);
+    snap_cursor(input, true);
     field.touch();
   }
 
@@ -850,6 +866,7 @@ impl Form {
       && paste_line(input, text)
     {
       field.touch();
+      self.popup = None;
       self.follow = true;
     }
   }
@@ -940,11 +957,10 @@ impl Form {
           self.list = Some((index, open_list(options.len(), *selected)));
         }
       }
-      (FieldKind::Text { input, .. }, Spot::Text(_)) => {
-        let column = x.saturating_sub(area.x) as usize;
-        let len = input.value().chars().count();
-        *input =
-          Input::new(input.value().to_string()).with_cursor(column.min(len));
+      (FieldKind::Text { input, scroll, .. }, Spot::Text(_)) => {
+        let column = *scroll + x.saturating_sub(area.x) as usize;
+        let cursor = cursor_at_column(input.value(), column);
+        input.handle(InputRequest::SetCursor(cursor));
       }
       _ => (),
     }
@@ -1014,7 +1030,7 @@ impl Form {
         if index > vrow.lead && !self.shown(index) {
           continue;
         }
-        let field = &self.fields[index];
+        let field = &mut self.fields[index];
         let focused = index == self.focus;
         if index == vrow.lead {
           self.hits.push((row, Spot::Row(index)));
@@ -1051,23 +1067,30 @@ impl Form {
           true => style.dim,
           false => style.text,
         };
-        match &field.kind {
+        let hint_w = field
+          .error
+          .as_ref()
+          .or(field.hint.as_ref())
+          .map_or(0, |hint| hint.width() as u16 + 2)
+          .min(rest.width / 2);
+        let mask = field.mask().map(Input::new);
+        match &mut field.kind {
           FieldKind::Text {
             input,
+            scroll,
             placeholder,
             suggestion,
             ..
           } => {
-            let hint_w = field
-              .error
-              .as_ref()
-              .or(field.hint.as_ref())
-              .map_or(0, |hint| hint.width() as u16 + 2)
-              .min(rest.width / 2);
             let value_area = rest.take_left(rest.width.saturating_sub(hint_w));
-            let mask = field.mask().map(Input::new);
+            let mut mask_scroll = 0;
+            let (shown_input, shown_scroll) = match &mask {
+              Some(masked) => (masked, &mut mask_scroll),
+              None => (&*input, scroll),
+            };
             let pos = render_text_field(
-              mask.as_ref().unwrap_or(input),
+              shown_input,
+              shown_scroll,
               value_area,
               grid,
               placeholder,
@@ -1466,6 +1489,25 @@ mod tests {
   }
 
   #[test]
+  fn completion_keeps_the_suffix_when_it_joins_the_candidate() {
+    let words = vec!["a🇺".to_string()];
+    let mut form = Form::new(vec![
+      Field::text("value", "Value", "a🇸").complete(Completion::Words(words)),
+    ]);
+    form.handle_key(&key(KeyCode::Left));
+    form.handle_key(&ctrl('n'));
+    let field = form.field("value").unwrap();
+    assert_eq!(field.value(), "a🇺🇸");
+    let FieldKind::Text { input, .. } = &field.kind else {
+      unreachable!();
+    };
+    assert_eq!(input.cursor(), 3);
+
+    form.handle_key(&key(KeyCode::Esc));
+    assert_eq!(form.field("value").unwrap().value(), "a🇸");
+  }
+
+  #[test]
   fn clicks_focus_toggle_and_choose() {
     let mut form = Form::new(vec![
       Field::text("name", "Name", "x"),
@@ -1675,5 +1717,48 @@ mod tests {
     assert!(grid.row_text(3).contains("Deps"));
     assert!(grid.row_text(1).contains("db"));
     assert!(grid.row_text(2).contains("dev"));
+  }
+
+  /// Clicking in a horizontally scrolled text field places the cursor at
+  /// the clicked column of the visible slice instead of jumping to the
+  /// start of the value.
+  #[test]
+  fn click_in_scrolled_text_field_respects_horizontal_scroll() {
+    let mut form =
+      Form::new(vec![Field::text("cmd", "Cmd", "0123456789❤️cdefghi")]);
+    let theme = Theme::dark();
+    let style = theme.block.modal();
+    // 1 (marker) + 3 (label) + 2 (gap) + 10 (value) = 16 columns.
+    let area = Rect::new(0, 0, 16, 1);
+    let draw = |form: &mut Form| {
+      let mut grid = Grid::new(
+        Size {
+          width: area.width,
+          height: area.height,
+        },
+        0,
+      );
+      let cursor = form.render(&mut grid, area, &style, &theme);
+      (cursor, grid.row_text(0))
+    };
+
+    // The heart takes two columns at the start of the visible slice.
+    let (cursor, row) = draw(&mut form);
+    assert_eq!(cursor, Some(Pos { col: 15, row: 0 }));
+    assert!(row.ends_with("❤️cdefghi"), "row={row:?}");
+
+    // Clicking just after the heart keeps the scroll and moves the
+    // cursor to the start of 'c'.
+    form.handle_mouse(&MouseEvent {
+      kind: MouseEventKind::Down(MouseButton::Left),
+      x: 8,
+      y: 0,
+      mods: KeyMods::NONE,
+    });
+    let (cursor, row) = draw(&mut form);
+    assert_eq!(cursor, Some(Pos { col: 8, row: 0 }));
+    assert!(row.ends_with("❤️cdefghi"), "row={row:?}");
+    typed(&mut form, "X");
+    assert_eq!(form.field("cmd").unwrap().value(), "0123456789❤️Xcdefghi");
   }
 }

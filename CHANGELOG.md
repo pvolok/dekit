@@ -4,6 +4,9 @@
   `$EDITOR`, else `vi`), run inside the dialog, with `<M-e>` or
   `<C-x><C-e>`: long commands get room, and what comes back is one line
   (#262)
+- Text fields keep their horizontal scroll as the cursor moves across
+  them, scrolling left only at the left edge and right only at the right
+  edge, and mouse clicks land at the scrolled column (#262)
 
 ## 0.12.0 - 2026-12-15
 
