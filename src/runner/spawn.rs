@@ -27,10 +27,11 @@ mod unix {
     io::Read,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
-    ptr::null_mut,
   };
 
-  use crate::process::unix_processes_waiter::UnixProcessesWaiter;
+  use crate::process::{
+    unix_process::reset_signals, unix_processes_waiter::UnixProcessesWaiter,
+  };
 
   pub fn spawn_impl(exe: PathBuf, dir: &str, kind: &str) -> anyhow::Result<()> {
     let exe = exe.to_str().ok_or_else(|| {
@@ -132,18 +133,7 @@ mod unix {
         if libc::setsid() < 0 {
           fail(report, SETSID);
         }
-        for signo in [
-          libc::SIGCHLD,
-          libc::SIGHUP,
-          libc::SIGINT,
-          libc::SIGQUIT,
-          libc::SIGTERM,
-          libc::SIGALRM,
-          libc::SIGPIPE,
-        ] {
-          libc::signal(signo, libc::SIG_DFL);
-        }
-        libc::pthread_sigmask(libc::SIG_SETMASK, &empty_set, null_mut());
+        reset_signals(&empty_set);
         if libc::chdir(dir.as_ptr()) != 0 {
           fail(report, CHDIR);
         }

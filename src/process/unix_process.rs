@@ -161,14 +161,15 @@ impl UnixProcess {
     // The user's identity first, so that the task's own `env` wins.
     let mut env = run_as.as_ref().map(|r| r.env.clone()).unwrap_or_default();
     env.extend(spec.child_env());
-    let env_c: Vec<(CString, Option<CString>)> = env
-      .iter()
-      .filter_map(|(k, v)| {
-        let k_c = CString::new(k.as_str()).ok()?;
-        let v_c = v.as_ref().and_then(|v| CString::new(v.as_str()).ok());
-        Some((k_c, v_c))
-      })
-      .collect();
+    let env = child_environ(env)?;
+    let env_ptrs = c_ptrs(&env);
+    // What the child says on the task's screen when it cannot start.
+    let errors = ErrnoText::new();
+    let cannot_run = format!("dekit: {}: ", spec.prog).into_bytes();
+    let cannot_cd = cwd_c
+      .as_ref()
+      .map(|cwd| format!("dekit: cd {}: ", cwd.to_string_lossy()).into_bytes())
+      .unwrap_or_default();
 
     let mut empty_set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe { libc::sigemptyset(&mut empty_set) };
@@ -251,41 +252,22 @@ impl UnixProcess {
               || libc::setgid(run_as.gid) < 0
               || libc::setuid(run_as.uid) < 0)
           {
-            libc::perror(c"dekit: switching user".as_ptr());
+            errors.write(b"dekit: switching user: ");
             libc::_exit(1);
           }
 
-          for signo in &[
-            libc::SIGCHLD,
-            libc::SIGHUP,
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGTERM,
-            libc::SIGALRM,
-          ] {
-            libc::signal(*signo, libc::SIG_DFL);
-          }
-          libc::pthread_sigmask(libc::SIG_SETMASK, &empty_set, null_mut());
+          reset_signals(&empty_set);
 
           if let Some(cwd) = &cwd_c
             && libc::chdir(cwd.as_ptr()) != 0
           {
+            errors.write(&cannot_cd);
             libc::_exit(1);
           }
 
-          for (key, value) in &env_c {
-            match value {
-              Some(v) => {
-                libc::setenv(key.as_ptr(), v.as_ptr(), 1);
-              }
-              None => {
-                libc::unsetenv(key.as_ptr());
-              }
-            }
-          }
-
+          set_environ(&env_ptrs);
           libc::execvp(prog.as_ptr(), argv_ptrs.as_ptr());
-          libc::perror(null());
+          errors.write(&cannot_run);
           libc::_exit(1);
         }
         pid
@@ -311,9 +293,6 @@ pub fn spawn_command(
   spec: &ProcessSpec,
   on_exit: Box<dyn Fn(ExitInfo) + Send + Sync>,
 ) -> std::io::Result<Pid> {
-  use std::ffi::{OsStr, OsString};
-  use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
   // Everything the child uses is made here: between fork and exec it
   // must not allocate or take locks another thread may hold.
   let argv = argv
@@ -332,32 +311,8 @@ pub fn spawn_command(
     .chain(std::iter::once(null()))
     .collect();
   let cwd = spec.cwd.as_deref().map(CString::new).transpose()?;
-  let mut env: std::collections::BTreeMap<OsString, OsString> =
-    std::env::vars_os().collect();
-  for (key, value) in &spec.env {
-    match value {
-      Some(value) => {
-        env.insert(key.into(), value.into());
-      }
-      None => {
-        env.remove(OsStr::new(key));
-      }
-    }
-  }
-  let env = env
-    .into_iter()
-    .map(|(key, value)| {
-      let mut entry = key.into_vec();
-      entry.push(b'=');
-      entry.extend_from_slice(value.as_bytes());
-      CString::new(entry)
-    })
-    .collect::<Result<Vec<_>, _>>()?;
-  let env_ptrs: Vec<*const libc::c_char> = env
-    .iter()
-    .map(|entry| entry.as_ptr())
-    .chain(std::iter::once(null()))
-    .collect();
+  let env = child_environ(spec.env.clone())?;
+  let env_ptrs = c_ptrs(&env);
   // CLOEXEC from the start: a fork on another thread must not inherit it.
   let null_fd = unsafe {
     libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)
@@ -373,18 +328,7 @@ pub fn spawn_command(
     || unsafe {
       let pid = libc::fork();
       if pid == 0 {
-        for signo in [
-          libc::SIGCHLD,
-          libc::SIGHUP,
-          libc::SIGINT,
-          libc::SIGQUIT,
-          libc::SIGTERM,
-          libc::SIGALRM,
-          libc::SIGPIPE,
-        ] {
-          libc::signal(signo, libc::SIG_DFL);
-        }
-        libc::pthread_sigmask(libc::SIG_SETMASK, &empty_set, null_mut());
+        reset_signals(&empty_set);
         libc::setpgid(0, 0);
         for fd in 0..3 {
           if fd == null_fd {
@@ -398,18 +342,7 @@ pub fn spawn_command(
         {
           libc::_exit(127);
         }
-        // What std does: execvp searches the new env's PATH.
-        #[cfg(target_vendor = "apple")]
-        {
-          *libc::_NSGetEnviron() = env_ptrs.as_ptr() as *mut *mut libc::c_char;
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-          unsafe extern "C" {
-            static mut environ: *const *const libc::c_char;
-          }
-          environ = env_ptrs.as_ptr();
-        }
+        set_environ(&env_ptrs);
         libc::execvp(prog.as_ptr(), argv_ptrs.as_ptr());
         libc::_exit(127);
       }
@@ -513,6 +446,166 @@ impl Process for UnixProcess {
       rustix::termios::tcsetwinsize(&self.master, size.into())?;
     }
     Ok(())
+  }
+}
+
+// A child forked from the runner, which is multi-threaded, has only the
+// thread that forked: a lock another thread held at the fork stays held
+// for good. So between fork and exec a child makes plain system calls
+// only, on what these build before the fork.
+
+/// What a forked child sets back to the default before it execs. A
+/// handler goes at exec anyway, but an ignored signal stays ignored, and
+/// every Rust program ignores SIGPIPE: left so, a task's `yes | head`
+/// would complain of broken pipes.
+const CHILD_DEFAULT_SIGNALS: [libc::c_int; 7] = [
+  libc::SIGCHLD,
+  libc::SIGHUP,
+  libc::SIGINT,
+  libc::SIGQUIT,
+  libc::SIGTERM,
+  libc::SIGALRM,
+  libc::SIGPIPE,
+];
+
+/// In a forked child: the signals above at their default, none blocked.
+/// `empty_set` is an empty set made before the fork.
+pub(crate) unsafe fn reset_signals(empty_set: &libc::sigset_t) {
+  unsafe {
+    for signo in CHILD_DEFAULT_SIGNALS {
+      libc::signal(signo, libc::SIG_DFL);
+    }
+    libc::pthread_sigmask(libc::SIG_SETMASK, empty_set, null_mut());
+  }
+}
+
+/// This process's environment with `changes` applied in order (`None`
+/// unsets), as the `KEY=value` strings a child's `environ` points at. A
+/// name that is empty or holds `=`, or a NUL anywhere, cannot be passed
+/// on: an error naming the variable, not a mangled entry.
+fn child_environ(
+  changes: impl IntoIterator<Item = (String, Option<String>)>,
+) -> std::io::Result<Vec<CString>> {
+  use std::ffi::OsString;
+  use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+  let mut env: std::collections::BTreeMap<OsString, OsString> =
+    std::env::vars_os().collect();
+  for (key, value) in changes {
+    if key.is_empty()
+      || key.contains(['=', '\0'])
+      || value.as_deref().is_some_and(|value| value.contains('\0'))
+    {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("env {key:?}: a name cannot be empty or hold '=', and no NUL"),
+      ));
+    }
+    match value {
+      Some(value) => {
+        env.insert(key.into(), value.into());
+      }
+      None => {
+        env.remove(std::ffi::OsStr::new(&key));
+      }
+    }
+  }
+  env
+    .into_iter()
+    .map(|(key, value)| {
+      let mut entry = key.into_vec();
+      entry.push(b'=');
+      entry.extend_from_slice(value.as_bytes());
+      Ok(CString::new(entry)?)
+    })
+    .collect()
+}
+
+/// A null-terminated array of `strings`, for exec and `environ`.
+fn c_ptrs(strings: &[CString]) -> Vec<*const libc::c_char> {
+  strings
+    .iter()
+    .map(|string| string.as_ptr())
+    .chain(std::iter::once(null()))
+    .collect()
+}
+
+/// In a forked child: makes `env` (from `c_ptrs`) the environment, as
+/// std's `Command` does, so execvp searches the new PATH.
+unsafe fn set_environ(env: &[*const libc::c_char]) {
+  unsafe {
+    #[cfg(target_vendor = "apple")]
+    {
+      *libc::_NSGetEnviron() = env.as_ptr() as *mut *mut libc::c_char;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+      unsafe extern "C" {
+        static mut environ: *const *const libc::c_char;
+      }
+      environ = env.as_ptr();
+    }
+  }
+}
+
+/// The texts of the errors a child can meet starting a task, made
+/// before the fork: `strerror`, as `perror` uses, is not safe after it.
+struct ErrnoText(Vec<(i32, String)>);
+
+impl ErrnoText {
+  fn new() -> Self {
+    let errnos = [
+      libc::ENOENT,
+      libc::EACCES,
+      libc::EPERM,
+      libc::ENOEXEC,
+      libc::ENOTDIR,
+      libc::EISDIR,
+      libc::ELOOP,
+      libc::ENAMETOOLONG,
+      libc::E2BIG,
+      libc::ENOMEM,
+      libc::ETXTBSY,
+      libc::EINVAL,
+      libc::EAGAIN,
+      libc::EIO,
+    ];
+    ErrnoText(
+      errnos
+        .into_iter()
+        .map(|errno| {
+          (errno, std::io::Error::from_raw_os_error(errno).to_string())
+        })
+        .collect(),
+    )
+  }
+
+  /// In a forked child: `prefix` and the last error to stderr, a line.
+  unsafe fn write(&self, prefix: &[u8]) {
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let put = |bytes: &[u8]| unsafe {
+      libc::write(2, bytes.as_ptr().cast(), bytes.len());
+    };
+    put(prefix);
+    match self.0.iter().find(|(known, _)| *known == errno) {
+      Some((_, text)) => put(text.as_bytes()),
+      None => {
+        put(b"os error ");
+        let mut digits = [0u8; 10];
+        let mut at = digits.len();
+        let mut n = errno.unsigned_abs();
+        loop {
+          at -= 1;
+          digits[at] = b'0' + (n % 10) as u8;
+          n /= 10;
+          if n == 0 {
+            break;
+          }
+        }
+        put(&digits[at..]);
+      }
+    }
+    put(b"\n");
   }
 }
 
@@ -683,6 +776,75 @@ mod tests {
     assert_eq!(
       String::from_utf8_lossy(&read_to_eof(&mut proc).await),
       format!("from-the-task {me} {me}")
+    );
+  }
+
+  // Rust ignores SIGPIPE, and an ignored signal survives exec: a task
+  // must get it back, or a writer to a closed pipe errors instead of
+  // quietly ending.
+  #[tokio::test]
+  async fn tasks_get_sigpipe_back() {
+    let mut spec = ProcessSpec::from_argv(vec![
+      "sh".into(),
+      "-c".into(),
+      "yes | head -n 1".into(),
+    ]);
+    spec.pty = false;
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    assert_eq!(
+      String::from_utf8_lossy(&read_to_eof(&mut proc).await),
+      "y\n"
+    );
+  }
+
+  // The env is set before the fork: changes apply in order, `None`
+  // unsets, and the rest of the runner's env is passed on.
+  #[tokio::test]
+  async fn tasks_get_the_runners_env_with_their_changes() {
+    let mut spec = ProcessSpec::from_argv(vec![
+      "sh".into(),
+      "-c".into(),
+      "printf '%s|%s|%s' \"$DEKIT_T_SET\" \"${HOME:-unset}\" \"${PATH:+path}\""
+        .into(),
+    ]);
+    spec.pty = false;
+    spec.env("DEKIT_T_SET", "value");
+    spec.env_remove("HOME");
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    assert_eq!(
+      String::from_utf8_lossy(&read_to_eof(&mut proc).await),
+      "value|unset|path"
+    );
+  }
+
+  #[test]
+  fn an_env_name_that_cannot_be_passed_on_is_an_error() {
+    for (key, value) in [("A=B", "x"), ("", "x"), ("NUL", "a\0b")] {
+      let mut spec = ProcessSpec::from_argv(vec!["true".into()]);
+      spec.env(key, value);
+      let err = UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {}))
+        .err()
+        .expect("must be refused");
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+      assert!(err.to_string().contains(&format!("{key:?}")), "{err}");
+    }
+  }
+
+  // A program that cannot be run says why on the task's screen.
+  #[tokio::test]
+  async fn a_missing_program_says_why() {
+    let mut spec = ProcessSpec::from_argv(vec!["dekit-no-such-program".into()]);
+    spec.pty = false;
+    let mut proc =
+      UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+    let said =
+      String::from_utf8_lossy(&read_to_eof(&mut proc).await).into_owned();
+    assert!(
+      said
+        .starts_with("dekit: dekit-no-such-program: No such file or directory"),
+      "{said}"
     );
   }
 
