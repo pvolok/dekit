@@ -26,7 +26,13 @@ the same.
 - cmd: screen
   desc: "Params `{target}` for one task; result `{screen}` as ANSI text."
 - cmd: attach
-  desc: "Params `{target, width, height, cell_width?, cell_height?, until_exit?, caps?}`; result `{}`, then the connection is in session mode (|rpc/attach|)."
+  desc: "Params `{target, width, height, cell_width?, cell_height?, until_exit?, caps?, name?, stay?}`; result `{}`, then the connection is in session mode (|rpc/attach|). A `name` another session has is `name_taken`; `name` and `stay` need feature `views`."
+- cmd: view_switch
+  desc: "Params `{name, target}`: the view `name`, an attach session with that name, shows `target` from now on (|rpc/attach#views|); result `{}`, sent ahead of the paint. No view by that name is `no_match`, and `busy` while an upgrade is under way; the target is resolved as for `attach`. Feature `views`."
+- cmd: view_detach
+  desc: "Params `{name}`: ends the view `name` with `bye` (`quit`); result `{}`. No view by that name is `no_match`, and `busy` while an upgrade is under way. Feature `views`."
+- cmd: views
+  desc: "No params; result `{views}`: the views by name, each `{name, task?: {id, path}}`, `task` absent once a `stay` session's task was removed. Feature `views`."
 - cmd: reload
   desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, was, config, kept?}`: what the config said and says now, and `kept` when the task has something else set on it, which stays. `reason`, why it is off unless asked, is `removed-here`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left. The config on disk not loading is `bad_config`."
 - cmd: tasks_diff
@@ -253,5 +259,5 @@ bye: `quit` when the runner stops, `upgrade` when it is replaced live.
 
 `unknown_method`, `invalid_params`, `no_match`, `ambiguous`, `bad_target`,
 `path_taken`, `changed`, `bad_config`, `no_screen`, `internal`,
-`unsupported_protocol`, `unsupported`, `busy`. Codes are wire API;
+`unsupported_protocol`, `unsupported`, `busy`, `name_taken`. Codes are wire API;
 messages are human text and may change.

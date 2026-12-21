@@ -7,7 +7,7 @@ use rquickjs::CatchResultExt;
 use tokio::time::{Instant, sleep};
 
 use crate::{
-  attach_client::{AttachEnd, client_main},
+  attach_client::{AttachArgs, AttachEnd, client_main, no_views},
   command::Command,
   config::task::is_script,
   console::{
@@ -35,7 +35,7 @@ use crate::{
     ActResult, RpcRequest, RpcState, RpcWhy, ScreenResult, TaskListResult,
     WaitFor,
     ctl::{RpcError, codes},
-    rpc::UpgradeResult,
+    rpc::{UpgradeResult, ViewsResult},
   },
   reload::{ChangeKind, ReloadResult},
   runner::{
@@ -884,15 +884,100 @@ fn run_exit_code(state: Option<&RpcState>) -> i32 {
   if state.state == "done" { 0 } else { 1 }
 }
 
-/// Attaches the terminal to `target`'s screen on `runner`.
+/// Attaches the terminal to a task's screen on `runner`.
 async fn attach(
   runner: RunnerSpec,
-  target: Target,
+  args: AttachArgs,
   start: bool,
 ) -> anyhow::Result<()> {
   let (sender, receiver) = connect_client_socket(&runner, start).await?;
-  client_main(target, false, sender, receiver).await?;
+  client_main(args, sender, receiver).await?;
   Ok(())
+}
+
+/// `dekit view`: what acts on views, the named attach sessions.
+async fn view_verb(
+  matches: &clap::ArgMatches,
+  verb: &str,
+  sub_m: &clap::ArgMatches,
+  out: &Output,
+) -> anyhow::Result<()> {
+  let name = || {
+    sub_m
+      .get_one::<String>("name")
+      .cloned()
+      .expect("clap requires name")
+  };
+  let older = |err: anyhow::Error| match err.downcast_ref::<RpcError>() {
+    Some(rpc) if rpc.code == codes::UNKNOWN_METHOD => no_views().into(),
+    _ => err,
+  };
+  match verb {
+    "switch" => {
+      let typed = arg_target(sub_m)?.expect("clap requires target");
+      let (runner, target) = resolve_target(matches, typed.clone())?;
+      let view = name();
+      let request = RpcRequest::ViewSwitch {
+        name: view.clone(),
+        target,
+      };
+      let result = rpc_request(&runner, request, false).await.map_err(older)?;
+      if out.json {
+        return out.emit_json(&result);
+      }
+      out.writeln_stdout(&format!(
+        "{} {} to {}.",
+        out.stdout.green("Switched"),
+        out.stdout.bold(&view),
+        out.stdout.bold(&typed.to_string())
+      ))
+    }
+    "detach" => {
+      let runner = arg_runner(matches, sub_m)?;
+      let view = name();
+      let request = RpcRequest::ViewDetach { name: view.clone() };
+      let result = rpc_request(&runner, request, false).await.map_err(older)?;
+      if out.json {
+        return out.emit_json(&result);
+      }
+      out.writeln_stdout(&format!(
+        "{} {}.",
+        out.stdout.green("Detached"),
+        out.stdout.bold(&view)
+      ))
+    }
+    "list" => {
+      let runner = arg_runner(matches, sub_m)?;
+      let result = rpc_request(&runner, RpcRequest::Views {}, false)
+        .await
+        .map_err(older)?;
+      if out.json {
+        return out.emit_json(&result);
+      }
+      let listed: ViewsResult = serde_json::from_value(result)?;
+      if listed.views.is_empty() {
+        return out.writeln_stdout(&out.stdout.dim("No views."));
+      }
+      let style = &out.stdout;
+      let mut table = Table::new();
+      for view in &listed.views {
+        let task = match &view.task {
+          Some(task) => Cell::plain(&task.path),
+          None => Cell::styled("(removed)", style.dim("(removed)")),
+        };
+        table.row(vec![Cell::styled(&view.name, style.bold(&view.name)), task]);
+      }
+      out.writeln_stdout(&table.render())
+    }
+    // "view" reads as a verb too: `dekit view web`.
+    other => {
+      let close = suggest_closest(other, ["switch", "list", "detach"], 1);
+      let hint = did_you_mean_hint(&close)
+        .unwrap_or_else(|| format!("`dekit attach {other}` shows a task here"));
+      let err = CliError::new(format!("unknown command `view {other}`"));
+      Err(err.with_exit_code(2).with_hint(hint).into())
+    }
+  }
 }
 
 /// Runs the console here, on `runner`.
@@ -1122,6 +1207,13 @@ pub fn cli() -> ClapCommand {
     Arg::new("runner")
       .help("Runner: host, project, or a path (default: the discovered runner)")
   };
+  let view_name_arg = || {
+    Arg::new("name")
+      .long("name")
+      .value_name("name")
+      .required(true)
+      .help("The view's name, as given to `dekit attach --name`")
+  };
   // `--wait` on the verbs that start or stop tasks.
   let wait_args = |command: ClapCommand, until: &'static str| {
     command
@@ -1271,6 +1363,20 @@ pub fn cli() -> ClapCommand {
             .long("no-start")
             .action(clap::ArgAction::SetTrue)
             .help("Fail if the runner is not running instead of starting it"),
+        )
+        .arg(
+          Arg::new("name")
+            .long("name")
+            .value_name("name")
+            .requires("target")
+            .help("Attach as a named view, which `dekit view` can switch or detach"),
+        )
+        .arg(
+          Arg::new("stay")
+            .long("stay")
+            .action(clap::ArgAction::SetTrue)
+            .requires("target")
+            .help("Stay attached when the task is removed (default with --name)"),
         ),
       wait_args(
         ClapCommand::new("up")
@@ -1410,6 +1516,29 @@ pub fn cli() -> ClapCommand {
             .action(clap::ArgAction::SetTrue)
             .help("Leave out the task name before each line"),
         ),
+      ClapCommand::new("view")
+        .about("Switch, list and detach views: terminals attached with a name")
+        .subcommand_required(true)
+        // Unknown ones reach `view_verb`, for its hint.
+        .allow_external_subcommands(true)
+        .arg_required_else_help(true)
+        .subcommands([
+          ClapCommand::new("switch")
+            .about("Show another task in a view")
+            .arg(
+              Arg::new("target")
+                .required(true)
+                .help("Task screen to show"),
+            )
+            .arg(view_name_arg()),
+          ClapCommand::new("list")
+            .about("List the views and the task each shows")
+            .arg(runner_ref_arg()),
+          ClapCommand::new("detach")
+            .about("Detach a view")
+            .arg(view_name_arg())
+            .arg(runner_ref_arg()),
+        ]),
       runner_command,
       ClapCommand::new("project")
         .about("List your projects, from the user config")
@@ -1590,7 +1719,30 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
       match arg_target(sub_m)? {
         Some(typed) => {
           let (runner, target) = resolve_target(&matches, typed.clone())?;
-          if let Err(err) = attach(runner.clone(), target, start).await {
+          let name = sub_m.get_one::<String>("name").cloned();
+          // Only a view can be shown another task.
+          let stay = sub_m.get_flag("stay") || name.is_some();
+          let args = AttachArgs {
+            target,
+            until_exit: false,
+            name: name.clone(),
+            stay,
+          };
+          if let Err(err) = attach(runner.clone(), args, start).await {
+            if let Some(name) = name
+              && err
+                .downcast_ref::<RpcError>()
+                .is_some_and(|e| e.code == codes::NAME_TAKEN)
+            {
+              return Err(
+                CliError::new(format!("{err:#}"))
+                  .with_code(codes::NAME_TAKEN)
+                  .with_hint(format!(
+                    "`dekit view switch {typed} --name {name}` shows the task in it."
+                  ))
+                  .into(),
+              );
+            }
             return Err(enrich_target_error(&runner, &typed, err).await);
           }
         }
@@ -1622,7 +1774,13 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
       let (sender, receiver) = connect_client_socket(&runner, false).await?;
       // The runner reaps the task itself on exit (it is until_exit), so
       // a client that dies mid-run never leaks it.
-      match client_main(target.clone(), true, sender, receiver).await? {
+      let args = AttachArgs {
+        target: target.clone(),
+        until_exit: true,
+        name: None,
+        stay: false,
+      };
+      match client_main(args, sender, receiver).await? {
         AttachEnd::TaskExited(state) => {
           std::process::exit(run_exit_code(state.as_ref()));
         }
@@ -1899,6 +2057,10 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
       let shell = Shell::parse(shell_name)
         .ok_or_else(|| anyhow!("unsupported shell `{shell_name}`"))?;
       completions::print_script(shell, out)?;
+    }
+    Some(("view", sub_m)) => {
+      let (verb, verb_m) = sub_m.subcommand().expect("clap requires a verb");
+      view_verb(&matches, verb, verb_m, out).await?;
     }
     Some(("runner", sub_m)) => match sub_m.subcommand() {
       Some(("run", run_m)) => {

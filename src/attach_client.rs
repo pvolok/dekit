@@ -1,6 +1,7 @@
 use anyhow::bail;
 use tokio::io::AsyncWriteExt;
 
+use crate::dekit::output::CliError;
 use crate::protocol::{
   ConnReceiver, ConnSender, CtlMsg, Msg, Request, RpcRequest, client_handshake,
   codes,
@@ -23,11 +24,21 @@ pub enum AttachEnd {
   TaskExited(Option<crate::protocol::RpcState>),
 }
 
-/// Attaches the local terminal to `target`'s screen until the session
+/// What the terminal attaches to, and how.
+pub struct AttachArgs {
+  pub target: Target,
+  /// End when the task's execution finishes: the foreground `run`.
+  pub until_exit: bool,
+  /// Attach as the view of this name, for `dekit view`.
+  pub name: Option<String>,
+  /// Stay attached when the task is removed.
+  pub stay: bool,
+}
+
+/// Attaches the local terminal to a task's screen until the session
 /// ends.
 pub async fn client_main(
-  target: Target,
-  until_exit: bool,
+  args: AttachArgs,
   mut sender: ConnSender,
   mut receiver: ConnReceiver,
 ) -> anyhow::Result<AttachEnd> {
@@ -41,16 +52,15 @@ pub async fn client_main(
   );
   let server = server?;
   probed?;
+  // A runner without the feature would drop them without a word.
+  if (args.name.is_some() || args.stay)
+    && !server.has(crate::protocol::rpc::FEATURE_VIEWS)
+  {
+    return Err(no_views().into());
+  }
   let dialect = InputDialect::of(&server);
-  let result = client_loop(
-    &mut term_driver,
-    target,
-    until_exit,
-    dialect,
-    sender,
-    receiver,
-  )
-  .await;
+  let result =
+    client_loop(&mut term_driver, args, dialect, sender, receiver).await;
   // Drop first: leaving the alternate screen restores the main screen,
   // so a foreground run's final output must be reprinted afterward to
   // survive on it.
@@ -73,6 +83,15 @@ pub async fn client_main(
       Ok(AttachEnd::TaskExited(state))
     }
   }
+}
+
+/// What is said of a runner older than views.
+pub fn no_views() -> CliError {
+  CliError::new(
+    "the runner is older than this dekit and has no views or `--stay`",
+  )
+  .with_code(codes::UNKNOWN_METHOD)
+  .with_hint("Bring it up to date with `dekit runner upgrade`.")
 }
 
 enum LoopEnd {
@@ -102,17 +121,18 @@ async fn copy_to_clipboard(
 
 async fn client_loop(
   term_driver: &mut TermDriver,
-  target: Target,
-  until_exit: bool,
+  args: AttachArgs,
   dialect: InputDialect,
   mut sender: ConnSender,
   mut receiver: ConnReceiver,
 ) -> anyhow::Result<LoopEnd> {
   let (method, params) = RpcRequest::Attach {
-    target,
+    target: args.target,
     geometry: GeometryParams::of(term_driver.geometry()?),
-    until_exit,
+    until_exit: args.until_exit,
     caps: Some(*term_driver.caps()),
+    name: args.name,
+    stay: args.stay,
   }
   .to_wire();
   sender

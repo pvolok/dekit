@@ -44,10 +44,17 @@ The console runs in `dekit`, not in the runner: it talks to the runner
 as any client does. A runner older than the console can't be shown:
 the console asks you to bring it up to date with |cli/runner/upgrade|.
 
+`--name` makes the terminal a view, so another program can show a
+different task in it without the terminal closing: |cli/view|. A view
+stays attached when its task is removed, keeping the last screen until
+it is switched; `--stay` does the same without a name. `q` or Ctrl-C
+leaves then.
+
 :::usage
 
 ```sh
 dekit attach
 dekit attach web
 dekit attach --no-start
+dekit attach web --name editor
 ```

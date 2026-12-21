@@ -12,7 +12,7 @@ use crate::project::Project;
 use crate::{
   config::{config::Config, hook::watch_idle},
   dekit::{
-    attach::{Attachment, resume_session},
+    attach::{Attachment, reclaim, resume_session},
     main::print_warnings,
     server::{
       Connections, Resumed, ServerCtx, SessionConn, dispatch_connection,
@@ -99,6 +99,7 @@ pub async fn resume(args: ResumeArgs) -> anyhow::Result<()> {
     pc: pc.clone(),
     project,
     connections: Connections::default(),
+    views: Default::default(),
     runner: Some(runner_handle(
       &runner,
       &lock_guard,
@@ -141,18 +142,22 @@ pub async fn resume(args: ResumeArgs) -> anyhow::Result<()> {
         hello,
         task,
         attach,
-      } => Box::pin(resume_session(
-        ctx,
-        SessionConn {
-          reg,
-          fd,
-          hello,
-          sender,
-          receiver,
-        },
-        task,
-        attach,
-      )),
+      } => {
+        let view = reclaim(&ctx, &attach, task);
+        Box::pin(resume_session(
+          ctx,
+          SessionConn {
+            reg,
+            fd,
+            hello,
+            sender,
+            receiver,
+          },
+          task,
+          attach,
+          view,
+        ))
+      }
       Carried::Wait { hello, wait } => Box::pin(resume_wait_session(
         ctx,
         SessionConn {
@@ -353,6 +358,8 @@ fn prepare<'a>(
         until_exit,
         caps,
         cell_pixels,
+        name,
+        stay,
       } => {
         let hello = hello.ok_or_else(|| {
           anyhow::anyhow!("attach connection {} has no hello", conn.fd)
@@ -367,6 +374,8 @@ fn prepare<'a>(
           },
           until_exit: *until_exit,
           caps: *caps,
+          name: name.clone(),
+          stay: *stay,
         };
         Carried::Attach {
           hello,

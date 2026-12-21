@@ -156,6 +156,42 @@ async fn upgrade_keeps_child_client_and_identity() {
   runner.stop();
 }
 
+/// A view keeps its name across the upgrade: `dekit view` still finds it,
+/// and switches it to another task in place.
+#[tokio::test]
+async fn a_view_is_switched_after_the_upgrade() {
+  let runner = TestRunner::start("un");
+  for (task, text) in [("one", "first-task"), ("two", "second-task")] {
+    let script = format!("echo {text}; sleep 60");
+    runner.ok(&["spawn", task, "--", "sh", "-c", &script]);
+    wait_until("task output", || {
+      runner.ok(&["screen", task]).contains(text)
+    });
+  }
+  let (sender, receiver) = attach_as(&runner, "one", Some("ide")).await;
+  let mut shown = Shown::new(receiver);
+  assert!(shown.until(|text| text.contains("first-task")).await);
+
+  let out = runner.upgrade();
+  assert!(out.status.success(), "upgrade: {}", stderr(&out));
+  let listed = runner.ok(&["--json", "view", "list"]);
+  let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+  assert_eq!(listed["views"][0]["name"], "ide", "{listed}");
+  assert_eq!(listed["views"][0]["task"]["path"], "one", "{listed}");
+
+  runner.ok(&["view", "switch", "two", "--name", "ide"]);
+  assert!(
+    shown
+      .until(|text| text.contains("second-task") && !text.contains("first-task"))
+      .await,
+    "the view shows the other task:\n{}",
+    shown.text()
+  );
+  drop(sender);
+  drop(shown);
+  runner.stop();
+}
+
 /// A restart is an upgrade into the same binary: every task comes back as
 /// it was, and a reload takes the edited `dekit.yaml`. A running task
 /// keeps its child and takes the new command at its next start, and a
@@ -328,6 +364,15 @@ async fn attach(
   runner: &TestRunner,
   target: &str,
 ) -> (ConnSender, ConnReceiver) {
+  attach_as(runner, target, None).await
+}
+
+/// `attach`, named `name` when one is given.
+async fn attach_as(
+  runner: &TestRunner,
+  target: &str,
+  name: Option<&str>,
+) -> (ConnSender, ConnReceiver) {
   let socket = runner.record()["socket"]
     .as_str()
     .expect("socket path")
@@ -339,6 +384,8 @@ async fn attach(
     geometry: GeometryParams::of(Geometry::cells(80, 24)),
     until_exit: false,
     caps: None,
+    name: name.map(str::to_string),
+    stay: name.is_some(),
   }
   .to_wire();
   sender

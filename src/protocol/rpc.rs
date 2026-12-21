@@ -7,8 +7,9 @@ use crate::protocol::caps::TermCaps;
 use crate::protocol::ctl::{GeometryParams, RpcError, codes};
 use crate::target::Target;
 
-/// Mutations travel as one `command` method whose params are a `Command`
-/// verbatim; queries and screen attachment are methods of their own.
+/// Task and runner mutations travel as one `command` method whose params
+/// are a `Command` verbatim; queries, screen attachment, and what acts on
+/// views (`view_switch`, `view_detach`) are methods of their own.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RpcRequest {
@@ -42,7 +43,27 @@ pub enum RpcRequest {
     /// true-color terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     caps: Option<TermCaps>,
+    /// Makes the session a view, which `view_switch` and `view_detach`
+    /// find by this name: unique on the runner, letters, digits, `.`, `_` and `-`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Keep the session when the task is removed: the client keeps its
+    /// last screen until the session is switched or detached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stay: bool,
   },
+  /// Show `target` in the view `name` instead of what it shows; answered
+  /// ahead of the paint.
+  ViewSwitch {
+    name: String,
+    target: Target,
+  },
+  /// End the view `name` as its own detach would.
+  ViewDetach {
+    name: String,
+  },
+  /// The views and the task each shows.
+  Views {},
   /// Merge the config on disk into the tasks: with `apply`, carry out
   /// the default choices, or with `plan` the choices
   /// it makes; either way, answer with the plan.
@@ -129,6 +150,9 @@ const METHODS: &[&str] = &[
   "defaults",
   "tasks_diff",
   "tasks_save",
+  "view_switch",
+  "view_detach",
+  "views",
 ];
 
 impl RpcRequest {
@@ -208,6 +232,26 @@ pub struct DefaultsResult {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScreenResult {
   pub screen: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ViewsResult {
+  pub views: Vec<RpcView>,
+}
+
+/// A view: a named attach session.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RpcView {
+  pub name: String,
+  /// What it shows; absent once that task was removed (`stay`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task: Option<RpcTaskRef>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RpcTaskRef {
+  pub id: TaskId,
+  pub path: String,
 }
 
 /// A task's lifecycle state on the wire: a stable token, plus the exit
@@ -577,6 +621,10 @@ pub struct TaskProgressEvent {
 /// Feature `logs`: the server takes the `logs` method.
 pub const FEATURE_LOGS: &str = "logs";
 
+/// Feature `views`: the server takes `name` and `stay` on `attach`, and
+/// the `view_switch`, `view_detach` and `views` methods.
+pub const FEATURE_VIEWS: &str = "views";
+
 /// Event of a `logs` session with `follow`, server to client.
 pub const EVENT_LOGS: &str = "logs";
 
@@ -772,12 +820,16 @@ mod tests {
         geometry: GeometryParams::of(Geometry::cells(80, 24)),
         until_exit: false,
         caps: None,
+        name: None,
+        stay: false,
       },
       RpcRequest::Attach {
         target: Target::glob("web/dev"),
         geometry: GeometryParams::of(Geometry::cells(80, 24)),
         until_exit: true,
         caps: None,
+        name: None,
+        stay: false,
       },
       RpcRequest::Attach {
         target: Target::glob("web/dev"),
@@ -790,6 +842,8 @@ mod tests {
         }),
         until_exit: false,
         caps: Some(TermCaps::full()),
+        name: None,
+        stay: false,
       },
       RpcRequest::Upgrade {
         binary: "/opt/dekit/bin/dekit".to_string(),
@@ -849,6 +903,22 @@ mod tests {
       },
       RpcRequest::TasksDiff {},
       RpcRequest::TasksSave { plan: None },
+      RpcRequest::Attach {
+        target: Target::glob("web/dev"),
+        geometry: GeometryParams::of(Geometry::cells(80, 24)),
+        until_exit: false,
+        caps: None,
+        name: Some("ide".to_string()),
+        stay: true,
+      },
+      RpcRequest::ViewSwitch {
+        name: "ide".to_string(),
+        target: Target::glob("api"),
+      },
+      RpcRequest::ViewDetach {
+        name: "ide".to_string(),
+      },
+      RpcRequest::Views {},
     ]
   }
 
@@ -905,6 +975,13 @@ mod tests {
       ),
       ("tasks_diff", r#"null"#),
       ("tasks_save", r#"null"#),
+      (
+        "attach",
+        r#"{"height":24,"name":"ide","stay":true,"target":"web/dev","width":80}"#,
+      ),
+      ("view_switch", r#"{"name":"ide","target":"api"}"#),
+      ("view_detach", r#"{"name":"ide"}"#),
+      ("views", r#"null"#),
     ];
     let samples = samples();
     assert_eq!(samples.len(), expected.len());

@@ -9,6 +9,15 @@
 - Text fields keep their horizontal scroll as the cursor moves across
   them, scrolling left only at the left edge and right only at the right
   edge, and mouse clicks land at the scrolled column (#262)
+- `dekit attach <task> --name <name>` attaches the terminal as a view, and
+  `dekit view switch <task> --name <name>` shows another task in it from
+  elsewhere, without the terminal closing or flickering; `dekit view list`
+  shows the views and their tasks, and `dekit view detach` ends one. On
+  the wire: `attach` takes `name`, and the methods `view_switch`,
+  `view_detach` and `views` (#263)
+- A view, or a terminal attached with `--stay`, stays attached when its
+  task is removed: it keeps the last screen with a line saying so, until
+  it is switched or `q` leaves it (#263)
 
 ## 0.12.0 - 2026-12-15
 

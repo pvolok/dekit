@@ -15,7 +15,7 @@ use crate::config::task::{AUTOSTART_TAG, DYNAMIC_TAG};
 use crate::dekit::main::runner_from_ref;
 use crate::dekit::output::Output;
 use crate::dekit::rpc_client::rpc_request;
-use crate::protocol::{RpcRequest, TaskListResult};
+use crate::protocol::{RpcRequest, TaskListResult, rpc::ViewsResult};
 use crate::runner::{RunnerKind, RunnerSpec, lockfile, projects};
 use crate::target::{Runner, Target, parse_runner};
 
@@ -225,9 +225,21 @@ pub async fn complete(
   }
 
   let task = positional_args.first().map_or("", String::as_str);
+  // The runner of the view a `view` verb acts on: the target's
+  // for `switch`, the one given for `detach`.
+  let view_runner = match cmd_path.as_slice() {
+    ["view", "switch"] => Some(runner_prefix(task)),
+    ["view", "detach"] => Some(positional_args.first().map(String::as_str)),
+    _ => None,
+  };
 
   // Case 1: Completing the value of the preceding flag.
   if let Some(arg) = expecting_arg {
+    if arg.get_id() == "name"
+      && let Some(runner) = view_runner
+    {
+      return complete_views(current, chdir.as_deref(), runner, None).await;
+    }
     return complete_arg_value(arg, current, chdir.as_deref(), task, None)
       .await;
   }
@@ -238,6 +250,12 @@ pub async fn complete(
     && let Some(arg) = find_long_arg(root, cmd, name)
   {
     let prefix = format!("--{name}=");
+    if arg.get_id() == "name"
+      && let Some(runner) = view_runner
+    {
+      let chdir = chdir.as_deref();
+      return complete_views(val, chdir, runner, Some(&prefix)).await;
+    }
     return complete_arg_value(arg, val, chdir.as_deref(), task, Some(&prefix))
       .await;
   }
@@ -468,6 +486,45 @@ async fn complete_arg_value(
   result
 }
 
+/// The names of a runner's views.
+async fn complete_views(
+  current: &str,
+  chdir: Option<&str>,
+  runner: Option<&str>,
+  value_prefix: Option<&str>,
+) -> CompletionResult {
+  let mut result = CompletionResult::default();
+  let Ok(runner) = resolve_completion_runner(chdir, runner) else {
+    return result;
+  };
+  if !matches!(
+    lockfile::get_runner_state(&runner),
+    Ok(lockfile::RunnerState::Ready(_))
+  ) {
+    return result;
+  }
+  let fut = rpc_request(&runner, RpcRequest::Views {}, false);
+  let Ok(Ok(value)) =
+    tokio::time::timeout(Duration::from_millis(150), fut).await
+  else {
+    return result;
+  };
+  let Ok(listed) = serde_json::from_value::<ViewsResult>(value) else {
+    return result;
+  };
+  for view in listed.views {
+    if view.name.starts_with(current) {
+      let desc = match view.task {
+        Some(task) => format!("shows {}", task.path),
+        None => "its task was removed".to_string(),
+      };
+      let value = format!("{}{}", value_prefix.unwrap_or(""), view.name);
+      result.candidates.push(Candidate::new(value, desc));
+    }
+  }
+  result
+}
+
 async fn complete_positional(
   cmd_path: &[&str],
   positional_args: &[String],
@@ -517,9 +574,11 @@ async fn complete_positional(
     | [
       "runner",
       "start" | "stop" | "upgrade" | "restart" | "status",
-    ] if positional_count == 0
-      && chdir.is_none()
-      && !used_args.contains("all") =>
+    ]
+    | ["view", "list" | "detach"]
+      if positional_count == 0
+        && chdir.is_none()
+        && !used_args.contains("all") =>
     {
       Some(complete_runners(current))
     }
@@ -539,7 +598,9 @@ async fn complete_positional(
     {
       Some(complete_targets(current, chdir, TargetMode::Selection).await)
     }
-    ["why"] | ["screen"] | ["attach"] if positional_count == 0 => {
+    ["why"] | ["screen"] | ["attach"] | ["view", "switch"]
+      if positional_count == 0 =>
+    {
       Some(complete_targets(current, chdir, TargetMode::Single).await)
     }
     _ => None,

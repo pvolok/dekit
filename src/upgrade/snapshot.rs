@@ -530,6 +530,12 @@ pub mod v2 {
       /// The size of a cell on the client's terminal, as it last said.
       #[serde(default, skip_serializing_if = "Option::is_none")]
       cell_pixels: Option<(u16, u16)>,
+      /// The session's name, as `attach` gave it.
+      #[serde(default, skip_serializing_if = "Option::is_none")]
+      name: Option<String>,
+      /// The session outlives its task; `task` is the last it showed.
+      #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+      stay: bool,
     },
     /// A `wait` session: its set, what it waits for, and the time it had
     /// left. It goes on from the state the tasks are in.
@@ -973,10 +979,13 @@ mod tests {
       until_exit: false,
       caps: Some(crate::protocol::TermCaps::full()),
       cell_pixels: Some((10, 20)),
+      name: Some("ide".to_string()),
+      stay: true,
     };
     let json = serde_json::to_string(&kind).unwrap();
     assert!(json.contains(r#""cell_pixels":[10,20]"#), "{json}");
     assert!(json.contains(r#""caps":{"colors":"true-color""#), "{json}");
+    assert!(json.contains(r#""name":"ide","stay":true"#), "{json}");
     assert_eq!(
       serde_json::from_str::<super::v2::ConnectionKind>(&json).unwrap(),
       kind
@@ -988,6 +997,8 @@ mod tests {
       until_exit: false,
       caps: None,
       cell_pixels: None,
+      name: None,
+      stay: false,
     };
     assert_eq!(
       serde_json::to_string(&plain).unwrap(),

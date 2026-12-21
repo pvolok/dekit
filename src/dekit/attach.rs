@@ -1,7 +1,16 @@
-use std::{collections::VecDeque, pin::Pin, sync::Arc, time::Duration};
+use std::{
+  collections::{HashMap, VecDeque},
+  pin::Pin,
+  sync::{Arc, Mutex},
+  time::Duration,
+};
 
+use serde_json::Value;
 use tokio::{
-  sync::mpsc::{UnboundedReceiver, unbounded_channel},
+  sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
+  },
   time::Sleep,
 };
 
@@ -20,18 +29,22 @@ use crate::{
     task_screen::{ObserverId, ScreenNotify, ScrollUnit, TaskScreenCmd},
   },
   protocol::{
-    Bye, ConnReceiver, ConnSender, CtlMsg, Event, Feature, Msg, RpcState,
-    ScreenCommand, TermCaps, codes,
+    Bye, ConnReceiver, ConnSender, CtlMsg, Event, Feature, Msg, RpcError,
+    RpcState, ScreenCommand, TermCaps, codes,
     ctl::{
       CopyEvent, EVENT_COPY, EVENT_NOTIFY, EVENT_SCREEN, EVENT_SCREEN_STATE,
       FEATURE_SCREEN_STATE, Hello, MouseReports, NotifyEvent, ScreenStateEvent,
       input_of, is_input_event,
     },
-    ok_result, screen,
+    ok_result,
+    rpc::{RpcTaskRef, RpcView, ViewsResult},
+    screen,
   },
   target::Target,
   term::{
-    Frame, Geometry, MouseProtocolMode, Painter, Progress, TermEvent, reveal,
+    Frame, Geometry, MouseProtocolMode, Painter, Progress, TermEvent,
+    key::{KeyCode, KeyEventKind, KeyMods},
+    reveal,
     vt::emit,
   },
   upgrade::snapshot as snap,
@@ -47,6 +60,10 @@ pub struct Attachment {
   /// The client's terminal, as it said; `None` from a client that did
   /// not say, which is painted as a plain true-color terminal.
   pub caps: Option<TermCaps>,
+  /// The view's name, if it is one, for `view_switch` and `view_detach`.
+  pub name: Option<String>,
+  /// Keep the session when the task it shows is removed.
+  pub stay: bool,
 }
 
 impl Attachment {
@@ -58,8 +75,196 @@ impl Attachment {
       until_exit: self.until_exit,
       caps: self.caps,
       cell_pixels: self.geometry.cell_pixels,
+      name: self.name.clone(),
+      stay: self.stay,
     }
   }
+}
+
+/// The views of a runner: its named attach sessions.
+#[derive(Default)]
+pub struct Views {
+  inner: Mutex<HashMap<String, View>>,
+}
+
+struct View {
+  ctl: UnboundedSender<ViewCtl>,
+  /// What it shows: `None` once that task was removed (`stay`).
+  task: Option<TaskId>,
+}
+
+/// Answered at once, frozen or not: a request on another connection
+/// waits for the answer, and that connection's freeze waits for it.
+enum ViewCtl {
+  /// Show this task instead; `reply` once it does.
+  Switch {
+    task: TaskId,
+    vt: ScreenHandle,
+    reply: oneshot::Sender<Result<(), RpcError>>,
+  },
+  /// End the session as its own detach would.
+  Detach {
+    reply: oneshot::Sender<Result<(), RpcError>>,
+  },
+}
+
+/// A view's name, held until its session ends.
+pub struct ViewReg {
+  ctx: Arc<ServerCtx>,
+  name: String,
+  ctl: UnboundedReceiver<ViewCtl>,
+}
+
+impl ViewReg {
+  fn register(
+    ctx: &Arc<ServerCtx>,
+    name: &str,
+    task: Option<TaskId>,
+  ) -> Result<ViewReg, RpcError> {
+    let valid = !name.is_empty()
+      && name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+      let message = format!(
+        "bad view name '{name}': use letters, digits, '.', '_' and '-'"
+      );
+      return Err(RpcError::new(codes::INVALID_PARAMS, message));
+    }
+    let mut views = ctx.views.inner.lock().expect("views lock");
+    if views.contains_key(name) {
+      let message = format!("a view named '{name}' is attached");
+      return Err(RpcError::new(codes::NAME_TAKEN, message));
+    }
+    let (tx, ctl) = unbounded_channel();
+    views.insert(name.to_string(), View { ctl: tx, task });
+    Ok(ViewReg {
+      ctx: ctx.clone(),
+      name: name.to_string(),
+      ctl,
+    })
+  }
+
+  fn shows(&self, task: Option<TaskId>) {
+    let mut views = self.ctx.views.inner.lock().expect("views lock");
+    if let Some(view) = views.get_mut(&self.name) {
+      view.task = task;
+    }
+  }
+}
+
+impl Drop for ViewReg {
+  fn drop(&mut self) {
+    if let Ok(mut views) = self.ctx.views.inner.lock() {
+      views.remove(&self.name);
+    }
+  }
+}
+
+fn view_ctl(
+  ctx: &ServerCtx,
+  name: &str,
+) -> Result<UnboundedSender<ViewCtl>, RpcError> {
+  let views = ctx.views.inner.lock().expect("views lock");
+  match views.get(name) {
+    Some(view) => Ok(view.ctl.clone()),
+    None => Err(no_view(name)),
+  }
+}
+
+fn no_view(name: &str) -> RpcError {
+  RpcError::new(codes::NO_MATCH, format!("no view named '{name}'"))
+}
+
+/// `view_switch`: the view `name` shows `target` from now on.
+pub async fn view_switch(
+  ctx: &ServerCtx,
+  name: &str,
+  target: &Target,
+) -> Result<Value, RpcError> {
+  let ctl = view_ctl(ctx, name)?;
+  let (task, vt) = resolve_screen(&ctx.pc, target).await?;
+  let (reply, answer) = oneshot::channel();
+  let switch = ViewCtl::Switch {
+    task: task.id,
+    vt,
+    reply,
+  };
+  ask(&ctl, switch, answer, name).await
+}
+
+/// `view_detach`: ends the view `name`.
+pub async fn view_detach(
+  ctx: &ServerCtx,
+  name: &str,
+) -> Result<Value, RpcError> {
+  let ctl = view_ctl(ctx, name)?;
+  let (reply, answer) = oneshot::channel();
+  ask(&ctl, ViewCtl::Detach { reply }, answer, name).await
+}
+
+async fn ask(
+  ctl: &UnboundedSender<ViewCtl>,
+  msg: ViewCtl,
+  answer: oneshot::Receiver<Result<(), RpcError>>,
+  name: &str,
+) -> Result<Value, RpcError> {
+  if ctl.send(msg).is_err() {
+    return Err(no_view(name));
+  }
+  match answer.await {
+    Ok(answer) => answer.map(|()| ok_result()),
+    // The session ended first.
+    Err(_) => Err(no_view(name)),
+  }
+}
+
+/// Takes back the name of a session carried across an upgrade, before
+/// any connection is served, so no request finds it missing.
+pub fn reclaim(
+  ctx: &Arc<ServerCtx>,
+  attach: &Attachment,
+  task: TaskId,
+) -> Option<ViewReg> {
+  let name = attach.name.as_deref()?;
+  match ViewReg::register(ctx, name, Some(task)) {
+    Ok(view) => Some(view),
+    Err(err) => {
+      log::warn!("Resumed attach session lost its name: {}", err.message);
+      None
+    }
+  }
+}
+
+/// `views`: the views by name, with the task each shows.
+pub async fn views(ctx: &ServerCtx) -> Result<Value, RpcError> {
+  let mut named: Vec<(String, Option<TaskId>)> = {
+    let views = ctx.views.inner.lock().expect("views lock");
+    views
+      .iter()
+      .map(|(name, view)| (name.clone(), view.task))
+      .collect()
+  };
+  named.sort();
+  let mut views = Vec::new();
+  for (name, task) in named {
+    let task = match task {
+      Some(id) => {
+        ctx
+          .pc
+          .list_tasks(TaskSelector::Id(id))
+          .await
+          .first()
+          .map(|info| RpcTaskRef {
+            id,
+            path: info.name(),
+          })
+      }
+      None => None,
+    };
+    views.push(RpcView { name, task });
+  }
+  serde_json::to_value(ViewsResult { views }).map_err(RpcError::internal)
 }
 
 pub async fn attach_session(
@@ -70,7 +275,19 @@ pub async fn attach_session(
   attach: Attachment,
 ) {
   let pc = &ctx.pc;
-  let (task, vt) = match resolve_screen(pc, &target).await {
+  let found = async {
+    if attach.until_exit && (attach.name.is_some() || attach.stay) {
+      let message = "`name` and `stay` don't go with `until_exit`";
+      return Err(RpcError::new(codes::INVALID_PARAMS, message));
+    }
+    let (task, vt) = resolve_screen(pc, &target).await?;
+    let view = match &attach.name {
+      Some(name) => Some(ViewReg::register(ctx, name, Some(task.id))?),
+      None => None,
+    };
+    Ok::<_, RpcError>((task, vt, view))
+  };
+  let (task, vt, view) = match found.await {
     Ok(found) => found,
     Err(error) => {
       if conn
@@ -97,42 +314,99 @@ pub async fn attach_session(
   {
     return;
   }
-  run_attached(ctx, conn, task.id, vt, attach, false).await;
+  run_attached(ctx, conn, task.id, Some(vt), attach, view, false).await;
 }
 
 /// An attach session inherited across an upgrade: the task is re-observed
 /// and the client gets a full repaint, swept in over what the old image
-/// left on its terminal once the screen has settled.
+/// left on its terminal once the screen has settled. One that outlives
+/// its task goes on without it if the task did not survive.
 pub async fn resume_session(
   ctx: Arc<ServerCtx>,
   mut conn: SessionConn,
   task: TaskId,
   attach: Attachment,
+  view: Option<ViewReg>,
 ) {
-  let Ok((_, vt)) = resolve_screen(&ctx.pc, &Target::Id(task)).await else {
-    let bye =
-      CtlMsg::Bye(Bye::new(codes::QUIT, "task did not survive the upgrade"));
-    if conn.sender.queue_ctl(bye).is_ok() {
-      finish(
-        &mut conn.sender,
-        &mut conn.reg.ctl,
-        conn.fd,
-        Some(&conn.hello),
-        conn.receiver.buffered(),
-      )
-      .await;
+  let vt = match resolve_screen(&ctx.pc, &Target::Id(task)).await {
+    Ok((_, vt)) => Some(vt),
+    Err(_) if attach.stay => None,
+    Err(_) => {
+      let bye =
+        CtlMsg::Bye(Bye::new(codes::QUIT, "task did not survive the upgrade"));
+      if conn.sender.queue_ctl(bye).is_ok() {
+        finish(
+          &mut conn.sender,
+          &mut conn.reg.ctl,
+          conn.fd,
+          Some(&conn.hello),
+          conn.receiver.buffered(),
+        )
+        .await;
+      }
+      return;
     }
-    return;
   };
-  run_attached(&ctx, conn, task, vt, attach, true).await;
+  if vt.is_none()
+    && let Some(view) = view.as_ref()
+  {
+    view.shows(None);
+  }
+  run_attached(&ctx, conn, task, vt, attach, view, true).await;
+}
+
+/// The task a session shows, observed.
+struct Shown {
+  task: TaskId,
+  observer: ObserverId,
+  vt: ScreenHandle,
+  notifies: UnboundedReceiver<ScreenNotify>,
+}
+
+impl Shown {
+  fn observe(
+    pc: &TaskContext,
+    task: TaskId,
+    vt: ScreenHandle,
+    geometry: Geometry,
+  ) -> Shown {
+    let observer = ObserverId::new();
+    let (sink, notifies) = unbounded_channel();
+    pc.send_msg(
+      task,
+      TaskScreenCmd::Attach {
+        observer,
+        geometry,
+        sink,
+      },
+    );
+    Shown {
+      task,
+      observer,
+      vt,
+      notifies,
+    }
+  }
+
+  /// Stops observing: the screen must not keep our geometry. The
+  /// `Detached` it answers with is never read.
+  fn leave(self, pc: &TaskContext) {
+    pc.send_msg(
+      self.task,
+      TaskScreenCmd::Detach {
+        observer: self.observer,
+      },
+    );
+  }
 }
 
 async fn run_attached(
   ctx: &Arc<ServerCtx>,
   conn: SessionConn,
   task: TaskId,
-  vt: ScreenHandle,
+  vt: Option<ScreenHandle>,
   attach: Attachment,
+  mut view: Option<ViewReg>,
   resumed: bool,
 ) {
   let SessionConn {
@@ -150,20 +424,14 @@ async fn run_attached(
     // painting left.
     let mut reset = Vec::new();
     Painter::reset(&mut reset, &caps);
+    if vt.is_none() {
+      removed_notice(&mut reset, &attach.geometry);
+    }
     if sender.queue_out(reset.into()).is_err() {
       return;
     }
   }
-  let observer = ObserverId::new();
-  let (sink, notifies) = unbounded_channel();
-  pc.send_msg(
-    task,
-    TaskScreenCmd::Attach {
-      observer,
-      geometry: attach.geometry,
-      sink,
-    },
-  );
+  let mut shown = vt.map(|vt| Shown::observe(pc, task, vt, attach.geometry));
   // Ends once the task has no process and won't start by itself, so a
   // task still waiting on its deps is not taken for one that has
   // finished.
@@ -171,28 +439,34 @@ async fn run_attached(
     .until_exit
     .then(|| pc.wait(WaitOn::Ids(vec![task]), WaitCond::Exit));
   let states = hello.has(FEATURE_SCREEN_STATE);
-  let freeze = FreezeInfo { fd, hello, attach };
+  let mut freeze = FreezeInfo {
+    fd,
+    hello,
+    attach,
+    task,
+  };
   let mut painter = Painter::new(caps);
   let mut meta = AttachMeta::default();
   let end = session(
     pc,
-    task,
-    observer,
-    &vt,
-    notifies,
+    &mut shown,
     until,
     resumed,
     &mut sender,
     &mut receiver,
     &mut reg.ctl,
-    freeze,
+    view.as_mut(),
+    &mut freeze,
     &mut painter,
     &mut meta,
     states,
   )
   .await;
-  // Whatever ended the session, the screen must not keep our geometry.
-  pc.send_msg(task, TaskScreenCmd::Detach { observer });
+  drop(view);
+  let vt = shown.as_ref().map(|shown| shown.vt.clone());
+  if let Some(shown) = shown {
+    shown.leave(pc);
+  }
   // Images and progress placed on the client's terminal go with the session.
   let mut cleanup = Vec::new();
   painter.cleanup(&mut cleanup);
@@ -205,11 +479,11 @@ async fn run_attached(
   let bye = match end {
     SessionEnd::TaskExited(state) => {
       // The final screen, before the task is reaped.
-      let screen = final_screen_text(&vt);
+      let screen = vt.as_ref().and_then(final_screen_text);
       // A foreground `run` (the only `until_exit` caller) owns its
       // task; the runner reaps it here so a client that dies before
       // it could ask can never leak the task.
-      pc.send(KernelCommand::Remove(TaskSelector::Id(task), None));
+      pc.send(KernelCommand::Remove(TaskSelector::Id(freeze.task), None));
       Bye {
         state,
         screen,
@@ -217,6 +491,9 @@ async fn run_attached(
       }
     }
     SessionEnd::Detached => Bye::new(codes::QUIT, ""),
+    SessionEnd::Released => {
+      Bye::new(codes::QUIT, "detached by `dekit view detach`")
+    }
     // Said, so the client does not leave as if it had detached.
     SessionEnd::Closed => match *ctx.quitting.borrow() {
       true => Bye::new(codes::QUIT, "the runner stopped"),
@@ -259,6 +536,8 @@ struct FreezeInfo<'a> {
   fd: Option<i32>,
   hello: &'a Hello,
   attach: Attachment,
+  /// The task shown, or the last one shown once it was removed.
+  task: TaskId,
 }
 
 /// The task's final screen as ANSI text, trailing blank space trimmed,
@@ -271,6 +550,64 @@ fn final_screen_text(vt: &ScreenHandle) -> Option<String> {
   } else {
     Some(trimmed.to_string())
   }
+}
+
+/// The bottom line of a session whose task was removed (`stay`), over
+/// the last screen it showed.
+fn removed_notice(out: &mut Vec<u8>, geometry: &Geometry) {
+  let size = geometry.size;
+  if size.width == 0 || size.height == 0 {
+    return;
+  }
+  let width = usize::from(size.width);
+  let text = " The task was removed; q detaches. ";
+  let line: String = text
+    .chars()
+    .chain(std::iter::repeat(' '))
+    .take(width)
+    .collect();
+  out.extend_from_slice(
+    format!("\x1b[{};1H\x1b[0;7m{line}\x1b[0m", size.height).as_bytes(),
+  );
+  emit::dec_reset(out, emit::DecMode::ShowCursor);
+}
+
+/// Before the first paint of a screen switched to: one smaller than the
+/// client's terminal, which happens while a smaller client shows it too,
+/// leaves the rest of the old screen showing, so it is cleared first, in
+/// the paint's synchronized update.
+fn uncover(
+  painter: &mut Painter,
+  vt: &ScreenHandle,
+  present: &Option<ScreenHandle>,
+  geometry: Geometry,
+  out: &mut Vec<u8>,
+) {
+  let size = present.as_ref().unwrap_or(vt).load().size;
+  if size.width >= geometry.size.width && size.height >= geometry.size.height {
+    return;
+  }
+  if painter.caps().has(Feature::Sync) {
+    emit::dec_set(out, emit::DecMode::SyncOutput);
+  }
+  // Cleared with the default background, into the state `assume` takes.
+  out.extend_from_slice(emit::SGR_RESET.as_bytes());
+  emit::dec_reset(out, emit::DecMode::ShowCursor);
+  out.extend_from_slice(emit::CLEAR_ALL.as_bytes());
+  painter.assume(None);
+}
+
+/// A key that leaves a session whose task was removed.
+fn leaves(event: &TermEvent) -> bool {
+  let TermEvent::Key(key) = event else {
+    return false;
+  };
+  key.kind == KeyEventKind::Press
+    && match (key.code, key.mods) {
+      (KeyCode::Char('q'), mods) => mods.is_empty(),
+      (KeyCode::Char('c'), mods) => mods == KeyMods::CONTROL,
+      _ => false,
+    }
 }
 
 /// The exit wait's verdict, when it is already in: the set as it ended.
@@ -296,6 +633,8 @@ fn exit_state(tasks: &[WaitTask]) -> Option<RpcState> {
 enum SessionEnd {
   /// The client detached: the console's `detach`.
   Detached,
+  /// `view_detach`, from another connection.
+  Released,
   /// Anything else: the client went away, or the screen or the runner
   /// did.
   Closed,
@@ -317,16 +656,14 @@ struct AttachMeta {
 #[allow(clippy::too_many_arguments)]
 async fn session(
   pc: &TaskContext,
-  task: TaskId,
-  observer: ObserverId,
-  vt: &ScreenHandle,
-  mut notifies: UnboundedReceiver<ScreenNotify>,
+  shown: &mut Option<Shown>,
   mut until: Option<UnboundedReceiver<WaitEvent>>,
   resumed: bool,
   sender: &mut ConnSender,
   receiver: &mut ConnReceiver,
   ctl: &mut UnboundedReceiver<ConnCtl>,
-  mut freeze: FreezeInfo<'_>,
+  mut view: Option<&mut ViewReg>,
+  freeze: &mut FreezeInfo<'_>,
   painter: &mut Painter,
   meta: &mut AttachMeta,
   states: bool,
@@ -334,6 +671,7 @@ async fn session(
   // What the client was last told of the screen, with `screen-state`.
   let mut told: Option<ScreenStateEvent> = None;
   let mut state = |out: &mut Vec<u8>,
+                   vt: &ScreenHandle,
                    present: &Option<ScreenHandle>,
                    sender: &mut ConnSender|
    -> bool {
@@ -356,8 +694,11 @@ async fn session(
     told = Some(now);
     sender.queue_ctl(event).is_ok()
   };
-  // Copy-mode surface, painted instead of `vt` while set.
+  // Copy-mode surface, painted instead of the screen while set.
   let mut present: Option<ScreenHandle> = None;
+  // Switched to another screen and not painted it yet: what the client
+  // shows outside it is the old screen's.
+  let mut switched = false;
   let mut batch = Vec::new();
   // Frozen for an upgrade: nothing read or painted until thawed.
   let mut frozen = false;
@@ -370,7 +711,7 @@ async fn session(
   // re-attach), at most `REVEAL_SETTLE_MAX`, so the sweep reveals the
   // task's settled screen. The sweep is paced by the loop, never awaited
   // inline: a client that stops reading stalls it, not its own input.
-  let mut reveal = if resumed {
+  let mut reveal = if resumed && shown.is_some() {
     Reveal::Settling {
       deadline: tokio::time::Instant::now() + REVEAL_SETTLE_MAX,
     }
@@ -385,10 +726,12 @@ async fn session(
       // vt, so painting now shows the complete final screen even if
       // render notifies are still queued.
       let mut out = Vec::new();
-      if !state(&mut out, &present, sender) {
-        return SessionEnd::Closed;
+      if let Some(shown) = shown.as_ref() {
+        if !state(&mut out, &shown.vt, &present, sender) {
+          return SessionEnd::Closed;
+        }
+        render(painter, &shown.vt, &present, meta, &mut out);
       }
-      render(painter, vt, &present, meta, &mut out);
       if !out.is_empty() {
         let _ = sender.queue_out(out.into());
       }
@@ -400,11 +743,23 @@ async fn session(
         None => std::future::pending().await,
       }
     };
+    let view_ctl = async {
+      match view.as_mut() {
+        Some(view) => view.ctl.recv().await,
+        None => std::future::pending().await,
+      }
+    };
+    let notified = async {
+      match shown.as_mut() {
+        Some(shown) => shown.notifies.recv_many(&mut batch, 256).await,
+        None => std::future::pending().await,
+      }
+    };
     tokio::select! {
       msg = ctl.recv() => match msg {
         Some(ConnCtl::Freeze(reply)) => {
           frozen = true;
-          let kind = freeze.attach.snapshot(task);
+          let kind = freeze.attach.snapshot(freeze.task);
           let _ = reply.send(carried(
             freeze.fd,
             Some(freeze.hello),
@@ -428,12 +783,67 @@ async fn session(
           }
         }
       },
+      msg = view_ctl => match msg {
+        Some(
+          ViewCtl::Switch { reply, .. } | ViewCtl::Detach { reply },
+        ) if frozen => {
+          let message = "the runner is being upgraded; try again";
+          let _ = reply.send(Err(RpcError::new(codes::BUSY, message)));
+        }
+        Some(ViewCtl::Switch { task, vt, reply }) => {
+          if shown.as_ref().is_none_or(|shown| shown.task != task) {
+            let next = Shown::observe(pc, task, vt, freeze.attach.geometry);
+            if let Some(left) = shown.replace(next) {
+              left.leave(pc);
+            }
+            freeze.task = task;
+            present = None;
+            switched = true;
+            // The first paint of the new screen goes over what the
+            // client shows: a diff from the old screen, or all of it
+            // after the removed notice or a sweep cut short.
+            if !matches!(reveal, Reveal::Off) {
+              reveal = Reveal::Off;
+              painter.assume(None);
+            }
+            if let Some(view) = view.as_ref() {
+              view.shows(Some(task));
+            }
+          }
+          let _ = reply.send(Ok(()));
+        }
+        Some(ViewCtl::Detach { reply }) => {
+          let _ = reply.send(Ok(()));
+          return SessionEnd::Released;
+        }
+        None => return SessionEnd::Closed,
+      },
       // Painted only once the last paint is written: a client that stops
       // reading gets one catch-up paint when it reads again.
-      n = notifies.recv_many(&mut batch, 256), if !frozen && sender.pending().is_empty() => {
+      n = notified, if !frozen && sender.pending().is_empty() => {
         if n == 0 {
-          return SessionEnd::Closed;
+          // The screen is gone: its task was removed.
+          if !freeze.attach.stay {
+            return SessionEnd::Closed;
+          }
+          *shown = None;
+          present = None;
+          reveal = Reveal::Off;
+          batch.clear();
+          let mut out = Vec::new();
+          removed_notice(&mut out, &freeze.attach.geometry);
+          painter.assume(None);
+          if let Some(view) = view.as_ref() {
+            view.shows(None);
+          }
+          if sender.queue_out(out.into()).is_err() {
+            return SessionEnd::Closed;
+          }
+          continue;
         }
+        let Some(vt) = shown.as_ref().map(|shown| shown.vt.clone()) else {
+          continue;
+        };
         let mut paint = false;
         let mut out = Vec::new();
         for notify in batch.drain(..) {
@@ -482,12 +892,15 @@ async fn session(
             ScreenNotify::Detached => return SessionEnd::Detached,
           }
         }
-        if paint && !state(&mut out, &present, sender) {
+        if paint && !state(&mut out, &vt, &present, sender) {
           return SessionEnd::Closed;
         }
         match &reveal {
           Reveal::Off if paint => {
-            render(painter, vt, &present, meta, &mut out);
+            if std::mem::take(&mut switched) {
+              uncover(painter, &vt, &present, freeze.attach.geometry, &mut out);
+            }
+            render(painter, &vt, &present, meta, &mut out);
           }
           Reveal::Settling { deadline, .. } if paint => {
             let quiet = tokio::time::Instant::now() + REVEAL_SETTLE;
@@ -502,12 +915,16 @@ async fn session(
         }
       }
       _ = reveal_timer.as_mut(), if !matches!(reveal, Reveal::Off) && !frozen && sender.pending().is_empty() => {
-        let (mut frames, shown) = match std::mem::replace(&mut reveal, Reveal::Off) {
+        let Some(vt) = shown.as_ref().map(|shown| shown.vt.clone()) else {
+          reveal = Reveal::Off;
+          continue;
+        };
+        let (mut frames, swept_frame) = match std::mem::replace(&mut reveal, Reveal::Off) {
           Reveal::Off => unreachable!("guarded"),
           Reveal::Settling { .. } => {
-            let shown = present.as_ref().unwrap_or(vt).load();
+            let frame = present.as_ref().unwrap_or(&vt).load();
             let links = painter.caps().has(Feature::Hyperlinks);
-            (VecDeque::from(reveal::frames(&shown, links)), shown)
+            (VecDeque::from(reveal::frames(&frame, links)), frame)
           }
           Reveal::Sweeping { frames, shown } => (frames, shown),
         };
@@ -523,14 +940,14 @@ async fn session(
           // The sweep painted `shown` whole with the cursor hidden; this
           // paint places the cursor and brings in what changed since.
           if swept {
-            painter.assume(Some(shown));
+            painter.assume(Some(swept_frame));
           }
-          if !state(&mut out, &present, sender) {
+          if !state(&mut out, &vt, &present, sender) {
             return SessionEnd::Closed;
           }
-          render(painter, vt, &present, meta, &mut out);
+          render(painter, &vt, &present, meta, &mut out);
         } else {
-          reveal = Reveal::Sweeping { frames, shown };
+          reveal = Reveal::Sweeping { frames, shown: swept_frame };
           reveal_timer
             .as_mut()
             .reset(tokio::time::Instant::now() + reveal::FRAME_INTERVAL);
@@ -567,14 +984,33 @@ async fn session(
                   painter.assume(None);
                 }
               }
-              pc.send_msg(task, TaskScreenCmd::Input { observer, event });
+              match shown.as_ref() {
+                Some(shown) => pc.send_msg(
+                  shown.task,
+                  TaskScreenCmd::Input { observer: shown.observer, event },
+                ),
+                None if leaves(&event) => return SessionEnd::Detached,
+                None => {
+                  if let TermEvent::Resize(geometry) = &event {
+                    let mut out = Vec::new();
+                    removed_notice(&mut out, geometry);
+                    if sender.queue_out(out.into()).is_err() {
+                      return SessionEnd::Closed;
+                    }
+                  }
+                }
+              }
             }
             Err(err) => log::debug!("attach: dropping input event: {err}"),
           }
         }
         Some(Ok(Msg::Ctl(CtlMsg::Event(event)))) if event.name == EVENT_SCREEN => {
           match serde_json::from_value::<ScreenCommand>(event.params) {
-            Ok(command) => pc.send_msg(task, screen_cmd(command)),
+            Ok(command) => {
+              if let Some(shown) = shown.as_ref() {
+                pc.send_msg(shown.task, screen_cmd(command));
+              }
+            }
             Err(err) => log::debug!("attach: dropping screen event: {err}"),
           }
         }
@@ -682,7 +1118,7 @@ mod tests {
     dekit::server::{Connections, ServerCtx, dispatch_connection},
     kernel::{
       kernel::Kernel,
-      kernel_message::{KernelCommand, TaskContext},
+      kernel_message::{KernelCommand, TaskContext, TaskSelector},
       task::{TaskDef, TaskId},
       task_key::TaskKey,
       task_path::TaskPath,
@@ -754,6 +1190,26 @@ mod tests {
     buffer: usize,
     fd: Option<i32>,
   ) -> (ConnSender, ConnReceiver, tokio::task::JoinHandle<()>) {
+    let request = RpcRequest::Attach {
+      target: target.parse().unwrap(),
+      geometry: GeometryParams::of(Geometry::cells(80, 24)),
+      until_exit,
+      caps: None,
+      name: None,
+      stay: false,
+    };
+    serve_request(ctx, hello, request, buffer, fd).await
+  }
+
+  /// A connection that makes `request` first, over a pipe of `buffer`
+  /// bytes.
+  async fn serve_request(
+    ctx: &Arc<ServerCtx>,
+    hello: Hello,
+    request: RpcRequest,
+    buffer: usize,
+    fd: Option<i32>,
+  ) -> (ConnSender, ConnReceiver, tokio::task::JoinHandle<()>) {
     let (client, server) = duplex(buffer);
     let (client_read, client_write) = tokio::io::split(client);
     let (server_read, server_write) = tokio::io::split(server);
@@ -772,13 +1228,7 @@ mod tests {
       receiver.recv_ctl().await.unwrap(),
       CtlMsg::Hello(_)
     ));
-    let (method, params) = RpcRequest::Attach {
-      target: target.parse().unwrap(),
-      geometry: GeometryParams::of(Geometry::cells(80, 24)),
-      until_exit,
-      caps: None,
-    }
-    .to_wire();
+    let (method, params) = request.to_wire();
     sender
       .send_ctl(CtlMsg::Request(Request {
         id: 1,
@@ -1052,6 +1502,14 @@ mod tests {
   fn screen_kernel(
     text: &str,
   ) -> (TaskContext, TaskId, tokio::task::JoinHandle<()>) {
+    let (pc, ids, kernel) = screens_kernel(&[("shown", text)]);
+    (pc, ids[0], kernel)
+  }
+
+  /// `screen_kernel` with a task at each path, showing its text.
+  fn screens_kernel(
+    screens: &[(&str, &str)],
+  ) -> (TaskContext, Vec<TaskId>, tokio::task::JoinHandle<()>) {
     use crate::{
       kernel::{
         task::{Effects, ExitInfo, Task, TaskCmd},
@@ -1110,25 +1568,354 @@ mod tests {
       screen.frame()
     }
 
-    let vt = ScreenHandle::new(painted(text));
-    let text = text.to_string();
     let mut kernel = Kernel::new();
     let pc = kernel.context();
-    let id = kernel.register_task(
-      TaskDef {
-        path: Some(TaskPath::new("shown").unwrap()),
-        vt: Some(vt.clone()),
-        ..TaskDef::default()
-      },
-      |_| {
-        Box::new(Painted {
-          sinks: Vec::new(),
-          text,
-          vt,
-        })
-      },
+    let ids = screens
+      .iter()
+      .map(|(path, text)| {
+        let vt = ScreenHandle::new(painted(text));
+        let text = text.to_string();
+        kernel.register_task(
+          TaskDef {
+            path: Some(TaskPath::new(*path).unwrap()),
+            vt: Some(vt.clone()),
+            ..TaskDef::default()
+          },
+          |_| {
+            Box::new(Painted {
+              sinks: Vec::new(),
+              text,
+              vt,
+            })
+          },
+        )
+      })
+      .collect();
+    (pc, ids, tokio::spawn(kernel.run()))
+  }
+
+  /// An `attach` of `target` as the view `name`.
+  async fn attach_view(
+    ctx: &Arc<ServerCtx>,
+    target: &str,
+    name: &str,
+    stay: bool,
+  ) -> (ConnSender, ConnReceiver, tokio::task::JoinHandle<()>) {
+    let request = RpcRequest::Attach {
+      target: target.parse().unwrap(),
+      geometry: GeometryParams::of(Geometry::cells(80, 24)),
+      until_exit: false,
+      caps: None,
+      name: Some(name.to_string()),
+      stay,
+    };
+    serve_request(ctx, local_hello(), request, 64 * 1024, None).await
+  }
+
+  /// The answer to `request`, made on a connection of its own.
+  async fn answer(
+    ctx: &Arc<ServerCtx>,
+    request: RpcRequest,
+  ) -> Result<serde_json::Value, crate::protocol::RpcError> {
+    let (sender, mut receiver, session) =
+      serve_request(ctx, local_hello(), request, 64 * 1024, None).await;
+    let response = timeout(Duration::from_secs(2), async {
+      loop {
+        if let CtlMsg::Response(response) = receiver.recv_ctl().await.unwrap() {
+          return response;
+        }
+      }
+    })
+    .await
+    .unwrap();
+    drop((sender, receiver));
+    let _ = timeout(Duration::from_secs(2), session).await;
+    match response.error {
+      Some(error) => Err(error),
+      None => Ok(response.result.unwrap_or_default()),
+    }
+  }
+
+  /// The attach response: its error code, if it failed.
+  async fn attach_error(receiver: &mut ConnReceiver) -> Option<String> {
+    timeout(Duration::from_secs(2), async {
+      loop {
+        if let CtlMsg::Response(response) = receiver.recv_ctl().await.unwrap() {
+          return response.error.map(|error| error.code);
+        }
+      }
+    })
+    .await
+    .unwrap()
+  }
+
+  fn switch(name: &str, target: &str) -> RpcRequest {
+    RpcRequest::ViewSwitch {
+      name: name.to_string(),
+      target: target.parse().unwrap(),
+    }
+  }
+
+  #[tokio::test]
+  async fn a_view_switches_to_another_task_in_place() {
+    let config = Arc::new(Config::make_default());
+    let (pc, ids, kernel_handle) =
+      screens_kernel(&[("alpha", "Alpha"), ("bravo", "Bravo")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+    let listed = answer(&ctx, RpcRequest::Views {}).await.unwrap();
+    assert_eq!(
+      listed,
+      serde_json::json!({"views": [
+        {"name": "ide", "task": {"id": ids[0].0, "path": "alpha"}},
+      ]})
     );
-    (pc, id, tokio::spawn(kernel.run()))
+
+    answer(&ctx, switch("ide", "bravo")).await.unwrap();
+    assert!(wait_for(&mut receiver, b"Bravo").await);
+    assert!(!session.is_finished());
+    let listed = answer(&ctx, RpcRequest::Views {}).await.unwrap();
+    assert_eq!(listed["views"][0]["task"]["path"], "bravo");
+    // Switching to what it shows changes nothing.
+    answer(&ctx, switch("ide", "bravo")).await.unwrap();
+
+    let unknown = answer(&ctx, switch("nobody", "alpha")).await.unwrap_err();
+    assert_eq!(unknown.code, codes::NO_MATCH);
+    let missing = answer(&ctx, switch("ide", "charlie")).await.unwrap_err();
+    assert_eq!(missing.code, codes::NO_MATCH);
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[tokio::test]
+  async fn a_name_is_held_by_one_view_at_a_time() {
+    let config = Arc::new(Config::make_default());
+    let (pc, _, kernel_handle) = screens_kernel(&[("alpha", "Alpha")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (first_tx, mut first_rx, first) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert_eq!(attach_error(&mut first_rx).await, None);
+    let (_second_tx, mut second_rx, _second) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert_eq!(
+      attach_error(&mut second_rx).await.as_deref(),
+      Some(codes::NAME_TAKEN)
+    );
+    let (_bad_tx, mut bad_rx, _bad) =
+      attach_view(&ctx, "alpha", "an ide", false).await;
+    assert_eq!(
+      attach_error(&mut bad_rx).await.as_deref(),
+      Some(codes::INVALID_PARAMS)
+    );
+
+    // The name goes with the session.
+    drop((first_tx, first_rx));
+    timeout(Duration::from_secs(2), first)
+      .await
+      .unwrap()
+      .unwrap();
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert_eq!(attach_error(&mut receiver).await, None);
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[tokio::test]
+  async fn view_detach_ends_the_view() {
+    let config = Arc::new(Config::make_default());
+    let (pc, _, kernel_handle) = screens_kernel(&[("alpha", "Alpha")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+    let detach = RpcRequest::ViewDetach {
+      name: "ide".to_string(),
+    };
+    answer(&ctx, detach).await.unwrap();
+    let bye = wait_for_bye(&mut receiver).await.expect("bye");
+    assert_eq!(bye.code, codes::QUIT);
+    assert!(!bye.message.is_empty());
+    let listed = answer(&ctx, RpcRequest::Views {}).await.unwrap();
+    assert_eq!(listed, serde_json::json!({"views": []}));
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  /// What the client is sent until it shows `needle`.
+  async fn out_until(receiver: &mut ConnReceiver, needle: &[u8]) -> Vec<u8> {
+    timeout(Duration::from_secs(2), async {
+      let mut out = Vec::new();
+      while !out.windows(needle.len()).any(|w| w == needle) {
+        out.extend(next_out(receiver).await.expect("session ended"));
+      }
+      out
+    })
+    .await
+    .unwrap()
+  }
+
+  /// The first paint of a screen switched to clears what it does not
+  /// cover, and only then.
+  #[tokio::test]
+  async fn a_switch_clears_what_the_new_screen_leaves_uncovered() {
+    let config = Arc::new(Config::make_default());
+    let (pc, _, kernel_handle) =
+      screens_kernel(&[("alpha", "Alpha"), ("bravo", "Bravo")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let clear = crate::term::vt::emit::CLEAR_ALL.as_bytes();
+
+    // As big as the screens: a change, painted over the old one.
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "same", false).await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+    answer(&ctx, switch("same", "bravo")).await.unwrap();
+    let out = out_until(&mut receiver, b"Bravo").await;
+    assert!(!out.windows(clear.len()).any(|w| w == clear));
+
+    // Bigger than them (the test screens keep their 80x24).
+    let request = RpcRequest::Attach {
+      target: "alpha".parse().unwrap(),
+      geometry: GeometryParams::of(Geometry::cells(100, 30)),
+      until_exit: false,
+      caps: None,
+      name: Some("big".to_string()),
+      stay: false,
+    };
+    let (big_tx, mut big_rx, big) =
+      serve_request(&ctx, local_hello(), request, 64 * 1024, None).await;
+    assert!(wait_for(&mut big_rx, b"Alpha").await);
+    answer(&ctx, switch("big", "bravo")).await.unwrap();
+    let out = out_until(&mut big_rx, b"Bravo").await;
+    assert!(out.windows(clear.len()).any(|w| w == clear));
+
+    drop((big_tx, big_rx));
+    timeout(Duration::from_secs(2), big).await.unwrap().unwrap();
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  /// A request about a session frozen for an upgrade is answered at
+  /// once, so the connection it came on can freeze too.
+  #[tokio::test]
+  async fn a_frozen_view_answers_busy() {
+    let config = Arc::new(Config::make_default());
+    let (pc, _, kernel_handle) =
+      screens_kernel(&[("alpha", "Alpha"), ("bravo", "Bravo")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "ide", false).await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+    let reply = ctx.connections.freeze_all().await.pop().unwrap();
+    timeout(Duration::from_secs(2), reply)
+      .await
+      .unwrap()
+      .unwrap();
+
+    let busy = answer(&ctx, switch("ide", "bravo")).await.unwrap_err();
+    assert_eq!(busy.code, codes::BUSY);
+    let detach = RpcRequest::ViewDetach {
+      name: "ide".to_string(),
+    };
+    let busy = answer(&ctx, detach).await.unwrap_err();
+    assert_eq!(busy.code, codes::BUSY);
+
+    ctx.connections.thaw_all();
+    answer(&ctx, switch("ide", "bravo")).await.unwrap();
+    assert!(wait_for(&mut receiver, b"Bravo").await);
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[tokio::test]
+  async fn a_staying_client_outlives_its_task() {
+    let config = Arc::new(Config::make_default());
+    let (pc, ids, kernel_handle) =
+      screens_kernel(&[("alpha", "Alpha"), ("bravo", "Bravo")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (sender, mut receiver, session) =
+      attach_view(&ctx, "alpha", "ide", true).await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+
+    pc.send(KernelCommand::Remove(TaskSelector::Id(ids[0]), None));
+    assert!(wait_for(&mut receiver, b"The task was removed").await);
+    let listed = answer(&ctx, RpcRequest::Views {}).await.unwrap();
+    assert_eq!(listed, serde_json::json!({"views": [{"name": "ide"}]}));
+
+    answer(&ctx, switch("ide", "bravo")).await.unwrap();
+    assert!(wait_for(&mut receiver, b"Bravo").await);
+
+    // Removed again, `q` leaves.
+    pc.send(KernelCommand::Remove(TaskSelector::Id(ids[1]), None));
+    assert!(wait_for(&mut receiver, b"The task was removed").await);
+    let q = crate::term::key::Key::new(
+      crate::term::key::KeyCode::Char('q'),
+      crate::term::key::KeyMods::empty(),
+    );
+    let mut sender = sender;
+    sender
+      .send_ctl(CtlMsg::Event(
+        InputDialect::Input.input_event(&TermEvent::Key(q)),
+      ))
+      .await
+      .unwrap();
+    let bye = wait_for_bye(&mut receiver).await.expect("bye");
+    assert_eq!((bye.code.as_str(), bye.message.as_str()), (codes::QUIT, ""));
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[tokio::test]
+  async fn a_client_that_does_not_stay_ends_with_its_task() {
+    let config = Arc::new(Config::make_default());
+    let (pc, ids, kernel_handle) = screens_kernel(&[("alpha", "Alpha")]);
+    let ctx = ServerCtx::local(pc.clone(), config);
+    let (sender, mut receiver, session) =
+      attach_through(&ctx, local_hello(), "alpha", false, 64 * 1024, None)
+        .await;
+    assert!(wait_for(&mut receiver, b"Alpha").await);
+    pc.send(KernelCommand::Remove(TaskSelector::Id(ids[0]), None));
+    let bye = wait_for_bye(&mut receiver).await.expect("bye");
+    assert_eq!(bye.message, "the screen closed");
+    finish(pc, sender, receiver, session, kernel_handle).await;
+  }
+
+  #[tokio::test]
+  async fn a_resumed_staying_session_goes_on_without_its_task() {
+    let config = Arc::new(Config::make_default());
+    let (pc, task, kernel_handle) = screen_kernel("Tasks");
+    let (client, server) = duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let ctx = ServerCtx::local(pc.clone(), config.clone());
+    // Gone in the upgrade.
+    let gone = TaskId(task.0 + 100);
+    let attachment = super::Attachment {
+      geometry: Geometry::cells(80, 24),
+      until_exit: false,
+      caps: None,
+      name: Some("ide".to_string()),
+      stay: true,
+    };
+    // Held again before the session runs.
+    let named = super::reclaim(&ctx, &attachment, gone);
+    let listed = answer(&ctx, RpcRequest::Views {}).await.unwrap();
+    assert_eq!(listed["views"][0]["name"], "ide");
+    let session = tokio::spawn(super::resume_session(
+      ctx.clone(),
+      super::SessionConn {
+        reg: Connections::register(&ctx),
+        fd: None,
+        hello: crate::protocol::ctl::local_hello(),
+        sender: ConnSender::new(server_write),
+        receiver: ConnReceiver::new(server_read),
+      },
+      gone,
+      attachment,
+      named,
+    ));
+    let sender = ConnSender::new(client_write);
+    let mut receiver = ConnReceiver::new(client_read);
+    assert!(wait_for(&mut receiver, b"The task was removed").await);
+    answer(&ctx, switch("ide", "shown")).await.unwrap();
+    assert!(wait_for(&mut receiver, b"Tasks").await);
+    finish(pc, sender, receiver, session, kernel_handle).await;
   }
 
   #[tokio::test]
@@ -1153,7 +1940,10 @@ mod tests {
         geometry: Geometry::cells(80, 24),
         until_exit: false,
         caps: None,
+        name: None,
+        stay: false,
       },
+      None,
     ));
     let mut sender = ConnSender::new(client_write);
     let mut receiver = ConnReceiver::new(client_read);

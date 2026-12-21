@@ -25,7 +25,7 @@ use crate::{
     hook::{Hook, watch_idle},
   },
   dekit::{
-    attach::{Attachment, attach_session},
+    attach::{self, Attachment, Views, attach_session},
     logs::{LogsParams, logs, logs_session},
     wait::{WaitParams, wait_session},
     watch::watch_session,
@@ -76,6 +76,8 @@ pub struct ServerCtx {
   pub pc: TaskContext,
   pub project: Arc<Project>,
   pub connections: Connections,
+  /// The named attach sessions.
+  pub views: Views,
   /// None when serving in-process (tests): no upgrade possible.
   pub runner: Option<RunnerHandle>,
   /// The kernel's `quitting`: true once the runner is on its way down.
@@ -89,6 +91,7 @@ impl ServerCtx {
       pc,
       project: Project::new(config),
       connections: Connections::default(),
+      views: Views::default(),
       runner: None,
       quitting: tokio::sync::watch::channel(false).1,
     })
@@ -347,6 +350,7 @@ async fn run_locked(
     pc,
     project,
     connections: Connections::default(),
+    views: Views::default(),
     runner: Some(runner_handle(runner, lock_guard, &server_socket, log_level)),
     quitting,
   });
@@ -681,6 +685,8 @@ pub async fn dispatch_connection(
             geometry,
             until_exit,
             caps,
+            name,
+            stay,
           }) => {
             // Earlier requests are answered before the screen stream
             // starts; handlers never wait on the client.
@@ -707,6 +713,8 @@ pub async fn dispatch_connection(
                 geometry: geometry.geometry(),
                 until_exit,
                 caps,
+                name,
+                stay,
               },
             )
             .await;
@@ -1250,6 +1258,14 @@ async fn handle_rpc(
       defaults: added_defaults(config),
     })
     .map_err(RpcError::internal),
+
+    RpcRequest::ViewSwitch { name, target } => {
+      attach::view_switch(ctx, &name, &target).await
+    }
+
+    RpcRequest::ViewDetach { name } => attach::view_detach(ctx, &name).await,
+
+    RpcRequest::Views {} => attach::views(ctx).await,
 
     RpcRequest::Screen { target } => {
       let (_, vt) = resolve_screen(pc, &target).await?;

@@ -104,6 +104,8 @@ async fn run(
     geometry: GeometryParams::of(geometry),
     until_exit: false,
     caps: Some(caps),
+    name: None,
+    stay: false,
   }
   .to_wire();
   sender.queue_ctl(CtlMsg::Request(Request {

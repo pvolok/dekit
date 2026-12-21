@@ -184,6 +184,8 @@ pub mod codes {
   pub const UNSUPPORTED: &str = "unsupported";
   /// The operation is already in progress.
   pub const BUSY: &str = "busy";
+  /// Another attach session on the runner has the name asked for.
+  pub const NAME_TAKEN: &str = "name_taken";
   /// Bye: the runner is being replaced live, and this session can't be
   /// carried across.
   pub const UPGRADE: &str = "upgrade";

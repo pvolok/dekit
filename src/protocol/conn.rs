@@ -267,6 +267,7 @@ pub fn server_hello(client: &Hello) -> Result<Hello, Box<Bye>> {
       crate::protocol::rpc::FEATURE_WAIT.to_string(),
       crate::protocol::rpc::FEATURE_LOGS.to_string(),
       crate::protocol::rpc::FEATURE_WATCH.to_string(),
+      crate::protocol::rpc::FEATURE_VIEWS.to_string(),
     ],
     ..local_hello()
   })

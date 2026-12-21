@@ -21,6 +21,23 @@ final `state` and final `screen` in optional fields. The runner removes
 the attached task at that point, which is what the foreground `run` verb
 relies on.
 
+## Views {#views}
+
+`name` makes the session a view, which other connections can act on by
+that name: `view_switch` has it show another task, on the same
+connection, and `view_detach` ends it (|rpc/requests|). A name is letters, digits, `.`, `_`
+and `-`, and is held by one session at a time; it goes with the session.
+
+On a switch the client stays as it is: the stream goes on with the new
+task's screen, painted over the old one as a change, and the title,
+working directory and progress follow it.
+
+With `stay` the session outlives its task: when the task is removed the
+client keeps the last screen, with a line at the bottom saying so, until
+the session is switched or detached. Its keys go nowhere then, but `q`
+or Ctrl-C ends it. Without `stay` the session ends with `bye` (`quit`).
+`name` and `stay` don't go with `until_exit`.
+
 ## Screen stream
 
 `Out` frames carry a terminal byte stream: the client owns a raw-mode
