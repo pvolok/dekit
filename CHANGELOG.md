@@ -1,4 +1,4 @@
-## Unreleased
+## 0.12.1 - 2026-12-22
 
 - GitHub releases and canary builds now include a static Linux ARMv7
   binary, also available through the shell installer (#261).
@@ -18,6 +18,25 @@
 - A view, or a terminal attached with `--stay`, stays attached when its
   task is removed: it keeps the last screen with a line saying so, until
   it is switched or `q` leaves it (#263)
+- `dekit completions <shell>` prints a completion script for bash, zsh,
+  fish, or PowerShell. It completes commands, flags, help topics and known
+  projects, and the running project's task paths, folders and `+tags`
+- A mistyped command, task or tag gets a "did you mean" hint
+- `--color auto|always|never` sets when CLI output is colored. `dekit
+  screen` follows it, so in a pipe it now prints plain text;
+  `--color=always` keeps the colors
+- `--json` covers `dekit runner start`, `dekit runner clean` and the
+  `dekit kernel` commands, and prints errors as JSON on stderr, with
+  `error`, `code` and `hints`. `dekit ls` aligns its columns with spaces
+  instead of tabs
+- Kitty graphics: animations, relative placements, and image numbers
+  work in a task's terminal. An image whose program picked an id of 2^31
+  or more is no longer dropped as if it had none
+- `dekit up` no longer hangs at times while it starts the runner
+- Tasks no longer run with `SIGPIPE` ignored, so `yes | head` ends without
+  a broken pipe error
+- mprocs: quitting from the console gives each process its time to stop
+  gracefully, instead of killing it at once
 
 ## 0.12.0 - 2026-12-15
 
