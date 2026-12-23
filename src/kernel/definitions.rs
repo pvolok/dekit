@@ -8,6 +8,8 @@ use super::kernel_message::{
   DuplicateRequest, MakeCopy, RegisterError, TaskUpdate,
 };
 use super::task::TaskId;
+use crate::spec::field::Field;
+use crate::spec::layer::Deps;
 use crate::spec::{Def, Source};
 
 pub struct Definition {
@@ -60,6 +62,19 @@ impl Definition {
       return Ok(copy);
     }
     Def::new(copy.base().clone(), copy.for_copy()).map_err(invalid)
+  }
+}
+
+/// A definition's, with deps named by where the tasks are now.
+pub struct Renamed {
+  run: Def,
+  next: Option<Def>,
+}
+
+impl Renamed {
+  /// As `Definition::now`.
+  pub fn now(&self) -> &Def {
+    self.next.as_ref().unwrap_or(&self.run)
   }
 }
 
@@ -154,28 +169,49 @@ impl Definitions {
     }
   }
 
-  /// Sets the deps that name a moved task to where it is now; returns the
-  /// tasks that had one.
-  pub fn rename_deps(
-    &mut self,
+  /// The tasks with deps that name a moved one, each with these as they
+  /// will be.
+  pub fn renamed(
+    &self,
     moved: &HashMap<String, String>,
-  ) -> Vec<TaskId> {
-    let mut renamed = Vec::new();
-    for (id, definition) in &mut self.tasks {
-      let mut any = false;
-      for def in definition.both() {
-        let mut deps = def.base().deps().iter().chain(def.here().deps());
-        if deps.any(|dep| moved.contains_key(dep))
-          && let Ok(now) = def.rename_deps(moved)
-        {
-          *def = now;
-          any = true;
-        }
-      }
-      if any {
-        renamed.push(*id);
-      }
+  ) -> Vec<(TaskId, Renamed)> {
+    let names = |def: &Def| {
+      let mut deps = def.base().deps().iter().chain(def.here().deps());
+      deps.any(|dep| moved.contains_key(dep))
+    };
+    let rename = |def: &Def| match names(def) {
+      true => def.rename_deps(moved).unwrap_or_else(|_| def.clone()),
+      false => def.clone(),
+    };
+    let renamed = |(id, definition): (&TaskId, &Definition)| {
+      let Definition { run, next, .. } = definition;
+      let any = names(run) || next.as_ref().is_some_and(names);
+      any.then(|| {
+        let (run, next) = (rename(run), next.as_ref().map(rename));
+        (*id, Renamed { run, next })
+      })
+    };
+    self.tasks.iter().filter_map(renamed).collect()
+  }
+
+  pub fn set_renamed(&mut self, id: TaskId, renamed: Renamed) {
+    if let Some(definition) = self.tasks.get_mut(&id) {
+      definition.run = renamed.run;
+      definition.next = renamed.next;
     }
-    renamed
+  }
+
+  /// Takes deps from a task as if that was changed here, for its next run.
+  pub fn drop_dep(&mut self, id: TaskId, dep: impl Fn(&str) -> bool) {
+    let Some(definition) = self.tasks.get_mut(&id) else {
+      return;
+    };
+    let now = definition.now();
+    let deps = now.flat().deps().iter().filter(|name| !dep(name)).cloned();
+    let mut here = now.here().clone();
+    here.deps = Field::Set(Deps::new(deps.collect()));
+    if let Ok(def) = Def::new(now.base().clone(), here) {
+      *definition.next.as_mut().unwrap_or(&mut definition.run) = def;
+    }
   }
 }

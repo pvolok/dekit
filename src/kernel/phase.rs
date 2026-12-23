@@ -152,6 +152,8 @@ pub struct Node {
   pub policy: RunPolicy,
   pub restart: RestartMode,
 
+  /// Wanted for its own sake: started, and not stopped since.
+  pub pinned: bool,
   /// Vetoed: excluded from want-propagation until demanded again (a
   /// direct start, or a start of a dependent pulling this task).
   pub vetoed: bool,
@@ -180,7 +182,7 @@ pub struct Node {
   /// wanted, its run not over, and every dependency dependable. A task in
   /// backoff is live: it will be started again.
   pub live: bool,
-  /// How many requirers hold it; a pin counts as one.
+  /// How many requirers hold it.
   pub wanted_parents: u32,
   /// How many active tasks require it (the shutdown gate).
   pub active_dependents: u32,
@@ -193,6 +195,7 @@ impl Node {
       epoch: 0,
       policy,
       restart,
+      pinned: false,
       vetoed: false,
       saved_pin: false,
       attempts: 0,

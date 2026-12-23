@@ -6,11 +6,13 @@ use tokio::sync::mpsc::{
 };
 
 use super::*;
+use crate::kernel::deps::Cycle;
 use crate::kernel::graph::SentCmd;
 use crate::kernel::kernel_message::{
   DuplicateRequest, FolderDef, FolderSettings, Heard, MoveTask, Now, Place,
-  Rebase, SetTask, TaskDescription, TaskRegistration, TaskSelector, TaskUpdate,
-  Verb, WaitEvent, WaitMark, WaitTask, WaitVerdict, WatchedSet,
+  Rebase, Reload, Reloaded, SetTask, TaskDescription, TaskRegistration,
+  TaskSelector, TaskUpdate, Verb, WaitEvent, WaitMark, WaitTask, WaitVerdict,
+  WatchedSet,
 };
 use crate::kernel::orchestrator::{BACKOFF_RESET, KILL_WAIT};
 use crate::kernel::phase::Node;
@@ -1082,7 +1084,7 @@ fn registration_with_missing_dep_is_refused() {
   let tx = fx.tx.clone();
   let registered = kernel.graph.add(
     INIT_TASK_ID,
-    Box::new(TaskRegistration {
+    TaskRegistration {
       task_id: app_id,
       def: needs("app", "dep"),
       factory: Box::new(move |ctx| {
@@ -1092,9 +1094,9 @@ fn registration_with_missing_dep_is_refused() {
           ctx,
         })
       }),
-    }),
+    },
   );
-  let dep = TaskSelector::Glob(SpaceSelector::default_space(), "dep".into());
+  let dep = TaskKey::default_space(TaskPath::new("dep").unwrap());
   assert_eq!(registered, Err(RegisterError::MissingDep(dep)));
   assert!(kernel.graph.node(app_id).is_none());
   assert!(
@@ -1147,29 +1149,6 @@ fn registration_with_missing_dep_is_refused() {
   );
   assert_eq!(fx.rx.try_recv().unwrap(), ("dep", RecordedCmd::Start));
   assert_eq!(fx.rx.try_recv().unwrap(), ("app", RecordedCmd::Start));
-}
-
-#[test]
-fn a_dep_on_an_unregistered_id_is_refused() {
-  let mut fx = Fixture::new();
-  let a = fx.add("a", path_def("a"));
-  let mut kernel = fx.kernel.take().unwrap();
-
-  turn(
-    &mut kernel,
-    KernelCommand::Act(Verb::Start, TaskSelector::Id(a), None),
-  );
-  assert_eq!(fx.rx.try_recv().unwrap(), ("a", RecordedCmd::Start));
-
-  // No edge to something that does not exist; `a` stays up.
-  let dep_id = fx.pc.alloc_id();
-  kernel.graph.orch.set_deps(vec![(a, vec![dep_id])]);
-  kernel.graph.settle();
-  assert!(
-    !kernel.graph.orch.has_edge(a, dep_id),
-    "edge to an unregistered id was added"
-  );
-  assert!(fx.rx.try_recv().is_err(), "task was disturbed");
 }
 
 /// A batch is listed in the order given, and a task in it can wait for
@@ -2065,13 +2044,8 @@ fn commands_on_a_removed_id_leave_no_edges() {
   );
   assert!(!pinned(&kernel, a));
 
-  kernel.graph.orch.set_deps(vec![(b, vec![a])]);
-  assert!(
-    !kernel.graph.orch.has_edge(b, a),
-    "edge to a removed id was added"
-  );
-  kernel.graph.orch.set_deps(vec![(a, vec![b])]);
-  assert!(!kernel.graph.orch.has_edge(a, b));
+  assert!(!kernel.graph.orch.has_edge(b, a));
+  kernel.graph.check_deps();
 }
 
 #[tokio::test]
@@ -3937,6 +3911,20 @@ async fn edges(pc: &TaskContext, path: &str) -> Vec<String> {
   deps
 }
 
+fn cycle(paths: &[&str]) -> Cycle {
+  let key = |path: &&str| TaskKey::default_space(TaskPath::new(*path).unwrap());
+  // One named twice in a row is there once.
+  let mut keys: Vec<TaskKey> = paths.iter().map(key).collect();
+  keys.dedup();
+  Cycle(keys)
+}
+
+async fn reloaded(pc: &TaskContext, reload: Reload) -> Result<Reloaded, Cycle> {
+  let (reply, rx) = tokio::sync::oneshot::channel();
+  pc.send(KernelCommand::Reload(Box::new(reload), reply));
+  rx.await.unwrap()
+}
+
 fn move_to(from: &str, to: &str) -> MoveTask {
   MoveTask {
     space: TaskSpaceId::default_space(),
@@ -4041,10 +4029,14 @@ async fn a_rebase_keeps_what_is_set_here() {
     base: crate::test_util::layer("{cmd: [v2], cwd: /b, label: L}").into(),
   };
   let (tx, rx) = tokio::sync::oneshot::channel();
-  let tasks = vec![rebase(api), rebase(bare), rebase(TaskId(999))];
-  fx.pc.send(KernelCommand::Rebase(tasks, tx));
+  let reload = Reload {
+    removed: Vec::new(),
+    added: Vec::new(),
+    rebased: vec![rebase(api), rebase(bare), rebase(TaskId(999))],
+  };
+  fx.pc.send(KernelCommand::Reload(Box::new(reload), tx));
   assert_eq!(
-    rx.await.unwrap(),
+    rx.await.unwrap().unwrap().rebased,
     [
       Ok(()),
       Err(RegisterError::NoDefinition),
@@ -4416,11 +4408,6 @@ async fn a_folder_is_dropped_or_set_on_its_own() {
     ]
   );
 
-  let ack = |command: fn(TaskId, Ack) -> KernelCommand, id| {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    pc.send(command(id, Some(tx)));
-    async move { rx.await.unwrap() }
-  };
   let settings = FolderSettings {
     collapsed: false,
     origin: Some(crate::spec::Source {
@@ -4436,10 +4423,14 @@ async fn a_folder_is_dropped_or_set_on_its_own() {
   let folders = pc.folders(TaskSpaceId::default_space()).await;
   assert_eq!(folders[0].settings, settings);
 
-  assert_eq!(ack(KernelCommand::DropFolder, apps).await, 1);
-  assert_eq!(ack(KernelCommand::DropFolder, apps).await, 0);
-  assert_eq!(ack(KernelCommand::DropFolder, web).await, 0, "a task");
-  assert_eq!(ack(KernelCommand::DropFolder, empty).await, 1);
+  // A reload takes a folder away, and leaves what is in it.
+  let reload = Reload {
+    removed: vec![apps, apps, empty],
+    added: Vec::new(),
+    rebased: Vec::new(),
+  };
+  let reloaded = reloaded(&pc, reload).await.unwrap();
+  assert_eq!(reloaded.removed, [true, false, true]);
   assert_eq!(fx.folder_paths().await, Vec::<String>::new());
   assert_eq!(fx.task_paths().await, ["apps/web"]);
   fx.quit(handle).await;
@@ -5315,25 +5306,6 @@ async fn a_moved_folder_stays_collapsed() {
   fx.quit(handle).await;
 }
 
-/// A dep left out for closing a cycle is waited for once a removal
-/// breaks the cycle.
-#[tokio::test]
-async fn a_refused_dep_is_linked_once_the_cycle_is_gone() {
-  let mut fx = Fixture::new();
-  fx.add("a", needs("a", "b"));
-  let b = fx.add("b", needs("b", "c"));
-  fx.add("c", needs("c", "a"));
-  let handle = fx.run();
-  let pc = fx.pc.clone();
-  assert_eq!(edges(&pc, "a").await, ["b"]);
-  assert_eq!(edges(&pc, "b").await, ["c"]);
-  assert!(edges(&pc, "c").await.is_empty(), "would close the cycle");
-  pc.send(KernelCommand::Remove(TaskSelector::Id(b), None));
-  assert_eq!(edges(&pc, "c").await, ["a"]);
-  pc.send(KernelCommand::Remove(TaskSelector::all(), None));
-  fx.quit(handle).await;
-}
-
 /// A task whose deps already wait for one at its path is refused, and what
 /// runs is left alone: added, or copied there.
 #[tokio::test]
@@ -5341,7 +5313,17 @@ async fn a_task_that_would_close_a_cycle_is_refused() {
   let mut fx = Fixture::new();
   let a = fx.add("a", needs("a", "b"));
   let make_copy: crate::kernel::kernel_message::MakeCopy =
-    std::sync::Arc::new(|_, _, _| panic!("it is refused"));
+    std::sync::Arc::new(|task_id, key, def| {
+      Ok(TaskRegistration {
+        task_id,
+        def: TaskDef {
+          path: key.map(|key| key.path),
+          def: Some(def),
+          ..TaskDef::default()
+        },
+        factory: Box::new(|_| panic!("nothing is made of a refused copy")),
+      })
+    });
   let c = fx.add(
     "c",
     TaskDef {
@@ -5361,7 +5343,7 @@ async fn a_task_that_would_close_a_cycle_is_refused() {
       factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
     };
     let refused = pc.register_task(registration).await.unwrap();
-    assert_eq!(refused, Err(RegisterError::DepCycle(deps.to_string())));
+    assert_eq!(refused, Err(cycle(&["b", deps, "a", "b"]).into()));
   }
   let req = DuplicateRequest {
     label: None,
@@ -5372,8 +5354,10 @@ async fn a_task_that_would_close_a_cycle_is_refused() {
   let (reply, refused) = tokio::sync::oneshot::channel();
   let copied = TaskSelector::Id(c);
   pc.send(KernelCommand::Duplicate(copied, Box::new(req), reply));
-  let cycle = RegisterError::DepCycle("a".to_string());
-  assert_eq!(refused.await.unwrap(), Err(cycle));
+  assert_eq!(refused.await.unwrap(), Err(cycle(&["b", "a", "b"]).into()));
+  // Nor can one that waits for `a` come there.
+  let refused = moved(&pc, "c", "b").await;
+  assert_eq!(refused, Err(MoveError::DepCycle(cycle(&["b", "a", "b"]))));
   fx.flush().await;
   fx.assert_no_cmd();
   assert_eq!(edges(&pc, "c").await, ["a"]);
@@ -5384,76 +5368,95 @@ async fn a_task_that_would_close_a_cycle_is_refused() {
   fx.quit(handle).await;
 }
 
-/// A restart gives out new ids: a cycle is cut by the paths.
-#[test]
-fn a_cycle_is_cut_the_same_whatever_the_ids() {
-  let edges = |order: [(&str, &str); 2]| {
-    let mut kernel = Kernel::new();
-    let mut ids = HashMap::new();
-    for (path, dep) in order {
-      let id = kernel.register_task(needs(path, dep), |_| {
-        Box::new(crate::kernel::task::TargetTask)
-      });
-      ids.insert(path.to_string(), id);
-    }
-    let (b, z) = (ids["x/b"], ids["z"]);
-    let orch = &kernel.graph.orch;
-    (orch.has_edge(b, z), orch.has_edge(z, b))
-  };
-  let one = edges([("x/b", "z"), ("z", "x/b")]);
-  assert_eq!(one, (true, false));
-  assert_eq!(edges([("z", "x/b"), ("x/b", "z")]), one);
+/// What a runner starts with is taken in even so: of a cycle one dep is
+/// taken from its task, as if by the user. Which one does not go by the
+/// ids, as a restart gives out new ones, and a removal does not bring it
+/// back.
+#[tokio::test]
+async fn a_cycle_in_a_batch_loses_a_dep() {
+  for order in [["a", "b", "c"], ["c", "a", "b"]] {
+    let mut fx = Fixture::new();
+    let handle = fx.run();
+    let pc = fx.pc.clone();
+    let batch = order.map(|path| {
+      let deps = match path {
+        "a" => "b",
+        "b" => "c",
+        _ => "a",
+      };
+      Registration::from(TaskRegistration {
+        task_id: pc.alloc_id(),
+        def: needs(path, deps),
+        factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
+      })
+    });
+    let registered = pc.register_tasks(batch.into()).await.unwrap();
+    assert_eq!(registered, [Ok(()), Ok(()), Ok(())]);
+    assert_eq!(edges(&pc, "a").await, ["b"]);
+    assert_eq!(edges(&pc, "b").await, ["c"]);
+    assert!(edges(&pc, "c").await.is_empty());
+    let tasks = described(&pc).await;
+    let c = tasks.iter().find(|task| task.info.name() == "c").unwrap();
+    assert!(c.def.as_ref().unwrap().flat().deps().is_empty());
+    assert_eq!(c.changed_here(), ["deps"]);
+
+    let b = tasks.iter().find(|task| task.info.name() == "b").unwrap();
+    pc.send(KernelCommand::Remove(TaskSelector::Id(b.info.id), None));
+    assert!(edges(&pc, "c").await.is_empty());
+    pc.send(KernelCommand::Remove(TaskSelector::all(), None));
+    fx.quit(handle).await;
+  }
 }
 
-/// Which dep of a cycle is left out follows from the deps, not from the
-/// order things came in: a restore has the edges there were.
+/// A reload is checked by how it leaves the tasks, whatever it does first,
+/// and one that would close a cycle changes nothing.
 #[tokio::test]
-async fn a_cycle_is_cut_where_a_restore_cuts_it() {
+async fn a_reload_is_whole() {
   let mut fx = Fixture::new();
   let a = fx.add("a", needs("a", "b"));
+  let b = fx.add("b", needs("b", ""));
+  let old = fx.add("old", needs("old", ""));
   let handle = fx.run();
   let pc = fx.pc.clone();
-  // Waits for nothing while there is no `b`.
-  assert!(edges(&pc, "a").await.is_empty());
-  let tx = fx.tx.clone();
-  let b = pc.alloc_id();
-  let register = |def| TaskRegistration {
-    task_id: b,
-    def,
-    factory: Box::new(|ctx| -> Box<dyn Task> {
-      Box::new(RecordingTask { name: "b", tx, ctx })
-    }),
+  let rebase = |id, deps: &str| Rebase {
+    id,
+    origin: crate::test_util::source("x"),
+    base: crate::test_util::layer(&format!("{{cmd: [x], deps: [{deps}]}}"))
+      .into(),
   };
-  // Not one at a time (see `a_task_that_would_close_a_cycle_is_refused`).
-  let registered = pc.register_tasks(vec![register(needs("b", "a")).into()]);
-  assert_eq!(registered.await.unwrap(), [Ok(())]);
-  assert_eq!(edges(&pc, "a").await, ["b"]);
-  assert!(edges(&pc, "b").await.is_empty());
-  let snapshot = freeze(&fx).await;
-  pc.send(KernelCommand::Thaw);
-
-  let mut kernel = Kernel::new();
-  let config = crate::config::config::Config::make_default();
-  let tasks = snapshot.tasks.iter().map(|saved| {
-    let id = TaskId(saved.id);
-    let task = crate::task::config_tasks::saved_task_registration(
-      &config,
-      id,
-      saved,
-      Default::default(),
-    );
-    let task = TaskRegistration {
+  let new = |deps| {
+    let registration = TaskRegistration {
+      task_id: pc.alloc_id(),
+      def: needs("new", deps),
       factory: Box::new(|_| Box::new(crate::kernel::task::TargetTask)),
-      ..task.unwrap()
     };
-    (Some(saved), task.into())
-  });
-  kernel
-    .restore(snapshot.next_task_id, tasks.collect())
-    .unwrap();
-  assert_eq!(kernel.graph.deps(a), [b]);
-  assert!(kernel.graph.deps(b).is_empty());
+    vec![Registration::from(registration)]
+  };
 
+  let reload = Reload {
+    removed: vec![old],
+    added: new("a"),
+    rebased: vec![rebase(b, "new")],
+  };
+  let refused = reloaded(&pc, reload).await.unwrap_err();
+  assert_eq!(refused, cycle(&["new", "a", "b", "new"]));
+  assert_eq!(fx.task_paths().await, ["a", "b", "old"]);
+  assert!(edges(&pc, "b").await.is_empty());
+
+  // Which waits for which is turned around.
+  let reload = Reload {
+    removed: vec![old],
+    added: new("b"),
+    rebased: vec![rebase(b, "a"), rebase(a, "")],
+  };
+  let done = reloaded(&pc, reload).await.unwrap();
+  assert_eq!(done.removed, [true]);
+  assert_eq!(done.added, [Ok(())]);
+  assert_eq!(done.rebased, [Ok(()), Ok(())]);
+  assert_eq!(fx.task_paths().await, ["a", "b", "new"]);
+  assert_eq!(edges(&pc, "b").await, ["a"]);
+  assert_eq!(edges(&pc, "new").await, ["b"]);
+  assert!(edges(&pc, "a").await.is_empty());
   pc.send(KernelCommand::Remove(TaskSelector::all(), None));
   fx.quit(handle).await;
 }

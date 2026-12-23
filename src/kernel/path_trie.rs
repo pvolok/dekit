@@ -278,14 +278,10 @@ impl PathTrie {
     prune(&mut self.root, path.components());
   }
 
-  /// Moves the task or group at `from`, with everything under it, to
-  /// `to`, placed among the names beside it there. A group at `to` that
-  /// holds nothing but it is not in the way: the move empties it, and it
-  /// takes the group's place; a folder is in the way. Nothing changes
-  /// when it is refused. Returns every task and folder under the new
-  /// place in list order, with its old path.
-  pub fn move_node(
-    &mut self,
+  /// Every task and folder a move takes along, in list order, or why it is
+  /// refused (see `move_node`).
+  pub fn moving(
+    &self,
     from: &TaskPath,
     to: &TaskPath,
     place: &Place,
@@ -298,7 +294,6 @@ impl PathTrie {
       Some(node) if !node.is_empty() => (),
       Some(_) | None => return Err(not_found()),
     }
-    let name = to.name();
     if from != to {
       if is_at_or_under(to.as_str(), from.as_str()) {
         return Err(MoveError::IntoItself);
@@ -332,13 +327,30 @@ impl PathTrie {
       }
     }
 
-    let mut old: std::collections::HashMap<TaskId, TaskPath> = {
-      let mut nodes = Vec::new();
-      if let Some(node) = self.walk_to(from) {
-        node.collect_nodes(from.as_str(), &mut nodes);
-      }
-      nodes.into_iter().map(|(path, id)| (id, path)).collect()
-    };
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    if let Some(node) = self.walk_to(from) {
+      node.collect_nodes(from.as_str(), &mut old);
+      node.collect_nodes(to.as_str(), &mut new);
+    }
+    let moved = old.into_iter().zip(new);
+    let moved = moved.map(|((from, id), (to, _))| Moved { id, from, to });
+    Ok(moved.collect())
+  }
+
+  /// Moves the task or group at `from`, with everything under it, to
+  /// `to`, placed among the names beside it there. A group at `to` that
+  /// holds nothing but it is not in the way: the move empties it, and it
+  /// takes the group's place; a folder is in the way. Nothing changes
+  /// when it is refused. Returns every task and folder under the new
+  /// place in list order, with its old path.
+  pub fn move_node(
+    &mut self,
+    from: &TaskPath,
+    to: &TaskPath,
+    place: &Place,
+  ) -> Result<Vec<Moved>, MoveError> {
+    let moved = self.moving(from, to, place)?;
+    let name = to.name();
     let from_parent = from.parent().unwrap_or_else(TaskPath::root);
     let parent = self
       .walk_to_mut(&from_parent)
@@ -385,21 +397,10 @@ impl PathTrie {
       Place::Keep => keep.or(emptied).unwrap_or(last).min(last),
     };
     parent.children.move_index(last, at);
-    let mut moved = Vec::new();
-    parent.children[at].collect_nodes(to.as_str(), &mut moved);
     if from.parent() != to.parent() {
       self.prune(from);
     }
-    Ok(
-      moved
-        .into_iter()
-        .map(|(path, id)| Moved {
-          id,
-          from: old.remove(&id).unwrap_or_else(|| path.clone()),
-          to: path,
-        })
-        .collect(),
-    )
+    Ok(moved)
   }
 
   /// Resolve a path to its TaskId. O(depth).

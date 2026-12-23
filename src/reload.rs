@@ -8,14 +8,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use crate::command::{Command, CommandError, execute};
 use crate::config::config::{Config, Entry};
 use crate::kernel::kernel_message::{
-  FolderDef, FolderInfo, KernelCommand, Place, Rebase, RegisterError,
-  Registration, TaskContext, TaskDescription, TaskSelector,
+  FolderDef, FolderInfo, KernelCommand, Place, Rebase, Registration, Reload,
+  TaskContext, TaskDescription, TaskSelector,
 };
 use crate::kernel::path_trie::PathTrie;
 use crate::kernel::task::TaskId;
@@ -60,6 +61,21 @@ impl Live {
     tasks
       .filter_map(|task| Some((task.info.path.as_ref()?.as_str(), task)))
       .collect()
+  }
+
+  /// The task at a path, or the folder at one that ends in `/`.
+  fn id(&self, path: &str) -> Option<TaskId> {
+    if path.ends_with('/') {
+      return folder_at(&self.folders, path).map(|folder| folder.id);
+    }
+    let named = |task: &&TaskDescription| {
+      task
+        .info
+        .path
+        .as_ref()
+        .is_some_and(|at| at.as_str() == path)
+    };
+    self.tasks.iter().find(named).map(|task| task.info.id)
   }
 
   /// Where the entries of a config are here, by their paths, a folder's
@@ -568,16 +584,14 @@ fn order_change(
 }
 
 /// Carries the plan out, marking the changes that failed, and takes the
-/// config in as the base (`carried_out`). Returns what failed.
-///
-/// Removals are first, so the new tasks' places are free; then the new
-/// tasks and folders; then the others take their entries as they are now;
-/// and the config's order is last.
+/// config in as the base (`carried_out`). Returns what failed. Refused,
+/// with no change, when a task would wait for itself by what the config
+/// says and what is changed here.
 pub async fn apply(
   pc: &TaskContext,
   project: &Project,
   plan: &mut Plan,
-) -> Vec<String> {
+) -> anyhow::Result<Vec<String>> {
   let _syncing = project.syncing().await;
   let live = Live::read(pc).await;
   let mut failed: Vec<(String, String)> = Vec::new();
@@ -586,20 +600,13 @@ pub async fn apply(
       failed.push((path.to_string(), err));
     }
   };
-  // What is there, as the steps leave it.
-  let mut there: HashSet<String> = live.paths().into_iter().collect();
-
   let taken = |kind| {
     let changes = plan.changes.iter();
     changes.filter(move |change| change.kind == kind && change.apply)
   };
-  for change in taken(ChangeKind::Removed) {
-    let result = remove(pc, &live, change).await;
-    if result.is_ok() {
-      there.remove(&change.path);
-    }
-    done(&change.path, result);
-  }
+  let (gone, removed): (Vec<&str>, Vec<TaskId>) = taken(ChangeKind::Removed)
+    .filter_map(|change| Some((change.path.as_str(), live.id(&change.path)?)))
+    .unzip();
 
   let in_config = config_base(&plan.config);
   let placed = live.placed(|path| in_config.contains(path));
@@ -608,6 +615,11 @@ pub async fn apply(
   // The folders first: a new task under one is listed in it.
   let (folders, tasks): (Vec<&Entry>, Vec<&Entry>) =
     entries.partition(|entry| matches!(entry, Entry::Folder(_)));
+
+  // What is there, as the reload leaves it.
+  let mut there: HashSet<String> = live.paths().into_iter().collect();
+  there.retain(|path| !gone.contains(&path.as_str()));
+  let (mut new, mut added) = (Vec::new(), Vec::new());
   for entry in folders.iter().chain(&tasks) {
     let path = entry.path();
     let taken = plan.change(&path).is_some_and(|c| c.apply && c.adds());
@@ -616,11 +628,37 @@ pub async fn apply(
       continue;
     }
     let place = place_in(&plan.config, &there, &path);
-    let result = add(pc, &plan.config, entry, &placed, place).await;
-    if result.is_ok() {
-      there.insert(path.clone());
+    match registration(pc, &plan.config, entry, &placed, place) {
+      Ok(registration) => {
+        there.insert(path.clone());
+        new.push(path);
+        added.push(registration);
+      }
+      Err(err) => done(&path, Err(err)),
     }
-    done(&path, result);
+  }
+  let (changed, rebased): (Vec<String>, Vec<Rebase>) =
+    rebases(plan, &live, &placed).into_iter().unzip();
+
+  let reload = Reload {
+    removed,
+    added,
+    rebased,
+  };
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  pc.send(KernelCommand::Reload(Box::new(reload), tx));
+  let reloaded = rx.await.context("the kernel has stopped")??;
+  for (path, removed) in gone.iter().zip(reloaded.removed) {
+    done(path, removed.then_some(()).ok_or("it is gone".to_string()));
+  }
+  for (path, result) in new.iter().zip(reloaded.added) {
+    if result.is_err() {
+      there.remove(path);
+    }
+    done(path, result.map_err(|err| err.to_string()));
+  }
+  for (path, result) in changed.iter().zip(reloaded.rebased) {
+    done(path, result.map_err(|err| err.to_string()));
   }
 
   for entry in &folders {
@@ -647,16 +685,6 @@ pub async fn apply(
     }
   }
 
-  let rebases = rebases(plan, &live, &placed);
-  let (tx, rx) = tokio::sync::oneshot::channel();
-  let (paths, rebases): (Vec<String>, Vec<Rebase>) =
-    rebases.into_iter().unzip();
-  pc.send(KernelCommand::Rebase(rebases, tx));
-  let results = rx.await.unwrap_or_default();
-  for (path, result) in paths.iter().zip(results) {
-    done(path, result.map_err(|err| err.to_string()));
-  }
-
   if plan.order.as_ref().is_some_and(|order| order.apply) {
     for (path, place) in config_order(&plan.config, &there) {
       let command = Command::Move {
@@ -677,7 +705,7 @@ pub async fn apply(
   }
   project.reloaded(plan.config.clone(), carried_out(plan));
   let failed = failed.into_iter();
-  failed.map(|(path, err)| format!("{path}: {err}")).collect()
+  Ok(failed.map(|(path, err)| format!("{path}: {err}")).collect())
 }
 
 /// Sends a command that answers with how many it changed.
@@ -693,41 +721,16 @@ async fn ack(
   }
 }
 
-/// Takes away the task or folder a change says is gone from the config.
-async fn remove(
-  pc: &TaskContext,
-  live: &Live,
-  change: &Change,
-) -> Result<(), String> {
-  match change.path.ends_with('/') {
-    true => match folder_at(&live.folders, &change.path) {
-      Some(folder) => {
-        ack(pc, |ack| KernelCommand::DropFolder(folder.id, ack)).await
-      }
-      None => Ok(()),
-    },
-    false => {
-      let Some(task) = live.by_path().get(change.path.as_str()).copied() else {
-        return Ok(());
-      };
-      let target = Target::Id(task.info.id);
-      let config = Config::make_default();
-      let removed = execute(pc, &config, &Command::Remove { target }).await;
-      removed.map(|_| ()).map_err(|err| err.to_string())
-    }
-  }
-}
-
-/// Adds what an entry of the config says, idle.
-async fn add(
+/// What adds an entry of the config, idle.
+fn registration(
   pc: &TaskContext,
   config: &Config,
   entry: &Entry<'_>,
   placed: &HashMap<String, String>,
   place: Place,
-) -> Result<(), String> {
+) -> Result<Registration, String> {
   let id = pc.alloc_id();
-  let registration = match entry {
+  Ok(match entry {
     Entry::Folder(folder) => Registration::Folder(FolderDef {
       id,
       space: TaskSpaceId::default_space(),
@@ -742,11 +745,7 @@ async fn add(
       task.def.place = place;
       Registration::Task(Box::new(task))
     }
-  };
-  let results = pc.register_tasks(vec![registration]).await;
-  let result = results.ok().and_then(|mut results| results.pop());
-  let result = result.unwrap_or(Err(RegisterError::Changed));
-  result.map_err(|err| err.to_string())
+  })
 }
 
 /// The config tasks here that take their entry as it is now for their
@@ -979,7 +978,7 @@ mod tests {
     }
 
     async fn apply(&self, plan: &mut Plan) -> Vec<String> {
-      apply(&self.pc, &self.project, plan).await
+      apply(&self.pc, &self.project, plan).await.unwrap()
     }
 
     /// Reloads with the default choices.
@@ -1117,6 +1116,43 @@ mod tests {
         (ChangeKind::Removed, "kept", false),
       ]
     );
+    rig.quit().await;
+  }
+
+  /// What the config says and what is set here can each be fine, and have
+  /// a task wait for itself together: nothing is taken then.
+  #[tokio::test]
+  async fn a_cycle_with_what_is_set_here_is_refused_whole() {
+    let old = &[
+      ("api", "{cmd: [api]}"),
+      ("db", "{cmd: [db]}"),
+      ("old", "{cmd: [old]}"),
+    ];
+    let rig = Rig::new(config(old)).await;
+    rig.set("api", "{deps: [db]}").await;
+    let next = config(&[
+      ("api", "{cmd: [api]}"),
+      ("db", "{cmd: [db], deps: [new]}"),
+      ("new", "{cmd: [new], deps: [api]}"),
+    ]);
+    let mut plan = rig.plan(&next).await;
+    let offered = [
+      (ChangeKind::Changed, "db", true),
+      (ChangeKind::Added, "new", true),
+      (ChangeKind::Removed, "old", true),
+    ];
+    assert_eq!(summary(&plan), offered);
+    let refused = apply(&rig.pc, &rig.project, &mut plan).await.unwrap_err();
+    assert_eq!(
+      refused.to_string(),
+      "deps would form a cycle: new -> api -> db -> new"
+    );
+    assert_eq!(rig.paths().await, ["api", "db", "old"]);
+    assert_eq!(summary(&rig.plan(&next).await), offered);
+    // Without the change that closes it, the rest is taken.
+    plan.set_apply(0, false);
+    assert!(rig.apply(&mut plan).await.is_empty());
+    assert_eq!(rig.paths().await, ["api", "db", "new"]);
     rig.quit().await;
   }
 

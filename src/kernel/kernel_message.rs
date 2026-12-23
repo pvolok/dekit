@@ -10,6 +10,7 @@ use tokio_util::task::TaskTracker;
 
 pub use crate::term::ScreenHandle;
 
+use super::deps::Cycle;
 use super::logs::LogStore;
 use super::task::{
   RunEnd, StateReason, Task, TaskCmd, TaskDef, TaskId, TaskKind, TaskReport,
@@ -164,9 +165,6 @@ pub enum KernelCommand {
   /// A glob that matches a group or folder, or a folder's id, removes it
   /// with every task and folder under it. The ack counts both.
   Remove(TaskSelector, Ack),
-  /// Takes a folder away, leaving what is under it; the ack is 1, or 0
-  /// for no such folder.
-  DropFolder(TaskId, Ack),
   /// Gives a folder what its entry says now.
   SetFolder(TaskId, FolderSettings, Ack),
   SetLabel(TaskSelector, Option<String>, Ack),
@@ -187,12 +185,10 @@ pub enum KernelCommand {
     Box<TaskUpdate>,
     tokio::sync::oneshot::Sender<Result<usize, RegisterError>>,
   ),
-  /// Gives each task the config entry it has now for its base; what is set
-  /// here stays over it. All in one dispatch; one result for each.
-  Rebase(
-    Vec<Rebase>,
-    tokio::sync::oneshot::Sender<Vec<Result<(), RegisterError>>>,
-  ),
+  /// Takes the config in: what is gone from it, what is new, and for each
+  /// other task the entry it has now for its base, with what is set here
+  /// over it.
+  Reload(Box<Reload>, Reply<Result<Reloaded, Cycle>>),
   /// Moves a task, or a group with every task under it, to another path
   /// or place in the list, in one dispatch.
   Move(
@@ -429,6 +425,24 @@ pub struct Rebase {
   pub base: Arc<TaskLayer>,
 }
 
+/// What a reload changes, at once.
+pub struct Reload {
+  /// Tasks, and folders, which leave what is under them.
+  pub removed: Vec<TaskId>,
+  /// Listed in this order, once those are gone.
+  pub added: Vec<Registration>,
+  pub rebased: Vec<Rebase>,
+}
+
+/// What came of each part of a [`Reload`].
+#[derive(Debug)]
+pub struct Reloaded {
+  /// Whether it was there to remove.
+  pub removed: Vec<bool>,
+  pub added: Vec<Result<(), RegisterError>>,
+  pub rebased: Vec<Result<(), RegisterError>>,
+}
+
 /// `from` is a task's path or a group's; `place` is where it is listed
 /// among the names under `to`'s parent.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -474,6 +488,7 @@ pub enum MoveError {
   IntoItself,
   /// `after` is not beside the destination.
   BadAfter(TaskPath),
+  DepCycle(Cycle),
 }
 
 impl fmt::Display for MoveError {
@@ -488,6 +503,7 @@ impl fmt::Display for MoveError {
       MoveError::BadAfter(path) => {
         write!(f, "'{path}' is not beside the destination")
       }
+      MoveError::DepCycle(cycle) => write!(f, "{cycle}"),
     }
   }
 }
@@ -567,10 +583,9 @@ pub enum RegisterError {
   PathNested(TaskKey, TaskKey),
   /// A dep that is not a task's exact path, and why.
   BadDep(String),
-  /// A dep selector matched no task.
-  MissingDep(TaskSelector),
-  /// The dep needs the task, directly or through others.
-  DepCycle(String),
+  /// There is no task to wait for.
+  MissingDep(TaskKey),
+  DepCycle(Cycle),
   /// The task is gone, or its definition is not the one the new one was
   /// made from.
   Changed,
@@ -604,12 +619,10 @@ impl fmt::Display for RegisterError {
           below, above
         )
       }
-      RegisterError::MissingDep(selector) => {
-        write!(f, "dep '{}' matches no task", selector)
+      RegisterError::MissingDep(dep) => {
+        write!(f, "dep '{}' matches no task", dep)
       }
-      RegisterError::DepCycle(dep) => {
-        write!(f, "'{}' depends on this task, so it can't be a dep", dep)
-      }
+      RegisterError::DepCycle(cycle) => write!(f, "{}", cycle),
       RegisterError::Changed => f.write_str("the task changed meanwhile"),
       RegisterError::NoDefinition => {
         f.write_str("the task is not one made from a definition")
@@ -623,6 +636,12 @@ impl fmt::Display for RegisterError {
 }
 
 impl std::error::Error for RegisterError {}
+
+impl From<Cycle> for RegisterError {
+  fn from(cycle: Cycle) -> RegisterError {
+    RegisterError::DepCycle(cycle)
+  }
+}
 
 /// A question to the kernel, and where its answer goes.
 pub enum KernelQuery {

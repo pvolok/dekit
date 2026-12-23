@@ -1203,7 +1203,9 @@ async fn handle_rpc(
             codes::PATH_TAKEN
           }
           CommandError::Move(
-            MoveError::IntoItself | MoveError::BadAfter(_),
+            MoveError::IntoItself
+            | MoveError::BadAfter(_)
+            | MoveError::DepCycle(_),
           ) => codes::INVALID_PARAMS,
           CommandError::Register(
             RegisterError::PathTaken(_)
@@ -1268,7 +1270,9 @@ async fn handle_rpc(
         plan.take_choices(chosen);
       }
       let errors = if apply {
-        crate::reload::apply(pc, project, &mut plan).await
+        let applied = crate::reload::apply(pc, project, &mut plan).await;
+        applied
+          .map_err(|err| RpcError::new(codes::BAD_CONFIG, format!("{err:#}")))?
       } else {
         Vec::new()
       };

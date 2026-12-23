@@ -320,12 +320,11 @@ impl Kernel {
       | KernelCommand::RegisterTasks(..)
       | KernelCommand::Act(..)
       | KernelCommand::Remove(..)
-      | KernelCommand::DropFolder(..)
       | KernelCommand::SetFolder(..)
       | KernelCommand::SetLabel(..)
       | KernelCommand::Duplicate(..)
       | KernelCommand::Update(..)
-      | KernelCommand::Rebase(..)
+      | KernelCommand::Reload(..)
       | KernelCommand::Move(..)
       | KernelCommand::TaskMsg(..)
       | KernelCommand::Listen(..)
@@ -351,7 +350,7 @@ impl Kernel {
       }
 
       KernelCommand::RegisterTask(registration, ack) => {
-        let _ = ack.send(self.graph.add(from, registration));
+        let _ = ack.send(self.graph.add(from, *registration));
       }
       KernelCommand::RegisterTasks(batch, ack) => {
         let batch = batch.into_iter().map(|one| (None, one)).collect();
@@ -363,11 +362,6 @@ impl Kernel {
       }
       KernelCommand::Remove(selector, ack) => {
         answer(ack, self.graph.remove(from, &selector));
-      }
-      KernelCommand::DropFolder(id, ack) => {
-        let dropped = self.graph.tree().can_mutate(from, id)
-          && self.graph.remove_folder(id);
-        answer(ack, usize::from(dropped));
       }
       KernelCommand::SetFolder(id, settings, ack) => {
         let set = self.graph.tree().can_mutate(from, id)
@@ -399,8 +393,8 @@ impl Kernel {
         let result = self.graph.update(&ids, &update).map(|()| ids.len());
         let _ = reply.send(result);
       }
-      KernelCommand::Rebase(tasks, reply) => {
-        let _ = reply.send(self.graph.rebase(from, tasks));
+      KernelCommand::Reload(reload, reply) => {
+        let _ = reply.send(self.graph.reload(from, *reload));
       }
       KernelCommand::Move(req, reply) => {
         let result = match self.graph.tree().can_register(from, &req.space) {

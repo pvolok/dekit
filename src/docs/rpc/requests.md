@@ -34,7 +34,7 @@ the same.
 - cmd: views
   desc: "No params; result `{views}`: the views by name, each `{name, task?: {id, path}}`, `task` absent once a `stay` session's task was removed. Feature `views`."
 - cmd: reload
-  desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, was, config, kept?}`: what the config said and says now, and `kept` when the task has something else set on it, which stays. `reason`, why it is off unless asked, is `removed-here`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left. The config on disk not loading is `bad_config`."
+  desc: "Params `{apply?, plan?}`; result `{plan: {changes, order?}, applied, errors}`: what dekit.yaml would change (|cli/reload|), carried out with `apply`. A change is `{kind, path, apply, fields?, reason?, failed?}`, a field `{key, was, config, kept?}`: what the config said and says now, and `kept` when the task has something else set on it, which stays. `reason`, why it is off unless asked, is `removed-here`, `changed-here`, `running`, or `{in-the-way: <path>}`. `plan`, a plan a reload answered with its changes' `apply` set as wanted, is what the plan made now takes of each change it lists, by kind and path; the others are left. The config on disk not loading is `bad_config`, and so is one by which, with what is changed here, a task would wait for itself: nothing is changed then."
 - cmd: tasks_diff
   desc: "No params; result `{tasks}`: how the tasks differ from the config as last loaded (|cli/tasks-diff|), each `{kind, path, file?, at?, keys?}`, a key `{key, config?, here?}`. The values of environment variables are in it: a client hides them."
 - cmd: tasks_save
@@ -108,7 +108,8 @@ original later changes it.
 `move {target, to?, place?}` moves a task, or a group with every task in
 it, to `to`, listed by `place`: `keep`, `first`, `last`, or
 `{after: path}`. A taken path is `path_taken`. The deps on a task that
-moves follow it.
+moves follow it; a move after which a task would wait for itself is
+`invalid_params`.
 
 `up` takes no target. It pins and starts the tasks that were started when
 the tasks were last saved (their saved pin, which it clears) and the

@@ -188,7 +188,10 @@ pub async fn save(
     let (base, live) = (project.base(), Live::read(pc).await);
     let mut taken = reload::plan(Arc::new(next), &base, &live);
     drop(syncing);
-    errors = reload::apply(pc, project, &mut taken).await;
+    errors = match reload::apply(pc, project, &mut taken).await {
+      Ok(errors) => errors,
+      Err(err) => vec![format!("{err:#}")],
+    };
   }
   Ok(SaveResult {
     plan,
@@ -1007,6 +1010,7 @@ tasks:
     std::fs::write(rig.dir.0.join(FILE), &text).unwrap();
     let mut plan = reload::plan_reload(&rig.pc, &rig.project).await.unwrap();
     let errors = reload::apply(&rig.pc, &rig.project, &mut plan).await;
+    let errors = errors.unwrap();
     assert_eq!(errors, Vec::<String>::new());
     let live = Live::read(&rig.pc).await;
     let deps = |path: &str| {

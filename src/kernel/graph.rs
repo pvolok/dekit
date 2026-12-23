@@ -16,11 +16,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::task::TaskTracker;
 
 use super::definitions::{Definition, Definitions, invalid};
+use super::deps::{Cycle, Put};
 use super::kernel_message::{
   DepExplain, DuplicateRequest, FolderDef, FolderSettings, Heard,
   KernelMessage, MoveError, MoveTask, Now, Place, Rebase, RegisterError,
-  Registration, ScreenHandle, SetTask, TaskContext, TaskDescription,
-  TaskExplain, TaskInfo, TaskRegistration, TaskSelector, TaskUpdate, Verb,
+  Registration, Reload, Reloaded, ScreenHandle, SetTask, TaskContext,
+  TaskDescription, TaskExplain, TaskInfo, TaskRegistration, TaskSelector,
+  TaskUpdate, Verb,
 };
 use super::listeners::Listeners;
 use super::logs::LogStore;
@@ -41,10 +43,30 @@ use crate::target::Target;
 use crate::upgrade::snapshot as snap;
 
 /// The deps `now` has that `was` does not.
-fn new_deps<'a>(was: &Def, now: &'a Def) -> Vec<&'a String> {
+fn new_deps<'a>(was: &Def, now: &'a Def) -> impl Iterator<Item = &'a String> {
   let was = was.flat().deps();
-  let now = now.flat().deps();
-  now.iter().filter(|dep| !was.contains(dep)).collect()
+  now.flat().deps().iter().filter(|dep| !was.contains(dep))
+}
+
+fn dep_key(dep: &str) -> Result<TaskKey, RegisterError> {
+  let key = dep.parse::<Target>().and_then(|target| target.key());
+  key.map_err(|err| RegisterError::BadDep(format!("dep '{dep}': {err}")))
+}
+
+/// What a task made from `def` waits for.
+fn dep_keys(def: &Def) -> Vec<TaskKey> {
+  let deps = def.flat().deps().iter();
+  deps.filter_map(|dep| dep_key(dep).ok()).collect()
+}
+
+/// A task as its registration says.
+fn put_of(id: TaskId, def: &TaskDef) -> Put {
+  let path = def.path.clone();
+  Put {
+    id,
+    key: path.map(|path| TaskKey::new(def.space.clone(), path)),
+    deps: (def.next.as_ref().or(def.def.as_ref())).map_or(vec![], dep_keys),
+  }
 }
 
 type Factory = Box<dyn FnOnce(TaskContext) -> Box<dyn Task>>;
@@ -257,6 +279,8 @@ impl Graph {
     TaskId(self.next_task_id.fetch_add(1, Ordering::Relaxed))
   }
 
+  /// Registers a task, refused when it can't go where it says or would
+  /// have a task wait for itself. Nothing is made of a refused one.
   pub fn register(
     &mut self,
     id: TaskId,
@@ -264,15 +288,20 @@ impl Graph {
     factory: Factory,
     saved: Option<&snap::Task>,
   ) -> Result<(), RegisterError> {
+    let put = put_of(id, &def);
+    if let Some(key) = &put.key {
+      self.tree.check_free(key)?;
+    }
+    let checked = self.orch.check_deps(&[], vec![put])?;
     self.insert_task(id, def, factory, saved)?;
-    self.relink();
+    self.orch.put(checked);
     Ok(())
   }
 
-  /// `register`, leaving the edges the definitions say to the caller
-  /// (`relink`). `saved` is the lifecycle a restored task comes back in:
-  /// in place before its edges are counted and its `Added` goes out, so
-  /// nothing has to be corrected afterwards.
+  /// `register`, leaving it to the caller to `put` it. `saved` is the
+  /// lifecycle a restored task comes back in: in place before its edges
+  /// are counted and its `Added` goes out, so nothing has to be corrected
+  /// afterwards.
   fn insert_task(
     &mut self,
     id: TaskId,
@@ -319,32 +348,47 @@ impl Graph {
   }
 
   /// Registers a task the sender asks for: what it waits for must be
-  /// there, and not wait for it, as for an update.
+  /// there, as for an update.
   pub fn add(
     &mut self,
     sender: TaskId,
-    task: Box<TaskRegistration>,
+    task: TaskRegistration,
   ) -> Result<(), RegisterError> {
-    if let Some(def) = &task.def.def {
-      let deps: Vec<&String> = def.flat().deps().iter().collect();
-      let path = task.def.path.clone();
-      let key = path.map(|path| TaskKey::new(task.def.space.clone(), path));
-      self.check_deps_there(&deps)?;
-      self.check_new_task(key.as_ref(), &deps)?;
+    let TaskRegistration {
+      task_id,
+      def,
+      factory,
+    } = task;
+    if !self.tree.can_register(sender, &def.space) {
+      return Err(RegisterError::ReservedSpace(def.space));
     }
-    let batch = vec![(None, Registration::Task(task))];
-    self.register_all(Some(sender), batch).remove(0)
+    if let Some(def) = &def.def {
+      self.check_deps_there(def.flat().deps())?;
+    }
+    self.register(task_id, def, factory, None)
   }
 
   /// Registers the tasks and folders the sender may, each if none is
-  /// given; one result for each. The folders go first, yet all are listed
-  /// in the order given: a place is held for every path before the first
-  /// is registered, and dropped again if what is at it is refused.
+  /// given, as a runner has them when it starts; one result for each.
   pub fn register_all(
     &mut self,
     sender: Option<TaskId>,
     batch: Vec<(Option<&snap::Task>, Registration)>,
   ) -> Vec<Result<(), RegisterError>> {
+    let (results, tasks) = self.insert_all(sender, batch);
+    self.put_cut(tasks.into_iter().map(|id| self.put_of(id)).collect());
+    results
+  }
+
+  /// `register_all`, leaving it to the caller to `put` the tasks it
+  /// returns. The folders go first, yet all are listed in the order given:
+  /// a place is held for every path before the first is registered, and
+  /// dropped again if what is at it is refused.
+  fn insert_all(
+    &mut self,
+    sender: Option<TaskId>,
+    batch: Vec<(Option<&snap::Task>, Registration)>,
+  ) -> (Vec<Result<(), RegisterError>>, Vec<TaskId>) {
     let mut results = Vec::with_capacity(batch.len());
     let mut held = Vec::new();
     for (i, (_, registration)) in batch.iter().enumerate() {
@@ -372,17 +416,20 @@ impl Graph {
         Registration::Task(task) => tasks.push((i, saved, task)),
       }
     }
+    let mut inserted = Vec::new();
     for (i, saved, task) in tasks {
-      results[i] =
-        self.insert_task(task.task_id, task.def, task.factory, saved);
+      let id = task.task_id;
+      results[i] = self.insert_task(id, task.def, task.factory, saved);
+      if results[i].is_ok() {
+        inserted.push(id);
+      }
     }
-    self.relink();
     for (i, key) in held {
       if results[i].is_err() {
         self.tree.prune(&key);
       }
     }
-    results
+    (results, inserted)
   }
 
   fn insert_folder(&mut self, def: FolderDef) -> Result<(), RegisterError> {
@@ -416,7 +463,6 @@ impl Graph {
     for id in &folders {
       self.remove_folder(*id);
     }
-    self.relink();
     tasks.len() + folders.len()
   }
 
@@ -438,7 +484,7 @@ impl Graph {
   }
 
   /// Takes a folder away, leaving what is under it.
-  pub fn remove_folder(&mut self, id: TaskId) -> bool {
+  fn remove_folder(&mut self, id: TaskId) -> bool {
     let Some(key) = self.tree.remove_folder(id) else {
       return false;
     };
@@ -490,11 +536,18 @@ impl Graph {
     let resolved: Vec<(TaskId, Def)> = ids
       .iter()
       .map(|id| Ok((*id, self.updated(*id, update)?)))
-      .collect::<Result<_, _>>()?;
+      .collect::<Result<_, RegisterError>>()?;
+    let put = |(id, def): &(TaskId, Def)| Put {
+      id: *id,
+      key: self.tree.key(*id),
+      deps: dep_keys(def),
+    };
+    let puts = resolved.iter().map(put).collect();
+    let checked = self.orch.check_deps(&[], puts)?;
     for (id, def) in resolved {
       self.set_def(id, def, None);
     }
-    self.relink();
+    self.orch.put(checked);
     if update.restart_running {
       let active = |id: &TaskId| self.node(*id).is_some_and(Node::is_active);
       let active: Vec<TaskId> = ids.iter().copied().filter(active).collect();
@@ -511,19 +564,18 @@ impl Graph {
     let definition = self.definitions.get(id);
     let definition = definition.ok_or(RegisterError::NoDefinition)?;
     let def = definition.updated(update)?;
-    let new = new_deps(definition.now(), &def);
-    self.check_deps_there(&new)?;
-    self.check_no_cycle(self.tree.key(id).as_ref(), &new)?;
+    self.check_deps_there(new_deps(definition.now(), &def))?;
     Ok(def)
   }
 
-  /// Gives each task its config entry as it is now for its base.
-  pub fn rebase(
+  /// Carries out a reload, whole: refused, with no change, when a task
+  /// would wait for itself after it.
+  pub fn reload(
     &mut self,
     sender: TaskId,
-    tasks: Vec<Rebase>,
-  ) -> Vec<Result<(), RegisterError>> {
-    let rebase = |to: Rebase| {
+    reload: Reload,
+  ) -> Result<Reloaded, Cycle> {
+    let rebased = |to: Rebase| {
       if self.tree.task(to.id).is_none() || !self.tree.can_mutate(sender, to.id)
       {
         return Err(RegisterError::Changed);
@@ -531,15 +583,50 @@ impl Graph {
       let definition = self.definitions.get(to.id);
       let definition = definition.ok_or(RegisterError::NoDefinition)?;
       let def = definition.now().rebase(to.base).map_err(invalid)?;
-      self.set_def(to.id, def, Some(to.origin));
+      Ok((to.id, def, to.origin))
+    };
+    let rebased: Vec<_> = reload.rebased.into_iter().map(rebased).collect();
+    let added = reload.added.iter().filter_map(|added| match added {
+      Registration::Task(task) => Some(put_of(task.task_id, &task.def)),
+      Registration::Folder(_) => None,
+    });
+    let redefined = rebased.iter().flatten().map(|(id, def, _)| Put {
+      id: *id,
+      key: self.tree.key(*id),
+      deps: dep_keys(def),
+    });
+    let puts = added.chain(redefined).collect();
+    self.orch.check_deps(&reload.removed, puts)?;
+
+    let removed = reload.removed.into_iter().map(|id| {
+      let removed = self.tree.can_mutate(sender, id);
+      if removed && self.tree.task(id).is_some() {
+        self.remove_task(id);
+      } else if removed {
+        self.remove_folder(id);
+      }
+      removed
+    });
+    let removed = removed.collect();
+    let added = reload.added.into_iter().map(|added| (None, added));
+    let (added, mut put) = self.insert_all(Some(sender), added.collect());
+    let redefine = |rebased: Result<(TaskId, Def, Source), RegisterError>| {
+      let (id, def, origin) = rebased?;
+      self.set_def(id, def, Some(origin));
+      put.push(id);
       Ok(())
     };
-    let results = tasks.into_iter().map(rebase).collect();
-    self.relink();
-    results
+    let rebased = rebased.into_iter().map(redefine).collect();
+    // As it came out: what was refused by itself is not as it was checked.
+    self.put_cut(put.into_iter().map(|id| self.put_of(id)).collect());
+    Ok(Reloaded {
+      removed,
+      added,
+      rebased,
+    })
   }
 
-  /// Redefines a task, leaving its edges to the caller (`relink`); with
+  /// Redefines a task, leaving it to the caller to `put` it; with
   /// `origin`, it comes from there from now on.
   fn set_def(&mut self, id: TaskId, def: Def, origin: Option<Source>) {
     let spec = def.spec().clone();
@@ -570,7 +657,7 @@ impl Graph {
     let definition = self.definitions.get(id).ok_or_else(no_definition)?;
     let make_copy = definition.make_copy.clone().ok_or_else(no_definition)?;
     let def = definition.copied(req)?;
-    self.check_deps_there(&new_deps(definition.now(), &def))?;
+    self.check_deps_there(new_deps(definition.now(), &def))?;
 
     let new_id = self.alloc_id();
     let task = self.tree.task(id).ok_or_else(no_definition)?;
@@ -584,8 +671,6 @@ impl Graph {
         .ok()
         .map(TaskKey::default_space),
     };
-    let deps: Vec<&String> = def.flat().deps().iter().collect();
-    self.check_new_task(key.as_ref(), &deps)?;
     let mut copy = make_copy(new_id, key, def).map_err(|err| {
       log::warn!("Can't copy task {}: {err:#}", id.0);
       RegisterError::NoDefinition
@@ -598,18 +683,42 @@ impl Graph {
   /// Moves the tasks and folders at or under a path, and tells each
   /// one's listeners: `Moved` to those who hear of it before and after,
   /// `Removed` and `Added` to those who do on one side only. A dep on one
-  /// that moves follows it.
+  /// that moves follows it. Refused, with no change, when a task would wait
+  /// for itself after it.
   pub fn move_tasks(&mut self, req: &MoveTask) -> Result<usize, MoveError> {
-    let moved = self.tree.move_nodes(req)?;
-    self.changed |= !moved.is_empty();
     let key = |path: &TaskPath| TaskKey::new(req.space.clone(), path.clone());
     let mut redefined = Vec::new();
     if req.from != req.to {
+      let moving = self.tree.moving(req)?;
       let names = |path: &TaskPath| key(path).to_string();
-      let renamed = moved.iter().map(|m| (names(&m.from), names(&m.to)));
-      redefined = self.definitions.rename_deps(&renamed.collect());
-      self.relink();
+      let names = moving.iter().map(|m| (names(&m.from), names(&m.to)));
+      let renamed = self.definitions.renamed(&names.collect());
+
+      let mut puts: HashMap<TaskId, Put> = HashMap::new();
+      for (id, renamed) in &renamed {
+        let deps = dep_keys(renamed.now());
+        puts.insert(
+          *id,
+          Put {
+            deps,
+            ..self.put_of(*id)
+          },
+        );
+      }
+      for m in moving.iter().filter(|m| self.tree.task(m.id).is_some()) {
+        let put = puts.entry(m.id).or_insert_with(|| self.put_of(m.id));
+        put.key = Some(key(&m.to));
+      }
+      let puts = puts.into_values().collect();
+      let checked = self.orch.check_deps(&[], puts);
+      self.orch.put(checked.map_err(MoveError::DepCycle)?);
+      for (id, renamed) in renamed {
+        self.definitions.set_renamed(id, renamed);
+        redefined.push(id);
+      }
     }
+    let moved = self.tree.move_nodes(req)?;
+    self.changed |= !moved.is_empty();
     for m in &moved {
       let before = self.listeners.at(&key(&m.from));
       let now = self.listeners.at(&key(&m.to));
@@ -625,93 +734,57 @@ impl Graph {
     Ok(moved.len())
   }
 
-  // ---- Edges ----
+  // ---- Deps ----
 
-  /// Brings the edges in line with the deps the definitions say, whatever
-  /// changed: a dep has its edge while a task is at its path. One that
-  /// would close a cycle is left without: which one goes by the paths, as
-  /// a restart gives out new ids.
-  fn relink(&mut self) {
-    let declared = self.definitions.iter().map(|(id, definition)| {
-      let deps = definition.now().flat().deps();
-      (id, deps.iter().filter_map(|dep| self.dep(dep)).collect())
-    });
-    let mut declared: Vec<(TaskId, Vec<TaskId>)> = declared.collect();
-    declared.sort_by_cached_key(|(id, _)| (self.tree.key(*id), *id));
-    for (id, dep) in self.orch.set_deps(declared) {
-      log::warn!(
-        "{} does not wait for {}, which needs it",
-        self.tree.name(id),
-        self.tree.name(dep)
-      );
+  /// A task as its place and its definition say.
+  fn put_of(&self, id: TaskId) -> Put {
+    let definition = self.definitions.get(id);
+    Put {
+      id,
+      key: self.tree.key(id),
+      deps: definition.map_or(Vec::new(), |of| dep_keys(of.now())),
     }
   }
 
-  /// The task a definition's dep names, if it is there.
-  fn dep(&self, dep: &str) -> Option<TaskId> {
-    let selector = dep.parse::<Target>().ok()?.selector().ok()?;
-    self.tree.matching(&selector).into_iter().next()
+  /// Links tasks that are there already. A dep that would close a cycle is
+  /// taken from the task: what a runner has saved is taken in as far as it
+  /// makes sense.
+  fn put_cut(&mut self, puts: Vec<Put>) {
+    for (id, dep) in self.orch.put_cut(puts) {
+      log::warn!(
+        "{} no longer waits for {dep}, which waits for it",
+        self.tree.name(id)
+      );
+      let is_it = |name: &str| dep_key(name).is_ok_and(|key| key == dep);
+      self.definitions.drop_dep(id, is_it);
+      self.changed = true;
+      self.notify(id, TaskNotify::Changed);
+    }
+  }
+
+  /// The edges are those the definitions say, between the tasks there are.
+  #[cfg(test)]
+  pub fn check_deps(&self) {
+    self.orch.check_edges();
+    for (id, _) in self.orch.nodes() {
+      let deps = self.put_of(id).deps.into_iter();
+      let said: HashSet<TaskId> =
+        deps.filter_map(|dep| self.tree.at(&dep)).collect();
+      assert_eq!(self.orch.deps(id).collect::<HashSet<_>>(), said, "{id:?}");
+    }
   }
 
   /// Refuses a dep there is no task for.
-  fn check_deps_there(&self, deps: &[&String]) -> Result<(), RegisterError> {
-    let selector = |dep: &&String| {
-      Target::dep(dep)
-        .map_err(|err| RegisterError::BadDep(format!("dep '{dep}': {err}")))
-    };
-    let selectors: Vec<TaskSelector> =
-      deps.iter().map(selector).collect::<Result<_, _>>()?;
-    self.tree.matching_deps(&selectors)?;
-    Ok(())
-  }
-
-  /// Refuses a new task at `key` when it can't go there, or one of its
-  /// `deps` waits for a task at that path already.
-  fn check_new_task(
+  fn check_deps_there<'a>(
     &self,
-    key: Option<&TaskKey>,
-    deps: &[&String],
+    deps: impl IntoIterator<Item = &'a String>,
   ) -> Result<(), RegisterError> {
-    if let Some(key) = key {
-      self.tree.check_free(key)?;
-    }
-    self.check_no_cycle(key, deps)
-  }
-
-  /// Refuses a dep that needs the task at `key`, by what the definitions
-  /// say: there may be no such task yet, and so no edge to it.
-  fn check_no_cycle(
-    &self,
-    key: Option<&TaskKey>,
-    deps: &[&String],
-  ) -> Result<(), RegisterError> {
-    let Some(key) = key else {
-      return Ok(());
-    };
-    match deps.iter().find(|dep| self.leads_to(dep, key)) {
-      Some(dep) => Err(RegisterError::DepCycle(dep.to_string())),
+    let keys = deps.into_iter().map(|dep| dep_key(dep));
+    let keys: Vec<TaskKey> = keys.collect::<Result<_, _>>()?;
+    match keys.into_iter().find(|key| self.tree.at(key).is_none()) {
+      Some(key) => Err(RegisterError::MissingDep(key)),
       None => Ok(()),
     }
-  }
-
-  /// Whether `dep` names `key`, or a task whose deps lead to it.
-  fn leads_to(&self, dep: &str, key: &TaskKey) -> bool {
-    let named = |dep: &str| dep.parse::<Target>().ok()?.key().ok();
-    let mut stack = vec![dep];
-    let mut seen = HashSet::new();
-    while let Some(dep) = stack.pop() {
-      if named(dep).as_ref() == Some(key) {
-        return true;
-      }
-      if seen.insert(dep)
-        && let Some(id) = self.dep(dep)
-        && let Some(definition) = self.definitions.get(id)
-      {
-        let deps = definition.now().flat().deps();
-        stack.extend(deps.iter().map(String::as_str));
-      }
-    }
-    false
   }
 
   // ---- Running ----

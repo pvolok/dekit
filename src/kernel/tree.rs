@@ -84,6 +84,11 @@ impl Tree {
     }
   }
 
+  /// The task at `key`.
+  pub fn at(&self, key: &TaskKey) -> Option<TaskId> {
+    self.spaces.get(&key.space)?.resolve(&key.path)
+  }
+
   pub fn name(&self, id: TaskId) -> String {
     match self.tasks.get(&id) {
       Some(task) => task_name(id, &task.space, task.path.as_ref()),
@@ -167,27 +172,6 @@ impl Tree {
           .collect()
       }
     }
-  }
-
-  /// The tasks a dep's selectors match, each once, refused when one
-  /// matches nothing.
-  pub fn matching_deps(
-    &self,
-    selectors: &[TaskSelector],
-  ) -> Result<Vec<TaskId>, RegisterError> {
-    let mut deps = Vec::new();
-    for selector in selectors {
-      let ids = self.matching(selector);
-      if ids.is_empty() {
-        return Err(RegisterError::MissingDep(selector.clone()));
-      }
-      for id in ids {
-        if !deps.contains(&id) {
-          deps.push(id);
-        }
-      }
-    }
-    Ok(deps)
   }
 
   /// The matches the sender may change.
@@ -354,6 +338,14 @@ impl Tree {
 
   pub fn prune(&mut self, key: &TaskKey) {
     self.paths(&key.space).prune(&key.path);
+  }
+
+  /// What `move_nodes` would move.
+  pub fn moving(&self, req: &MoveTask) -> Result<Vec<Moved>, MoveError> {
+    let Some(paths) = self.spaces.get(&req.space) else {
+      return Err(MoveError::NotFound(req.from.clone()));
+    };
+    paths.moving(&req.from, &req.to, &req.place)
   }
 
   /// Moves the tasks and folders at or under a path; returns them in

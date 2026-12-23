@@ -1,4 +1,5 @@
 pub mod definitions;
+pub mod deps;
 pub mod graph;
 #[allow(clippy::module_inception)]
 pub mod kernel;

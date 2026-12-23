@@ -1,22 +1,22 @@
-//! What should run, and when: the tasks as nodes with the edges between
-//! them, moved toward what is pinned.
+//! What should run, and when: the tasks, moved toward what is pinned in
+//! the order they need each other ([`DepGraph`]).
 //!
 //! It holds no task and does no I/O. What it decides comes out as
 //! [`Output`]s, in order, for the graph to carry out; what the tasks
 //! answer comes back as [`TaskReport`]s.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexSet;
 
+use super::deps::{Checked, Cycle, DepGraph, EdgeChange, Put};
 use super::kernel_message::Verb;
 use super::phase::{Node, Outcome, Phase, RunPolicy};
-use super::task::{
-  ExitInfo, INIT_TASK_ID, RestartMode, RunEnd, TaskId, TaskReport,
-};
+use super::task::{ExitInfo, RestartMode, RunEnd, TaskId, TaskReport};
 #[cfg(test)]
 use super::task::{StateReason, TaskState};
+use super::task_key::TaskKey;
 
 #[cfg(any(test, debug_assertions))]
 mod oracle;
@@ -33,47 +33,6 @@ pub const BACKOFF_RESET: Duration = Duration::from_secs(10);
 fn backoff_delay(attempts: u32) -> Duration {
   let exp = attempts.saturating_sub(1).min(16);
   BACKOFF_MIN.saturating_mul(1 << exp).min(BACKOFF_MAX)
-}
-
-/// The edges that close a cycle: those a walk from each task in turn, down
-/// through its deps, finds leading back to a task it is under. There is
-/// no cycle without them.
-fn back_edges(
-  declared: &[(TaskId, Vec<TaskId>)],
-) -> BTreeSet<(TaskId, TaskId)> {
-  let deps: HashMap<TaskId, &Vec<TaskId>> =
-    declared.iter().map(|(id, deps)| (*id, deps)).collect();
-  let deps_of = |id: &TaskId| deps.get(id).into_iter().copied().flatten();
-  let mut found = BTreeSet::new();
-  // Each task the walk has come to, and whether it is still under it.
-  let mut under: HashMap<TaskId, bool> = HashMap::new();
-  for (root, _) in declared {
-    if under.contains_key(root) {
-      continue;
-    }
-    under.insert(*root, true);
-    let mut walk = vec![(*root, deps_of(root))];
-    while let Some((id, rest)) = walk.last_mut() {
-      let id = *id;
-      match rest.next() {
-        Some(dep) => match under.get(dep) {
-          Some(true) => {
-            found.insert((id, *dep));
-          }
-          Some(false) => (),
-          None => {
-            under.insert(*dep, true);
-            walk.push((*dep, deps_of(dep)));
-          }
-        },
-        None => {
-          under.insert(id, false);
-          walk.pop();
-        }
-      }
-    }
-  }
-  found
 }
 
 /// What the orchestrator decided, or saw happen to a run.
@@ -98,13 +57,7 @@ pub struct Orchestrator {
   pub now: Instant,
   quitting: bool,
   nodes: HashMap<TaskId, Node>,
-  /// `edges[a]` contains `b` when `a` requires `b`. Edges from
-  /// `INIT_TASK_ID` are pins. Every endpoint is a node: `add_edge`
-  /// refuses anything else and `remove` deletes all incident edges, so
-  /// dangling edges cannot exist.
-  edges: HashMap<TaskId, HashSet<TaskId>>,
-  /// Reverse of `edges`: `redges[b]` contains `a` when `a` requires `b`.
-  redges: HashMap<TaskId, HashSet<TaskId>>,
+  deps: DepGraph,
 
   /// Nodes whose caches or drive decision may have changed and need
   /// re-evaluating. Drained by `reconcile`.
@@ -129,8 +82,7 @@ impl Orchestrator {
       now: Instant::now(),
       quitting: false,
       nodes: HashMap::new(),
-      edges: HashMap::new(),
-      redges: HashMap::new(),
+      deps: DepGraph::default(),
       dirty: IndexSet::new(),
       reports: VecDeque::new(),
       outputs: VecDeque::new(),
@@ -151,23 +103,18 @@ impl Orchestrator {
     self.nodes.iter().map(|(id, node)| (*id, node))
   }
 
-  /// What `id` requires; what is pinned, for `INIT_TASK_ID`.
+  /// The tasks there that `id` requires.
   pub fn deps(&self, id: TaskId) -> impl Iterator<Item = TaskId> {
-    self.edges.get(&id).into_iter().flatten().copied()
+    self.deps.deps(id)
   }
 
   /// The tasks that require `id`.
   pub fn dependents(&self, id: TaskId) -> impl Iterator<Item = TaskId> {
-    let requirers = self.redges.get(&id).into_iter().flatten().copied();
-    requirers.filter(|from| *from != INIT_TASK_ID)
-  }
-
-  pub fn has_edge(&self, from: TaskId, to: TaskId) -> bool {
-    self.edges.get(&from).is_some_and(|tos| tos.contains(&to))
+    self.deps.dependents(id)
   }
 
   pub fn pinned(&self, id: TaskId) -> bool {
-    self.has_edge(INIT_TASK_ID, id)
+    self.nodes.get(&id).is_some_and(|node| node.pinned)
   }
 
   pub fn quitting(&self) -> bool {
@@ -232,7 +179,7 @@ impl Orchestrator {
 
   // ---- Nodes and edges ----
 
-  /// Adds a node, with no edges yet.
+  /// Adds a node, which is to be `put` before anything runs.
   pub fn insert(&mut self, id: TaskId, node: Node) {
     if node.phase.deadline().is_some() {
       self.timer_changes.push(id);
@@ -243,13 +190,8 @@ impl Orchestrator {
 
   /// Takes a node away with its edges. The caller ends its process.
   pub fn remove(&mut self, id: TaskId) -> Option<Node> {
-    for dep in self.deps(id).collect::<Vec<_>>() {
-      self.remove_edge(id, dep);
-    }
-    let requirers = self.redges.get(&id).cloned().unwrap_or_default();
-    for from in requirers {
-      self.remove_edge(from, id);
-    }
+    let edges = self.deps.remove(id);
+    self.count(edges);
     // Queued ids must be there when reconciliation drives them.
     self.dirty.shift_remove(&id);
     let node = self.nodes.remove(&id)?;
@@ -259,104 +201,49 @@ impl Orchestrator {
     Some(node)
   }
 
-  pub fn pin(&mut self, id: TaskId) {
-    self.add_edge(INIT_TASK_ID, id);
+  /// Refuses a change that would have a task wait for itself, once the
+  /// tasks `gone` are.
+  pub fn check_deps(
+    &self,
+    gone: &[TaskId],
+    puts: Vec<Put>,
+  ) -> Result<Checked, Cycle> {
+    self.deps.check(gone, puts)
   }
 
-  /// Whether `from` counts in `wanted_parents`, and in
-  /// `active_dependents`, of what it requires.
-  fn counts(&self, from: TaskId) -> (u32, u32) {
-    if from == INIT_TASK_ID {
-      return (1, 0);
-    }
-    let from = self.nodes.get(&from);
-    (
-      u32::from(from.is_some_and(|node| node.holds)),
-      u32::from(from.is_some_and(Node::is_active)),
-    )
+  /// Makes the change. The tasks it puts are there.
+  pub fn put(&mut self, checked: Checked) {
+    let edges = self.deps.apply(checked);
+    self.count(edges);
   }
 
-  fn add_edge(&mut self, from: TaskId, to: TaskId) {
-    if from == to || to == INIT_TASK_ID {
-      log::warn!("Invalid edge: {:?} -> {:?}", from, to);
-      return;
-    }
-    if !self.nodes.contains_key(&to)
-      || (from != INIT_TASK_ID && !self.nodes.contains_key(&from))
-    {
-      log::warn!("Edge endpoint is not registered: {:?} -> {:?}", from, to);
-      return;
-    }
-    if self.edges.entry(from).or_default().insert(to) {
-      self.redges.entry(to).or_default().insert(from);
-      let (holds, active) = self.counts(from);
+  /// `put`, of a change nothing can refuse: returns the deps it leaves out,
+  /// as each would close a cycle.
+  pub fn put_cut(&mut self, puts: Vec<Put>) -> Vec<(TaskId, TaskKey)> {
+    let (edges, cut) = self.deps.apply_cut(puts);
+    self.count(edges);
+    cut
+  }
+
+  /// Keeps what each task counts of those that require it.
+  fn count(&mut self, edges: Vec<EdgeChange>) {
+    for EdgeChange { from, to, made } in edges {
+      let requirer = self.nodes.get(&from);
+      let holds = u32::from(requirer.is_some_and(|node| node.holds));
+      let active = u32::from(requirer.is_some_and(Node::is_active));
       if let Some(node) = self.nodes.get_mut(&to) {
-        node.wanted_parents += holds;
-        node.active_dependents += active;
-      }
-    }
-    // `to`'s wanted may change (new parent);
-    self.enqueue(to);
-    // `from`'s supported may change (new dependency).
-    self.enqueue(from);
-  }
-
-  fn remove_edge(&mut self, from: TaskId, to: TaskId) {
-    fn take(
-      edges: &mut HashMap<TaskId, HashSet<TaskId>>,
-      from: TaskId,
-      to: TaskId,
-    ) -> bool {
-      let Some(set) = edges.get_mut(&from) else {
-        return false;
-      };
-      let removed = set.remove(&to);
-      if set.is_empty() {
-        edges.remove(&from);
-      }
-      removed
-    }
-    if take(&mut self.edges, from, to) {
-      take(&mut self.redges, to, from);
-      let (holds, active) = self.counts(from);
-      if let Some(node) = self.nodes.get_mut(&to) {
-        node.wanted_parents -= holds;
-        node.active_dependents -= active;
-      }
-    }
-    self.enqueue(to);
-    self.enqueue(from);
-  }
-
-  /// Gives each task exactly these deps, and none to one that is not
-  /// `declared`. A dep that would close a cycle is left out, and returned
-  /// with the task that asks for it. Which one that is follows from the
-  /// deps and the order they are given in, never from what edges there
-  /// were.
-  pub fn set_deps(
-    &mut self,
-    declared: Vec<(TaskId, Vec<TaskId>)>,
-  ) -> Vec<(TaskId, TaskId)> {
-    let mut wanted: BTreeMap<TaskId, Vec<TaskId>> =
-      self.nodes.keys().map(|id| (*id, Vec::new())).collect();
-    let refused = back_edges(&declared);
-    wanted.extend(declared);
-    for (id, deps) in &mut wanted {
-      deps.retain(|dep| !refused.contains(&(*id, *dep)));
-      let gone: Vec<TaskId> =
-        self.deps(*id).filter(|dep| !deps.contains(dep)).collect();
-      for dep in gone {
-        self.remove_edge(*id, dep);
-      }
-    }
-    for (id, deps) in wanted {
-      for dep in deps {
-        if !self.has_edge(id, dep) {
-          self.add_edge(id, dep);
+        if made {
+          node.wanted_parents += holds;
+          node.active_dependents += active;
+        } else {
+          node.wanted_parents -= holds;
+          node.active_dependents -= active;
         }
       }
+      // `to`'s wanted may change, and `from`'s supported.
+      self.enqueue(to);
+      self.enqueue(from);
     }
-    refused.into_iter().collect()
   }
 
   // ---- Policy ----
@@ -429,10 +316,21 @@ impl Orchestrator {
     }
   }
 
+  pub fn pin(&mut self, id: TaskId) {
+    self.set_pinned(id, true);
+  }
+
   fn unpin(&mut self, ids: &[TaskId]) {
     for id in ids {
       self.clear_saved_pin(*id);
-      self.remove_edge(INIT_TASK_ID, *id);
+      self.set_pinned(*id, false);
+    }
+  }
+
+  fn set_pinned(&mut self, id: TaskId, pinned: bool) {
+    if let Some(node) = self.nodes.get_mut(&id) {
+      node.pinned = pinned;
+      self.enqueue(id);
     }
   }
 
@@ -636,7 +534,8 @@ impl Orchestrator {
     };
     // Wanted: reachable from a pin through non-vetoed tasks whose runs are
     // not over.
-    let wanted = !quitting && !node.vetoed && node.wanted_parents > 0;
+    let wanted =
+      !quitting && !node.vetoed && (node.pinned || node.wanted_parents > 0);
     if node.wanted != wanted {
       node.wanted = wanted;
       self.untold.insert(id);

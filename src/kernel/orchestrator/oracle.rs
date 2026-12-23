@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{INIT_TASK_ID, Node, Orchestrator, TaskId};
+use super::{Orchestrator, TaskId};
 
 impl Orchestrator {
   /// To be called once settled.
@@ -32,8 +32,7 @@ impl Orchestrator {
       let dependents = || self.dependents(id).map(|id| &self.nodes[&id]);
       let holding = dependents().filter(|node| node.holds).count();
       assert_eq!(
-        node.wanted_parents as usize,
-        holding + usize::from(self.pinned(id)),
+        node.wanted_parents as usize, holding,
         "wanted_parents of {id:?}"
       );
       assert_eq!(
@@ -44,40 +43,18 @@ impl Orchestrator {
     }
   }
 
-  /// Whether `from` is `to` or needs it, directly or through others.
   #[cfg(test)]
-  pub fn requires(&self, from: TaskId, to: TaskId) -> bool {
-    let mut stack = vec![from];
-    let mut seen = HashSet::from([from]);
-    while let Some(id) = stack.pop() {
-      if id == to {
-        return true;
-      }
-      stack.extend(self.deps(id).filter(|dep| seen.insert(*dep)));
-    }
-    false
+  pub fn has_edge(&self, from: TaskId, to: TaskId) -> bool {
+    self.deps(from).any(|dep| dep == to)
   }
 
-  /// The shape of the graph: `edges` and `redges` are inverses between
-  /// nodes that are there, nothing requires itself or is above a pin, and
-  /// there are no cycles.
+  /// The edges are a graph's, between the tasks there are.
   #[cfg(test)]
   pub fn check_edges(&self) {
-    for (from, tos) in &self.edges {
-      assert!(*from == INIT_TASK_ID || self.nodes.contains_key(from));
-      for to in tos {
-        assert!(self.nodes.contains_key(to), "{from:?} -> {to:?} dangles");
-        assert!(
-          self.redges[to].contains(from),
-          "{from:?} -> {to:?}, one way"
-        );
-        assert!(!self.requires(*to, *from), "{from:?} -> {to:?} in a cycle");
-      }
-    }
-    for (to, froms) in &self.redges {
-      for from in froms {
-        assert!(self.has_edge(*from, *to), "{to:?} <- {from:?}, one way");
-      }
+    self.deps.check_shape();
+    for id in self.nodes.keys() {
+      let mut ends = self.deps(*id).chain(self.dependents(*id));
+      assert!(ends.all(|end| self.nodes.contains_key(&end)));
     }
   }
 
@@ -86,16 +63,13 @@ impl Orchestrator {
     if self.quitting {
       return wanted;
     }
-    let mut stack = vec![INIT_TASK_ID];
-    while let Some(from) = stack.pop() {
+    let pinned = self.nodes.iter().filter(|(_, node)| node.pinned);
+    let mut stack: Vec<TaskId> = pinned.map(|(id, _)| *id).collect();
+    while let Some(id) = stack.pop() {
+      let node = &self.nodes[&id];
       // A run that has ended lets its deps go.
-      if self.nodes.get(&from).is_some_and(Node::has_ended) {
-        continue;
-      }
-      for to in self.deps(from) {
-        if !self.nodes[&to].vetoed && wanted.insert(to) {
-          stack.push(to);
-        }
+      if !node.vetoed && wanted.insert(id) && !node.has_ended() {
+        stack.extend(self.deps(id));
       }
     }
     wanted

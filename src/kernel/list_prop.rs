@@ -7,7 +7,8 @@ use proptest::prelude::*;
 use super::Kernel;
 use crate::kernel::kernel_message::{
   FolderDef, FolderSettings, Heard, KernelCommand, KernelMessage, MoveTask,
-  Now, Place, Registration, SpaceSelector, TaskRegistration, TaskSelector,
+  Now, Place, Registration, Reload, SpaceSelector, TaskRegistration,
+  TaskSelector,
 };
 use crate::kernel::task::{
   INIT_TASK_ID, TargetTask, TaskDef, TaskId, TaskNotify,
@@ -32,7 +33,8 @@ enum Op {
   Register(Vec<(Kind, TaskPath, Place)>),
   Move(TaskPath, TaskPath, Place),
   Remove(TaskPath),
-  DropFolder(TaskPath),
+  /// Takes away the folder or task there, and registers the batch.
+  Reload(TaskPath, Vec<(Kind, TaskPath, Place)>),
   SetFolder(TaskPath, bool),
   Label(TaskPath),
 }
@@ -51,15 +53,18 @@ fn place() -> impl Strategy<Value = Place> {
   ]
 }
 
-fn op() -> impl Strategy<Value = Op> {
+fn batch() -> impl Strategy<Value = Vec<(Kind, TaskPath, Place)>> {
   let deps = prop::collection::vec(path(), 0..3);
   let kind = prop_oneof![deps.prop_map(Kind::Task), Just(Kind::Folder)];
-  let batch = prop::collection::vec((kind, path(), place()), 1..5);
+  prop::collection::vec((kind, path(), place()), 1..5)
+}
+
+fn op() -> impl Strategy<Value = Op> {
   prop_oneof![
-    5 => batch.prop_map(Op::Register),
+    5 => batch().prop_map(Op::Register),
     5 => (path(), path(), place()).prop_map(|(a, b, at)| Op::Move(a, b, at)),
     1 => path().prop_map(Op::Remove),
-    1 => path().prop_map(Op::DropFolder),
+    2 => (path(), batch()).prop_map(|(gone, new)| Op::Reload(gone, new)),
     1 => (path(), any::<bool>()).prop_map(|(p, c)| Op::SetFolder(p, c)),
     1 => path().prop_map(Op::Label),
   ]
@@ -186,7 +191,20 @@ fn run_case(ops: Vec<Op>) {
         KernelCommand::Move(req, reply)
       }
       Op::Remove(path) => KernelCommand::Remove(at(&path), None),
-      Op::DropFolder(path) => KernelCommand::DropFolder(folder(&path), None),
+      Op::Reload(gone, batch) => {
+        let key = TaskKey::default_space(gone.clone());
+        let gone = kernel.graph.tree().at(&key).unwrap_or(folder(&gone));
+        let batch = batch.into_iter().map(|(kind, path, place)| {
+          registration(kernel.graph.alloc_id(), kind, path, place)
+        });
+        let reload = Reload {
+          removed: vec![gone],
+          added: batch.collect(),
+          rebased: Vec::new(),
+        };
+        let (reply, _) = tokio::sync::oneshot::channel();
+        KernelCommand::Reload(Box::new(reload), reply)
+      }
       Op::SetFolder(path, collapsed) => {
         let settings = FolderSettings {
           collapsed,
@@ -204,6 +222,7 @@ fn run_case(ops: Vec<Op>) {
     }
 
     let graph = &kernel.graph;
+    graph.check_deps();
     let listed = graph.tree().at_or_under(&root).into_iter();
     let list: Vec<(TaskId, String)> = listed
       .map(|id| {

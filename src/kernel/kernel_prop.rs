@@ -4,12 +4,13 @@
 //! tokio, no time; timers are held as data, one per task as the kernel
 //! shell keeps them, and fired by the generated sequence.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use proptest::prelude::*;
 
 use super::{Graph, Kernel};
+use crate::kernel::deps::Put;
 use crate::kernel::graph::SentCmd;
 use crate::kernel::kernel_message::{
   Heard, KernelCommand, KernelMessage, SpaceSelector, TaskRegistration,
@@ -18,8 +19,7 @@ use crate::kernel::kernel_message::{
 use crate::kernel::phase::{Node, Phase};
 use crate::kernel::task::{
   Effects, ExitInfo, INIT_TASK_ID, ReadyMode, RestartMode, STOP_TIMEOUT,
-  StateReason, TargetTask, Task, TaskCmd, TaskDef, TaskId, TaskKind,
-  TaskReport, TaskState,
+  StateReason, Task, TaskCmd, TaskDef, TaskId, TaskKind, TaskReport, TaskState,
 };
 use crate::kernel::task_key::{TaskKey, TaskSpaceId};
 use crate::kernel::task_path::TaskPath;
@@ -269,6 +269,18 @@ fn world() -> impl Strategy<Value = World> {
 
 // ---- Turn runner ----
 
+fn task_key(id: TaskId) -> TaskKey {
+  TaskKey::default_space(TaskPath::new(format!("t{}", id.0)).unwrap())
+}
+
+fn put(id: TaskId, deps: Vec<TaskKey>) -> Put {
+  Put {
+    id,
+    key: Some(task_key(id)),
+    deps,
+  }
+}
+
 struct Run {
   kernel: Kernel,
   /// The shell's timers: one per task, at the epoch it was set at.
@@ -415,17 +427,22 @@ impl Run {
       ..TaskDef::default()
     };
     let script = task.script;
-    // Predicted outcome: refused on a duplicate id or a missing dep.
+    // Predicted outcome: refused on a duplicate id, a missing dep, or one
+    // that waits for this path since it was here before.
     let live = |t: &TaskId| self.graph().node(*t).is_some();
-    let expect_ok =
-      !live(&task_id) && task.deps.iter().all(|d| live(&TaskId(d + 1)));
+    let deps: Vec<TaskId> = task.deps.iter().map(|d| TaskId(d + 1)).collect();
+    let keys = deps.iter().map(|dep| task_key(*dep)).collect();
+    let orch = &self.graph().orch;
+    let expect_ok = !live(&task_id)
+      && deps.iter().all(live)
+      && orch.check_deps(&[], vec![put(task_id, keys)]).is_ok();
     let registered = self.kernel.graph.add(
       INIT_TASK_ID,
-      Box::new(TaskRegistration {
+      TaskRegistration {
         task_id,
         def,
         factory: Box::new(move |_| Box::new(ScriptedTask { script })),
-      }),
+      },
     );
     assert_eq!(
       registered.is_ok(),
@@ -695,13 +712,12 @@ impl Run {
         let t = id(*t);
         if there(&t) {
           let deps = deps.iter().map(|dep| id(*dep));
-          let deps = deps.filter(|dep| there(dep) && *dep != t).collect();
+          let deps = deps.map(task_key).collect();
           let orch = &mut self.kernel.graph.orch;
-          let all = orch.nodes().map(|(id, _)| (id, orch.deps(id).collect()));
-          let mut all: BTreeMap<TaskId, Vec<TaskId>> = all.collect();
-          all.insert(t, deps);
-          orch.set_deps(all.into_iter().collect());
-          self.finish_turn();
+          if let Ok(checked) = orch.check_deps(&[], vec![put(t, deps)]) {
+            orch.put(checked);
+            self.finish_turn();
+          }
         }
       }
       Cmd::FireTimer(k) => {
@@ -928,55 +944,9 @@ fn run_case(world: &World) {
   }
 }
 
-/// The edges of as many tasks as there are lists of deps, by index, once
-/// they have had each of `declared` in turn; and what was left out.
-fn edges_of(
-  declared: &[&Vec<Vec<usize>>],
-) -> (Kernel, Vec<HashSet<TaskId>>, HashSet<(TaskId, TaskId)>) {
-  let mut kernel = Kernel::new();
-  let ids: Vec<TaskId> = declared[0]
-    .iter()
-    .map(|_| kernel.register_task(TaskDef::default(), |_| Box::new(TargetTask)))
-    .collect();
-  let orch = &mut kernel.graph.orch;
-  let mut refused = HashSet::new();
-  for deps in declared {
-    let deps = deps.iter().map(|deps| deps.iter().map(|dep| ids[*dep]));
-    let deps = deps.map(Iterator::collect);
-    let left_out = orch.set_deps(ids.iter().copied().zip(deps).collect());
-    refused = left_out.into_iter().collect();
-    orch.check_edges();
-  }
-  let edges = ids.iter().map(|id| orch.deps(*id).collect()).collect();
-  (kernel, edges, refused)
-}
-
-fn deps_of(n: usize) -> impl Strategy<Value = Vec<Vec<usize>>> {
-  prop::collection::vec(prop::collection::vec(0..n, 0..4), n)
-}
-
 proptest! {
   #[test]
   fn kernel_holds_invariants_under_random_traffic(w in world()) {
     run_case(&w);
-  }
-
-  /// The edges follow from the deps, whatever they were before, and one is
-  /// left out only for a cycle.
-  #[test]
-  fn edges_follow_from_the_deps(
-    (before, now) in (1..7usize).prop_flat_map(|n| (deps_of(n), deps_of(n)))
-  ) {
-    let (kernel, edges, refused) = edges_of(&[&before, &now]);
-    let (_, fresh, _) = edges_of(&[&now]);
-    assert_eq!(edges, fresh);
-    for (i, deps) in now.iter().enumerate() {
-      for dep in deps {
-        let (id, dep) = (TaskId(i + 1), TaskId(dep + 1));
-        let left_out = refused.contains(&(id, dep));
-        assert_eq!(edges[i].contains(&dep), !left_out);
-        assert!(!left_out || kernel.graph.orch.requires(dep, id));
-      }
-    }
   }
 }
