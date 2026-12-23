@@ -10,7 +10,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{DEKIT, TestRunner, stderr_of as stderr, task_line, wait_until};
+use common::{
+  DEKIT, TestRunner, TmpDir, stderr_of as stderr, task_line, wait_until,
+};
 use rustix::process::{Pid, Signal, kill_process};
 
 impl TestRunner {
@@ -256,4 +258,213 @@ fn down_survives_a_stall_and_saves() {
 
   shutdown_during_stall(&runner, &["down"]);
   assert_eq!(runner.saved_files().len(), 1);
+}
+
+/// A save names no descriptor of the runner that wrote it: the next one
+/// binds the task a socket of its own.
+#[test]
+fn an_sd_notify_task_comes_back() {
+  // The socket's path has to fit in a socket address.
+  let path = format!("/tmp/dk-sdn-{}", std::process::id()).into();
+  let runner = TestRunner {
+    work: TmpDir::new("sdnw"),
+    runtime: TmpDir { path },
+  };
+  runner.yaml(
+    "tasks:\n  told:\n    cmd: [sleep, '60']\n    ready: {sd_notify: true}\n    \
+     autostart: true\n",
+  );
+  for _ in 0..2 {
+    runner.ok(&["up"]);
+    wait_until("told runs", || {
+      task_line(&runner, "told").contains("running")
+    });
+    runner.ok(&["down"]);
+  }
+}
+
+/// A runner that never came up leaves the next start what it had: the
+/// config, or what the last quit saved.
+#[test]
+fn a_failed_start_saves_nothing() {
+  let runner = TestRunner::new("dfail");
+  let broken = "tasks:\n  a: {cmd: [sleep, '60'], deps: [zz]}\n";
+  runner.yaml(broken);
+  assert!(!runner.run(&["up"]).status.success());
+  runner.yaml("tasks:\n  a: {cmd: [sleep, '60']}\n");
+  runner.ok(&["up"]);
+  assert!(!task_line(&runner, "a").is_empty());
+
+  runner.ok(&["spawn", "mine", "--", "sleep", "60"]);
+  runner.ok(&["down"]);
+  let on_init = "on_init: {command: add, target: a, spec: {cmd: x}}\n";
+  runner.yaml(&format!("{on_init}tasks:\n  a: {{cmd: [sleep, '60']}}\n"));
+  assert!(!runner.run(&["up"]).status.success());
+  runner.yaml("tasks:\n  a: {cmd: [sleep, '60']}\n");
+  runner.ok(&["up"]);
+  assert!(!task_line(&runner, "mine").is_empty());
+
+  // The last thing that can fail: the runner's record cannot be written.
+  runner.ok(&["down"]);
+  let records = || {
+    let files =
+      std::fs::read_dir(runner.runtime.path.join("run/dekit")).unwrap();
+    let files = files.map(|file| file.unwrap().path());
+    files.filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+  };
+  runner.ok(&["up"]);
+  let record = records().next().expect("a running runner's record");
+  runner.ok(&["down"]);
+  std::fs::create_dir(&record).unwrap();
+  assert!(!runner.run(&["up"]).status.success());
+  std::fs::remove_dir(&record).unwrap();
+  runner.ok(&["up"]);
+  assert!(!task_line(&runner, "mine").is_empty());
+}
+
+/// A save this dekit can't read is put aside once the runner is up, and
+/// the runner's own save does not touch it. A start that fails leaves it,
+/// so that the next one tells of it.
+#[test]
+fn an_unreadable_save_is_put_aside() {
+  let runner = TestRunner::new("dold");
+  runner.yaml("tasks:\n  a: {cmd: [sleep, '60']}\n");
+  runner.ok(&["up"]);
+  runner.ok(&["down"]);
+  let [save] = &runner.saved_files()[..] else {
+    panic!("one save");
+  };
+  let saved = runner.data_dir().join("saved");
+  std::fs::write(saved.join(save), "not a save").unwrap();
+
+  runner.yaml("tasks:\n  a: {cmd: [sleep, '60'], deps: [zz]}\n");
+  assert!(!runner.run(&["up"]).status.success());
+  assert_eq!(runner.saved_files(), [save.as_str()]);
+  runner.yaml("tasks:\n  a: {cmd: [sleep, '60']}\n");
+
+  let started: serde_json::Value =
+    serde_json::from_str(&runner.ok(&["--json", "runner", "start"])).unwrap();
+  let warning = started["warnings"][0].as_str().unwrap();
+  assert!(warning.contains("can't read the saved tasks"), "{warning}");
+  let aside = format!("{save}.old");
+  wait_until("the old save to go", || {
+    runner.saved_files() == [aside.as_str()]
+  });
+  runner.ok(&["down"]);
+  assert_eq!(runner.saved_files().len(), 2);
+  let kept = std::fs::read_to_string(saved.join(aside)).unwrap();
+  assert_eq!(kept, "not a save");
+}
+
+/// What tasks print as they are stopped is in their logs once the runner
+/// is gone.
+#[test]
+fn down_leaves_the_logs_whole() {
+  let runner = TestRunner::new("dlogs");
+  let script = "last() { seq 3000; exit; }\ntrap last TERM\necho up\n\
+    while :; do sleep 0.1; done\n";
+  std::fs::write(runner.work.path.join("t.sh"), script).unwrap();
+  let mut yaml = "tasks:\n".to_string();
+  for i in 0..5 {
+    yaml += &format!(
+      "  t{i}: {{cmd: [sh, t.sh], autostart: true, ready: {{log: up}}, \
+       log: {{file: t{i}.log}}}}\n"
+    );
+  }
+  runner.yaml(&yaml);
+  runner.ok(&["up", "--wait"]);
+  runner.ok(&["down"]);
+  for i in 0..5 {
+    let path = runner.work.path.join(format!("t{i}.log"));
+    let log = std::fs::read_to_string(path).unwrap();
+    assert_eq!(log.lines().last(), Some("3000"), "t{i}");
+  }
+}
+
+/// A stop reaches a program however soon after its start it comes: the
+/// child may not lead its process group yet.
+#[tokio::test]
+async fn a_stop_right_after_a_start_is_not_lost() {
+  use lib::protocol::{CtlMsg, Request};
+
+  let runner = TestRunner::new("dsoon");
+  let mut yaml = "tasks:\n".to_string();
+  for i in 0..12 {
+    yaml += &format!("  t{i}: {{cmd: [sleep, '60']}}\n");
+  }
+  runner.yaml(&yaml);
+  runner.start_runner();
+  let (mut sender, mut receiver) = common::connect(&runner).await;
+  for (i, verb) in ["stop", "kill"].repeat(6).into_iter().enumerate() {
+    // One request, so that the two are carried out in this order.
+    let commands = serde_json::json!([
+      {"command": "start", "target": "**"},
+      {"command": verb, "target": "**"},
+    ]);
+    let request = Request {
+      id: i as u64 + 1,
+      method: "command".to_string(),
+      params: serde_json::json!({"command": "batch", "commands": commands}),
+    };
+    sender.send_ctl(CtlMsg::Request(request)).await.unwrap();
+    match receiver.recv_ctl().await.unwrap() {
+      CtlMsg::Response(response) => assert!(response.error.is_none()),
+      msg => panic!("expected a response, got {msg:?}"),
+    }
+    let stopped = Instant::now();
+    wait_until(verb, || {
+      let tasks: serde_json::Value =
+        serde_json::from_str(&runner.ok(&["ls", "--json"])).unwrap();
+      let tasks = tasks["tasks"].as_array().unwrap();
+      assert_eq!(tasks.len(), 12);
+      // Each was started, and has ended.
+      let ended = |task: &serde_json::Value| {
+        task["state"] == "idle" && task["last"]["run"] == i + 1
+      };
+      tasks.iter().all(ended)
+    });
+    assert!(stopped.elapsed().as_secs() < 5, "{verb} was lost");
+  }
+}
+
+/// A second quit waits for nothing, and leaves nothing behind either: not
+/// what a program that is gone already left running.
+#[tokio::test]
+async fn a_second_quit_kills_what_is_left() {
+  use lib::protocol::{CtlMsg, Request};
+
+  let runner = TestRunner::new("dtwo");
+  let script = "trap '' HUP TERM\n(while :; do sleep 1; done) &\n\
+    echo $! > left\ntrap - TERM\nexec sleep 100\n";
+  std::fs::write(runner.work.path.join("t.sh"), script).unwrap();
+  runner.yaml("tasks:\n  a: {cmd: [sh, t.sh], pty: false, autostart: true}\n");
+  runner.ok(&["up"]);
+  let left = || {
+    let pid = std::fs::read_to_string(runner.work.path.join("left"));
+    pid.ok().and_then(|pid| pid.trim().parse::<i32>().ok())
+  };
+  wait_until("the program", || left().is_some());
+  let left = left().unwrap();
+  let runs = || unsafe { libc::kill(left, 0) == 0 };
+  let _left = scopeguard::guard((), |()| {
+    if runs() {
+      unsafe { libc::kill(left, libc::SIGKILL) };
+    }
+  });
+
+  // The runner takes no new client once it quits.
+  let (mut sender, _receiver) = common::connect(&runner).await;
+  let mut quit = async |id| {
+    let request = Request {
+      id,
+      method: "command".to_string(),
+      params: serde_json::json!({"command": "quit"}),
+    };
+    sender.send_ctl(CtlMsg::Request(request)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+  };
+  quit(1).await;
+  assert!(runs(), "it ignores the stop");
+  quit(2).await;
+  wait_until("the rest to end", || !runs());
 }

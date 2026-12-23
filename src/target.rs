@@ -115,6 +115,13 @@ impl Target {
     }
   }
 
+  /// The task a definition's dep names, by its exact key.
+  pub fn dep(dep: &str) -> Result<TaskSelector, InvalidTarget> {
+    let target = dep.parse::<Target>()?;
+    target.key()?;
+    target.selector()
+  }
+
   /// The exact key for a target that names one task in one space.
   pub fn key(&self) -> Result<TaskKey, InvalidTarget> {
     let Target::Select {

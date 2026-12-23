@@ -74,7 +74,8 @@ without a shell (a string is split into one as in
 is a `.js` or `.mjs` file to run instead (|js|). `env` values of `null`
 unset a variable, each of `deps` is a task's exact path (`@space/path`
 in another space): a pattern or a tag is `bad_target`, and one that is
-not there is `no_match`. A taken path, or one above or under another
+not there is `no_match`; one that waits for a task at this path, itself or
+through its deps, is `invalid_params`. A taken path, or one above or under another
 task, is `path_taken`. The task takes the project's `defaults` for what
 the entry leaves out, except `autorestart`, which is then `never`.
 
@@ -92,8 +93,8 @@ before. It has the keys of an entry, none of them required:
 unsets it. The parts of `stop` and `log` also combine independently. A whole
 `null` clears every part, and for `env` every variable the base sets. With `was`, the update is refused (`changed`)
 when what is set on the task is no longer that. A task without a
-definition is `bad_target`. Deps the task did not have must be there, as
-for `add`.
+definition is `bad_target`. Deps the task did not have are checked as for
+`add`.
 
 `duplicate {target, name?, path?, changes?, start?}` copies each match, with
 its deps and tags, right after it, labeled `name` if given. With `path`

@@ -298,11 +298,14 @@ async fn run_locked(
 
   log::info!("Lock file created for directory: {}", working_dir.display());
 
-  let saved = Saved::read(runner)?;
+  let mut warnings = config.warnings.clone();
+  let (old_save, saved) = read_saved(runner, &mut warnings)?;
+  let old_save = Arc::new(Mutex::new(old_save));
   #[cfg(unix)]
   crate::process::unix_processes_waiter::UnixProcessesWaiter::init()?;
   let mut kernel = Kernel::new();
-  kernel.save_on_quit(save_on_quit(runner, project.clone()));
+  let save = save_on_quit(runner, project.clone());
+  kernel.save_on_quit(save_over(old_save.clone(), save));
   let pc = kernel.context();
   let socket_path = lock_guard.socket_path().to_path_buf();
   let quitting = kernel.quitting();
@@ -314,8 +317,7 @@ async fn run_locked(
   }
 
   let bootstrap = async {
-    let mut warnings = config.warnings.clone();
-    let (restored, base) = register_tasks(&config, &pc, saved).await?;
+    let (restored, base) = register_tasks(&config, &pc, &saved).await?;
     warnings.extend(restored);
     if let Some(base) = base {
       project.set_base(base);
@@ -328,6 +330,8 @@ async fn run_locked(
     }
     let socket = bind_server_socket(&socket_path).await?;
     lock_guard.publish(runner, &warnings)?;
+    // Only now: a start that fails leaves the save to the next one.
+    clear_old_save(&old_save);
     // Best effort, off the path to the first accept.
     let recent = runner.clone();
     tokio::task::spawn_blocking(move || crate::runner::recent::touch(&recent));
@@ -338,7 +342,8 @@ async fn run_locked(
   let server_socket = match bootstrap {
     Ok(socket) => socket,
     Err(err) => {
-      pc.send(KernelCommand::Quit);
+      // It never came up: what the next start goes by stays as it was.
+      pc.send(KernelCommand::QuitWithoutSave);
       let _ = kernel_handle.await;
       #[cfg(unix)]
       crate::process::unix_processes_waiter::UnixProcessesWaiter::uninit()?;
@@ -367,7 +372,12 @@ pub fn save_on_quit(runner: &RunnerSpec, project: Arc<Project>) -> SaveFn {
     let path = lockfile::saved_path(&runner).map_err(|err| err.to_string())?;
     let mut snapshot = snap::Snapshot::new(&runner, kernel, &project.base());
     for task in &mut snapshot.tasks {
-      task.process.instance = None;
+      let snap::ProcessTask {
+        sd_notify,
+        instance,
+        screen: _,
+      } = &mut task.process;
+      (*sd_notify, *instance) = (None, None);
     }
     if let Some(dir) = path.parent() {
       std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
@@ -379,63 +389,106 @@ pub fn save_on_quit(runner: &RunnerSpec, project: Arc<Project>) -> SaveFn {
   })
 }
 
-/// What the last quit saved for the next start, read from its file.
-struct Saved {
+/// The file the last quit saved into. It stays as it is until this runner
+/// is up, or saves.
+struct OldSave {
   path: PathBuf,
-  snapshot: anyhow::Result<snap::Snapshot>,
+  readable: bool,
 }
 
-impl Saved {
-  /// The file the last quit wrote for `runner`, if there is one.
-  fn read(runner: &RunnerSpec) -> anyhow::Result<Option<Saved>> {
-    let path = lockfile::saved_path(runner)?;
-    match std::fs::read(&path) {
-      Ok(bytes) => Ok(Some(Saved {
-        snapshot: snap::decode(&bytes),
-        path,
-      })),
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-      Err(err) => anyhow::bail!("reading {}: {err}", path.display()),
-    }
+impl OldSave {
+  /// Where one that can't be read goes: what was set here is in it, for
+  /// whoever can.
+  fn aside(&self) -> PathBuf {
+    self.path.with_extension("json.old")
+  }
+
+  fn set_aside(&self) -> Result<(), String> {
+    std::fs::rename(&self.path, self.aside())
+      .map_err(|err| format!("cannot move {}: {err}", self.path.display()))
+  }
+
+  fn remove(&self) -> Result<(), String> {
+    std::fs::remove_file(&self.path)
+      .map_err(|err| format!("cannot remove {}: {err}", self.path.display()))
   }
 }
 
+/// The old save, until it is gone. Locked while this runner writes its own
+/// to the same path, so that `clear_old_save` never removes that one.
+type OldSaveSlot = Arc<Mutex<Option<OldSave>>>;
+
+/// What the last quit wrote for `runner`, if it did. What can't be read is
+/// a warning rather than keep the runner from starting.
+fn read_saved(
+  runner: &RunnerSpec,
+  warnings: &mut Vec<String>,
+) -> anyhow::Result<(Option<OldSave>, Option<snap::Snapshot>)> {
+  let path = lockfile::saved_path(runner)?;
+  let bytes = match std::fs::read(&path) {
+    Ok(bytes) => bytes,
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+      return Ok((None, None));
+    }
+    Err(err) => anyhow::bail!("reading {}: {err}", path.display()),
+  };
+  let snapshot = snap::decode(&bytes);
+  let readable = snapshot.is_ok();
+  let old = OldSave { path, readable };
+  if let Err(err) = &snapshot {
+    warnings.push(format!(
+      "can't read the saved tasks, now in {}: {err:#}",
+      old.aside().display()
+    ));
+  }
+  Ok((Some(old), snapshot.ok()))
+}
+
+/// The runner is up: the next start is not to go by the old save.
+fn clear_old_save(slot: &OldSaveSlot) {
+  let mut slot = slot.lock().unwrap();
+  let cleared = match &*slot {
+    Some(old) if old.readable => old.remove(),
+    Some(old) => old.set_aside(),
+    None => Ok(()),
+  };
+  match cleared {
+    Ok(()) => *slot = None,
+    Err(err) => log::warn!("The old save stays: {err}"),
+  }
+}
+
+/// `save`, in place of the old save if that is still there: one that can't
+/// be read is set aside first, or nothing is saved.
+fn save_over(slot: OldSaveSlot, mut save: SaveFn) -> SaveFn {
+  Box::new(move |snapshot| {
+    let mut slot = slot.lock().unwrap();
+    if let Some(old) = &*slot
+      && !old.readable
+    {
+      old.set_aside()?;
+      *slot = None;
+    }
+    save(snapshot)?;
+    *slot = None;
+    Ok(())
+  })
+}
+
 /// The config tasks, or the tasks the last quit saved, as it saved them,
-/// with the config entries that load had. A saved file that cannot be
-/// read is put aside with a warning rather than keep the runner from
-/// starting.
+/// with the config entries that load had.
 async fn register_tasks(
   config: &Config,
   pc: &TaskContext,
-  saved: Option<Saved>,
+  saved: &Option<snap::Snapshot>,
 ) -> anyhow::Result<(Vec<String>, Option<crate::spec::Base>)> {
-  let Some(Saved { path, snapshot }) = saved else {
+  let Some(saved) = saved else {
     register_idle_config_tasks(config, pc).await?;
     return Ok((Vec::new(), None));
   };
-  let (warnings, base) = match snapshot {
-    Ok(snapshot) => {
-      log::info!("Restoring the saved tasks from {}", path.display());
-      let (warnings, base) =
-        register_saved_tasks(config, pc, &snapshot).await?;
-      (warnings, Some(base))
-    }
-    Err(err) => {
-      register_idle_config_tasks(config, pc).await?;
-      // What was set here is in it: kept for whoever can read it.
-      let old = path.with_extension("json.old");
-      std::fs::rename(&path, &old)
-        .map_err(|err| anyhow::anyhow!("moving {}: {err}", path.display()))?;
-      let warning = format!(
-        "can't read the saved tasks, now in {}: {err:#}",
-        old.display()
-      );
-      return Ok((vec![warning], None));
-    }
-  };
-  std::fs::remove_file(&path)
-    .map_err(|err| anyhow::anyhow!("removing {}: {err}", path.display()))?;
-  Ok((warnings, base))
+  log::info!("Restoring the saved tasks");
+  let (warnings, base) = register_saved_tasks(config, pc, saved).await?;
+  Ok((warnings, Some(base)))
 }
 
 pub fn init_logging(
@@ -1158,7 +1211,9 @@ async fn handle_rpc(
             | RegisterError::FolderAt(_),
           ) => codes::PATH_TAKEN,
           CommandError::Register(
-            RegisterError::ReservedSpace(_) | RegisterError::NoDefinition,
+            RegisterError::BadDep(_)
+            | RegisterError::ReservedSpace(_)
+            | RegisterError::NoDefinition,
           ) => codes::BAD_TARGET,
           CommandError::Register(RegisterError::Changed) => codes::CHANGED,
           CommandError::Register(RegisterError::IdTaken)
@@ -2229,5 +2284,53 @@ mod tests {
     pc.send(KernelCommand::Quit);
     let _ = timeout(Duration::from_secs(2), server).await;
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A quit before the runner is up takes the old save's place, or leaves
+  /// it: a save that fails loses neither.
+  #[test]
+  fn a_save_that_fails_keeps_the_old_one() {
+    let dir = crate::test_util::TempDir::new("old-save");
+    let path = dir.0.join("a.json");
+    let aside = dir.0.join("a.json.old");
+    let read = |path: &PathBuf| std::fs::read_to_string(path).ok();
+    let snapshot = || KernelSnapshot {
+      next_task_id: 1,
+      tasks: Vec::new(),
+      folders: Vec::new(),
+    };
+    let slot = |readable| {
+      std::fs::write(&path, "old").unwrap();
+      let path = path.clone();
+      Arc::new(Mutex::new(Some(OldSave { path, readable })))
+    };
+    let writes = || -> SaveFn {
+      let path = path.clone();
+      Box::new(move |_| {
+        std::fs::write(&path, "new").map_err(|err| err.to_string())
+      })
+    };
+
+    let old = slot(true);
+    let fails: SaveFn = Box::new(|_| Err("full".to_string()));
+    assert!(save_over(old.clone(), fails)(snapshot()).is_err());
+    assert_eq!(read(&path).as_deref(), Some("old"));
+    // Coming up after a save leaves that alone.
+    save_over(old.clone(), writes())(snapshot()).unwrap();
+    clear_old_save(&old);
+    assert_eq!(read(&path).as_deref(), Some("new"));
+
+    let old = slot(false);
+    save_over(old.clone(), writes())(snapshot()).unwrap();
+    clear_old_save(&old);
+    assert_eq!(read(&path).as_deref(), Some("new"));
+    assert_eq!(read(&aside).as_deref(), Some("old"));
+
+    // It can't be set aside: nothing is written over it.
+    std::fs::remove_file(&aside).unwrap();
+    std::fs::create_dir(&aside).unwrap();
+    let old = slot(false);
+    assert!(save_over(old, writes())(snapshot()).is_err());
+    assert_eq!(read(&path).as_deref(), Some("old"));
   }
 }

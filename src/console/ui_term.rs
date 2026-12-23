@@ -9,7 +9,8 @@ use crate::console::{
   theme::{BlockStyle, Theme},
   ui_tasks::progress_label,
 };
-use crate::kernel::{task_path::TaskPath, task_screen::COPY_BADGE};
+use crate::kernel::task_path::TaskPath;
+use crate::task::task_screen::COPY_BADGE;
 use crate::term::{
   Frame, Grid, Palette,
   cell::{CellText, TextKind},

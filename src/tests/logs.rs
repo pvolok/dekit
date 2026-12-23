@@ -140,3 +140,174 @@ fn follow_ends_with_an_error_when_the_runner_stops() {
   assert_eq!(out.status.code(), Some(1));
   assert!(stderr_of(&out).contains("(quit)"), "{}", stderr_of(&out));
 }
+
+/// A run logs to the file its own definition names, or to none: not to the
+/// one of the run before.
+#[test]
+fn a_log_taken_out_is_written_no_more() {
+  let runner = TestRunner::new("lgout");
+  let yaml = |log: &str| {
+    let cmd = "[sh, -c, 'echo hello; sleep 60']";
+    runner.yaml(&format!("tasks:\n  a:\n    cmd: {cmd}\n{log}"));
+  };
+  yaml("    log: {file: a.log}\n");
+  runner.start_runner();
+  runner.ok(&["start", "a"]);
+  let file = runner.work.path.join("a.log");
+  let logged = || std::fs::read_to_string(&file).unwrap_or_default();
+  wait_until("the log", || logged().contains("hello"));
+  yaml("");
+  runner.ok(&["reload", "--yes"]);
+  runner.ok(&["restart", "a"]);
+  wait_until("the second run", || {
+    logs(&runner, &["a"]).matches("hello").count() == 2
+  });
+  assert_eq!(logged().matches("hello").count(), 1);
+}
+
+/// Every start opens the log again: one removed or that could not be made
+/// is there from the next run on.
+#[test]
+fn a_restart_opens_the_log_again() {
+  let runner = TestRunner::new("lgre");
+  runner.yaml(
+    "tasks:\n  a:\n    cmd: [sh, -c, 'echo hello; sleep 60']\n    \
+     log: {file: logs/a.log, mode: truncate}\n",
+  );
+  // A file where the log's directory has to go.
+  let dir = runner.work.path.join("logs");
+  std::fs::write(&dir, "").unwrap();
+  runner.start_runner();
+  runner.ok(&["start", "a"]);
+  wait_until("the first run", || logs(&runner, &["a"]).contains("hello"));
+  std::fs::remove_file(&dir).unwrap();
+  let file = dir.join("a.log");
+  let hellos = |count: usize| {
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    text.matches("hello").count() == count
+  };
+  runner.ok(&["restart", "a"]);
+  wait_until("the log", || hellos(1));
+  // Runs of one runner follow one another in it.
+  runner.ok(&["restart", "a"]);
+  wait_until("the next run's", || hellos(2));
+  std::fs::remove_file(&file).unwrap();
+  runner.ok(&["restart", "a"]);
+  wait_until("the log made anew", || hellos(1));
+}
+
+/// A log that takes nothing holds up only what goes to it: a run that logs
+/// elsewhere is free of it.
+#[test]
+fn a_stuck_log_is_left_behind() {
+  let runner = TestRunner::new("lgst");
+  let fifo = runner.work.path.join("pipe");
+  let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+  assert!(made.unwrap().success());
+  let yaml = |log: &str| {
+    runner.yaml(&format!(
+      "tasks:\n  a: {{cmd: [seq, '200000'], type: job, log: {{file: {log}}}}}\n"
+    ));
+  };
+  yaml("pipe");
+  runner.start_runner();
+  runner.ok(&["start", "a"]);
+  wait_until("the first run", || !logs(&runner, &["a"]).is_empty());
+  yaml("real.log");
+  runner.ok(&["reload", "--yes"]);
+  // The program is gone soon, whatever its log does.
+  let killed = std::time::Instant::now();
+  runner.ok(&["kill", "--wait", "a"]);
+  assert!(killed.elapsed() < Duration::from_secs(6));
+  runner.ok(&["start", "a"]);
+  let file = runner.work.path.join("real.log");
+  wait_until("the log", || {
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    text.lines().last() == Some("200000")
+  });
+}
+
+/// A log that was stuck as a run ended is the same log for the next run:
+/// it goes on after the earlier ones, with `mode: truncate` too.
+#[test]
+fn a_log_that_was_stuck_keeps_the_earlier_runs() {
+  let runner = TestRunner::new("lgtr");
+  let dir = &runner.work.path;
+  let pipe = dir.join("pipe");
+  let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+  assert!(made.unwrap().success());
+  // The log is a link: to a pipe nobody reads, then to a file.
+  let link = dir.join("a.log");
+  std::os::unix::fs::symlink(&pipe, &link).unwrap();
+  runner.yaml(
+    "tasks:\n  a: {cmd: [seq, '200000'], type: job, \
+     log: {file: a.log, mode: truncate}}\n",
+  );
+  runner.start_runner();
+  runner.ok(&["start", "a"]);
+  wait_until("the first run", || !logs(&runner, &["a"]).is_empty());
+  runner.ok(&["kill", "--wait", "a"]);
+
+  let real = dir.join("real");
+  std::fs::write(&real, "earlier\n").unwrap();
+  std::fs::remove_file(&link).unwrap();
+  std::os::unix::fs::symlink(&real, &link).unwrap();
+  runner.ok(&["start", "a"]);
+  // Reads what the first run left in the pipe, so the log goes on.
+  let mut drain = std::process::Command::new("cat")
+    .arg(&pipe)
+    .stdout(std::process::Stdio::null())
+    .spawn()
+    .unwrap();
+  wait_until("the second run", || {
+    let text = std::fs::read_to_string(&real).unwrap_or_default();
+    text.lines().last() == Some("200000")
+  });
+  let _ = drain.kill();
+  let _ = drain.wait();
+  let text = std::fs::read_to_string(&real).unwrap();
+  assert!(text.starts_with("earlier\n"), "the log was truncated");
+}
+
+/// A program that waits for its stuck log gets to end by itself when it is
+/// told to stop.
+#[tokio::test]
+async fn a_stuck_log_does_not_hold_up_a_stop() {
+  let runner = TestRunner::new("lgsp");
+  let dir = &runner.work.path;
+  let made = std::process::Command::new("mkfifo")
+    .arg(dir.join("pipe"))
+    .status();
+  assert!(made.unwrap().success());
+  let line = "x".repeat(200);
+  let script = format!(
+    "end() {{ echo bye; touch ended; exit; }}\ntrap end TERM\n\
+     while :; do echo {line}; done\n"
+  );
+  std::fs::write(dir.join("t.sh"), script).unwrap();
+  runner.yaml("tasks:\n  a: {cmd: [sh, t.sh], log: {file: pipe}}\n");
+  runner.start_runner();
+  runner.ok(&["start", "a"]);
+  // Until it says no more: the log is full.
+  let count = || logs(&runner, &["-n", "1000000", "a"]).len();
+  let mut last = 0;
+  wait_until("the log to fill", || {
+    std::thread::sleep(Duration::from_millis(300));
+    let now = count();
+    std::mem::replace(&mut last, now) == now && now > 0
+  });
+  // Also while somebody types.
+  let (mut typing, _shown) = common::attach(&runner, "a").await;
+  let mut stop = runner.spawn(&["stop", "--wait", "a"]);
+  let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      tokio::time::sleep(Duration::from_millis(100)).await;
+      match stop.try_wait().unwrap() {
+        Some(status) => break status,
+        None => common::send_key(&mut typing, "<x>").await,
+      }
+    }
+  });
+  assert!(stopped.await.expect("it is not stopped").success());
+  assert!(dir.join("ended").exists());
+}

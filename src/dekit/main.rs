@@ -27,10 +27,7 @@ use crate::{
     wait_client::{cli_wait, timeout_ms},
   },
   js::js_vm::JsVm,
-  kernel::{
-    kernel::{KILL_WAIT, SAVE_TIMEOUT},
-    task::STOP_TIMEOUT,
-  },
+  kernel::{kernel::SAVE_TIMEOUT, orchestrator::KILL_WAIT, task::STOP_TIMEOUT},
   protocol::{
     ActResult, RpcRequest, RpcState, RpcWhy, ScreenResult, TaskListResult,
     WaitFor,

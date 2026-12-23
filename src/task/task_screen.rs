@@ -6,18 +6,15 @@ use std::{
   time::Duration,
 };
 
-use bytes::Bytes;
-use tokio::{
-  sync::mpsc::{Sender, UnboundedSender},
-  time::Instant,
-};
+use tokio::{sync::mpsc::UnboundedSender, time::Instant};
 
+use crate::kernel::kernel_message::TaskContext;
 use crate::{
-  kernel::{
+  kernel::task::TaskId,
+  task::{
     copy_mode::{CopyMove, CopyState, Pos},
-    task::TaskId,
+    logger::{LogSink, TaskLog},
   },
-  task::logger::LogMsg,
   term::{
     Color, Frame, Geometry, MouseProtocolMode, NotifyUrgency, Progress, Screen,
     ScreenHandle, Size, TermEvent, VtEvent, Winsize,
@@ -78,10 +75,9 @@ pub struct TaskScreen {
   /// An observer's sink closed since the last `settle`.
   lost_observers: bool,
   /// Raw output sinks (log files); they never affect the size.
-  loggers: Vec<(u64, Sender<LogMsg>)>,
-  next_logger_id: u64,
+  log: Option<TaskLog>,
   /// The program writes to pipes, not a terminal: nothing turns its `\n`
-  /// into `\r\n` on the way, so the screen does (loggers get the bytes as
+  /// into `\r\n` on the way, so the screen does (the log gets the bytes as
   /// written).
   pipe_output: bool,
   /// The last byte processed was `\r` (pipe output only).
@@ -191,7 +187,10 @@ pub enum ScreenNotify {
 }
 
 pub enum TaskScreenEffect {
-  Write(Vec<u8>),
+  /// What dekit answers the program for its user.
+  Reply(Vec<u8>),
+  /// What the user did, as the program reads it: mouse and focus reports.
+  Typed(Vec<u8>),
   Resize(Winsize),
   Key(Key),
   Paste(String),
@@ -226,8 +225,7 @@ impl TaskScreen {
       events_buf: Vec::new(),
       observers: Vec::new(),
       lost_observers: false,
-      loggers: Vec::new(),
-      next_logger_id: 0,
+      log: None,
       pipe_output: false,
       after_cr: false,
       copy: None,
@@ -371,11 +369,7 @@ impl TaskScreen {
     self.screen.take_log_lines(out);
   }
 
-  pub async fn process(
-    &mut self,
-    bytes: &[u8],
-    effects: &mut Vec<TaskScreenEffect>,
-  ) {
+  pub fn process(&mut self, bytes: &[u8], effects: &mut Vec<TaskScreenEffect>) {
     let prev_progress = self.screen.progress();
     if self.pipe_output {
       let shown = lf_to_crlf(bytes, &mut self.after_cr);
@@ -394,7 +388,7 @@ impl TaskScreen {
           self.broadcast(|| ScreenNotify::Bell);
           effects.push(TaskScreenEffect::Bell);
         }
-        VtEvent::Reply(bytes) => effects.push(TaskScreenEffect::Write(bytes)),
+        VtEvent::Reply(bytes) => effects.push(TaskScreenEffect::Reply(bytes)),
         // The program put text on the clipboard: the attached clients
         // own the user's clipboard.
         VtEvent::SetClipboard(text) => {
@@ -433,11 +427,8 @@ impl TaskScreen {
       self.render();
     }
 
-    if !self.loggers.is_empty() {
-      let bytes = Bytes::copy_from_slice(bytes);
-      for (_, sink) in &self.loggers {
-        let _ = sink.send(LogMsg::Bytes(bytes.clone())).await;
-      }
+    if let Some(log) = &self.log {
+      log.write(bytes);
     }
     self.settle(effects);
   }
@@ -513,7 +504,7 @@ impl TaskScreen {
           if self.screen.modes().focus_report {
             let mut seq = Vec::new();
             emit::focus(&mut seq, event == TermEvent::FocusGained);
-            effects.push(TaskScreenEffect::Write(seq));
+            effects.push(TaskScreenEffect::Typed(seq));
           }
         }
       },
@@ -649,7 +640,7 @@ impl TaskScreen {
       let mut seq = Vec::new();
       self.screen.encode_mouse(&mut seq, event);
       if !seq.is_empty() {
-        effects.push(TaskScreenEffect::Write(seq));
+        effects.push(TaskScreenEffect::Typed(seq));
       }
       return;
     }
@@ -861,25 +852,25 @@ impl TaskScreen {
     });
   }
 
-  /// Waits until every logger has written what it was sent.
-  pub async fn flush_loggers(&self) {
-    for (_, sink) in &self.loggers {
-      let (tx, rx) = tokio::sync::oneshot::channel();
-      if sink.send(LogMsg::Flush(tx)).await.is_ok() {
-        let _ = rx.await;
-      }
+  /// Where the output is logged, if anywhere.
+  pub fn log(&self) -> Option<&TaskLog> {
+    self.log.as_ref()
+  }
+
+  /// Leaves the rest of the run out of the log, which is stuck.
+  pub fn give_up_log(&mut self) {
+    if let Some(log) = &mut self.log {
+      log.give_up();
     }
   }
 
-  pub fn add_logger(&mut self, sink: Sender<LogMsg>) -> u64 {
-    let id = self.next_logger_id;
-    self.next_logger_id += 1;
-    self.loggers.push((id, sink));
-    id
-  }
-
-  pub fn remove_logger(&mut self, id: u64) {
-    self.loggers.retain(|(logger, _)| *logger != id);
+  /// Logs the output to `sink` from now on, or nowhere.
+  pub fn set_log(&mut self, ctx: &TaskContext, sink: Option<LogSink>) {
+    match (sink, &mut self.log) {
+      (Some(sink), Some(log)) if log.path() == sink.path => log.reopen(),
+      (Some(sink), _) => self.log = Some(TaskLog::open(ctx, sink)),
+      (None, _) => self.log = None,
+    }
   }
 
   fn apply_size(&mut self, effects: &mut Vec<TaskScreenEffect>) -> bool {
@@ -936,7 +927,7 @@ impl TaskScreen {
     self.screen.take_events(&mut self.events_buf);
     for event in std::mem::take(&mut self.events_buf) {
       if let VtEvent::Reply(bytes) = event {
-        effects.push(TaskScreenEffect::Write(bytes));
+        effects.push(TaskScreenEffect::Reply(bytes));
       }
     }
     if changed {
@@ -1090,11 +1081,11 @@ mod tests {
     assert!(resize_of(&effects).is_none());
   }
 
-  fn writes_of(effects: &[TaskScreenEffect]) -> Vec<u8> {
+  fn replies_of(effects: &[TaskScreenEffect]) -> Vec<u8> {
     effects
       .iter()
       .filter_map(|effect| match effect {
-        TaskScreenEffect::Write(bytes) => Some(bytes.as_slice()),
+        TaskScreenEffect::Reply(bytes) => Some(bytes.as_slice()),
         _ => None,
       })
       .flatten()
@@ -1133,7 +1124,7 @@ mod tests {
     let size = winsize_of(&effects).expect("the pty learns the pixel size");
     assert_eq!((size.x, size.y, size.x_px, size.y_px), (80, 24, 800, 480));
     // The child hears of the new cell size now, not with its next output.
-    assert_eq!(writes_of(&effects), b"\x1b[48;24;80;480;800t");
+    assert_eq!(replies_of(&effects), b"\x1b[48;24;80;480;800t");
     // The same geometry again changes nothing.
     let mut effects = Vec::new();
     screen.handle_cmd(
@@ -1181,7 +1172,7 @@ mod tests {
     for i in 0..60 {
       out.push_str(&format!("line{i}\r\n"));
     }
-    screen.process(out.as_bytes(), &mut effects).await;
+    screen.process(out.as_bytes(), &mut effects);
     (screen, observer, rx)
   }
 
@@ -1365,9 +1356,7 @@ mod tests {
   async fn output_held_by_a_synchronized_update_is_published_at_the_end() {
     let mut screen = screen_of(DEFAULT_SIZE, 0, 1);
     let (_observer, _rx, mut effects) = attach(&mut screen, cells(80, 24));
-    screen
-      .process(b"\x1b[?2026hfinal words", &mut effects)
-      .await;
+    screen.process(b"\x1b[?2026hfinal words", &mut effects);
     assert_eq!(screen.handle().load().row_text(0, 0, 11).trim_end(), "");
     assert!(screen.sync_deadline().is_some());
     // What the task does once the program's output ends.
@@ -1379,16 +1368,14 @@ mod tests {
   async fn a_panic_in_the_emulator_resets_the_screen_and_keeps_the_task() {
     let mut screen = screen_of(DEFAULT_SIZE, 100, 3);
     let (_observer, _rx, mut effects) = attach(&mut screen, cells(80, 24));
-    screen.process(b"hello", &mut effects).await;
+    screen.process(b"hello", &mut effects);
     // Swallowed by the hook, not by the task.
     let outcome =
       std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        futures::executor::block_on(
-          screen.process(b"\x1b_PANIC\x1b\\", &mut effects),
-        )
+        screen.process(b"\x1b_PANIC\x1b\\", &mut effects)
       }));
     assert!(outcome.is_ok(), "the panic must not escape the task screen");
-    screen.process(b"after", &mut effects).await;
+    screen.process(b"after", &mut effects);
     let frame = screen.handle().load();
     assert_eq!(frame.row_text(0, 0, 10).trim_end(), "after");
   }
@@ -1401,7 +1388,7 @@ mod tests {
     let data =
       base64::engine::general_purpose::STANDARD.encode([255, 0, 0, 0, 255, 0]);
     let put = format!("\x1b[2;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2;{data}\x1b\\");
-    screen.process(put.as_bytes(), &mut effects).await;
+    screen.process(put.as_bytes(), &mut effects);
     screen.handle_cmd(TaskScreenCmd::CopyEnter, &mut effects);
     let present = screen.copy.as_ref().unwrap().present_handle.load();
     assert_eq!(present.placements.len(), 1);
@@ -1490,7 +1477,7 @@ mod tests {
   async fn wheel_in_the_alternate_screen_sends_arrows() {
     let mut screen = screen_of(DEFAULT_SIZE, 0, 3);
     let (observer, _rx, mut effects) = attach(&mut screen, cells(80, 24));
-    screen.process(b"\x1b[?1049h", &mut effects).await;
+    screen.process(b"\x1b[?1049h", &mut effects);
     let mut effects = Vec::new();
     screen.handle_cmd(
       TaskScreenCmd::Input {
@@ -1508,7 +1495,7 @@ mod tests {
       .collect();
     assert_eq!(keys, vec![KeyCode::Up, KeyCode::Up, KeyCode::Up]);
     // Off, the wheel scrolls nothing in the alternate screen.
-    screen.process(b"\x1b[?1007l", &mut effects).await;
+    screen.process(b"\x1b[?1007l", &mut effects);
     let mut effects = Vec::new();
     screen.handle_cmd(
       TaskScreenCmd::Input {
@@ -1525,14 +1512,14 @@ mod tests {
     let mut screen = screen();
     let (_, mut rx, mut effects) = attach(&mut screen, cells(80, 24));
     let _ = take_notifies(&mut rx);
-    screen.process(b"\x1b[?2026hhidden", &mut effects).await;
+    screen.process(b"\x1b[?2026hhidden", &mut effects);
     assert!(take_notifies(&mut rx).is_empty());
     assert!(screen.sync_deadline().is_some());
-    screen.process(b" more\x1b[?2026l", &mut effects).await;
+    screen.process(b" more\x1b[?2026l", &mut effects);
     assert_eq!(take_notifies(&mut rx), ["render"]);
     assert!(screen.sync_deadline().is_none());
     // Left open, the timeout paints.
-    screen.process(b"\x1b[?2026hstuck", &mut effects).await;
+    screen.process(b"\x1b[?2026hstuck", &mut effects);
     screen.sync_timeout();
     assert_eq!(take_notifies(&mut rx), ["render"]);
   }
@@ -1542,9 +1529,9 @@ mod tests {
     let mut screen = screen();
     let (observer, mut rx, mut effects) = attach(&mut screen, cells(80, 24));
     let _ = take_notifies(&mut rx);
-    screen.process(b"\x1b]52;c;aGk=\x07", &mut effects).await;
+    screen.process(b"\x1b]52;c;aGk=\x07", &mut effects);
     assert!(take_notifies(&mut rx).contains(&"yank"));
-    screen.process(b"\x1b[?1004h", &mut effects).await;
+    screen.process(b"\x1b[?1004h", &mut effects);
     let mut effects = Vec::new();
     screen.handle_cmd(
       TaskScreenCmd::Input {
@@ -1554,7 +1541,19 @@ mod tests {
       &mut effects,
     );
     assert!(
-      matches!(&effects[..], [TaskScreenEffect::Write(seq)] if seq == b"\x1b[I")
+      matches!(&effects[..], [TaskScreenEffect::Typed(seq)] if seq == b"\x1b[I")
+    );
+    // The user's too, not an answer.
+    screen.process(b"\x1b[?1000h\x1b[?1006h", &mut Vec::new());
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+    let mut effects = Vec::new();
+    let event = TaskScreenCmd::Input {
+      observer,
+      event: click,
+    };
+    screen.handle_cmd(event, &mut effects);
+    assert!(
+      matches!(&effects[..], [TaskScreenEffect::Typed(seq)] if seq == b"\x1b[<0;1;1M")
     );
   }
 }

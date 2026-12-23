@@ -13,7 +13,11 @@ use tokio::sync::mpsc;
 
 use crate::error::ResultLogger;
 use crate::kernel::task::ExitInfo;
-use crate::process::{NativeProcess, process::Process};
+use crate::process::{
+  NativeProcess,
+  input::Input,
+  process::{Io, Process},
+};
 use crate::term::{
   Frame, Geometry, Screen, ScreenHandle, Size, key::Key, mouse::MouseEvent,
   screen::VtEvent, vt::emit,
@@ -61,7 +65,7 @@ impl Editor {
       screen: Screen::new(size, 0),
       handle: handle.clone(),
       on_render: Box::new(on_render),
-      out: Vec::new(),
+      input: Input::default(),
     };
     tokio::spawn(async move {
       let ended = session.run(rx, exited).await;
@@ -121,8 +125,7 @@ struct Session {
   screen: Screen,
   handle: ScreenHandle,
   on_render: Box<dyn Fn() + Send + Sync>,
-  /// What goes to the editor next, kept for its allocation.
-  out: Vec<u8>,
+  input: Input,
 }
 
 impl Session {
@@ -135,24 +138,27 @@ impl Session {
   ) -> Option<ExitInfo> {
     let mut buf = vec![0u8; 16 * 1024];
     let mut events = Vec::new();
+    let mut hung_up = false;
     loop {
       tokio::select! {
-        read = self.process.read(&mut buf) => match read {
-          Ok(n) if n > 0 => {
+        io = self.process.io(Some(&mut buf), self.input.next()), if !hung_up => match io {
+          Io::Read(Ok(n)) if n > 0 => {
             self.screen.process(&buf[..n]);
             self.screen.take_events(&mut events);
             for event in events.drain(..) {
               if let VtEvent::Reply(bytes) = event {
-                self.process.write_all(&bytes).await.log_ignore();
+                self.input.reply(&bytes);
               }
             }
             self.publish();
           }
-          // The terminal hung up: the editor is gone.
-          Ok(_) | Err(_) => break,
+          // It let go of the terminal: it is gone, or soon will be.
+          Io::Read(Ok(_) | Err(_)) => hung_up = true,
+          Io::Written(Ok(n)) => self.input.taken(n),
+          Io::Written(Err(_)) => self.input = Input::default(),
         },
         msg = ctl.recv() => match msg {
-          Some(msg) => self.input(msg).await,
+          Some(msg) => self.handle(msg),
           None => {
             self.close(exited).await;
             return None;
@@ -161,7 +167,6 @@ impl Session {
         exit = &mut exited => return Some(exit),
       }
     }
-    Some(exited.await)
   }
 
   /// Hangs the editor up, as closing a terminal does, so it can tidy
@@ -181,14 +186,14 @@ impl Session {
     }
   }
 
-  async fn input(&mut self, msg: Ctl) {
-    self.out.clear();
+  fn handle(&mut self, msg: Ctl) {
+    let mut out = Vec::new();
     match msg {
-      Ctl::Key(key) => self.screen.encode_key(&mut self.out, &key),
+      Ctl::Key(key) => self.screen.encode_key(&mut out, &key),
       Ctl::Paste(text) => {
-        emit::paste(&mut self.out, &text, self.screen.bracketed_paste());
+        emit::paste(&mut out, &text, self.screen.bracketed_paste());
       }
-      Ctl::Mouse(mouse) => self.screen.encode_mouse(&mut self.out, mouse),
+      Ctl::Mouse(mouse) => self.screen.encode_mouse(&mut out, mouse),
       Ctl::Resize(size) => {
         self.screen.set_size(size.height, size.width);
         let winsize = Geometry::cells(size.width, size.height).winsize();
@@ -196,9 +201,7 @@ impl Session {
         self.publish();
       }
     }
-    if !self.out.is_empty() {
-      self.process.write_all(&self.out).await.log_ignore();
-    }
+    self.input.typed(&out);
   }
 }
 
@@ -347,6 +350,23 @@ mod tests {
     let dir = value.parent().unwrap().to_path_buf();
     assert!(value.with_extension("txt.swp").exists());
     drop(editor);
+    until(|| !dir.exists()).await;
+
+    // One closed after it let go of its terminal is ended too. Only Linux
+    // tells of that: on macOS the terminal stays while the editor does.
+    let script = format!(
+      "exec sh -c 'echo \"$1\" > {}; exec sleep 30 <&- >&- 2>&-' sh",
+      note.display()
+    );
+    unsafe { std::env::set_var("VISUAL", script) };
+    let editor = Editor::open("secret", ".txt", size(), || (), |_| ()).unwrap();
+    until(|| std::fs::read_to_string(&note).is_ok_and(|n| !n.is_empty())).await;
+    let value = PathBuf::from(std::fs::read_to_string(&note).unwrap().trim());
+    let _ = std::fs::remove_file(&note);
+    // Long enough to see the terminal go.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(editor);
+    let dir = value.parent().unwrap();
     until(|| !dir.exists()).await;
   }
 }

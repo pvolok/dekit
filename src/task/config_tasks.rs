@@ -20,7 +20,7 @@ use crate::{
   spec::{
     Base, BaseEntry, Def, Source, TaskEntryYaml, TaskLayer, field::Field,
   },
-  task::process_task::{RunCx, process_task, process_task_resumed},
+  task::process_task::{Inherited, RunCx, process_task, process_task_resumed},
   upgrade::snapshot as snap,
 };
 
@@ -64,7 +64,7 @@ pub async fn register_saved_tasks(
   let mut tasks: HashMap<usize, TaskRegistration> = HashMap::new();
   for saved in &snapshot.tasks {
     let id = pc.alloc_id();
-    match saved_task_registration(config, id, saved, None) {
+    match saved_task_registration(config, id, saved, Inherited::default()) {
       Ok(registration) => {
         tasks.insert(saved.id, with_saved_pin(registration, saved));
       }
@@ -120,13 +120,13 @@ pub async fn register_saved_tasks(
   Ok((warnings, base))
 }
 
-/// A saved process task with its saved definition, around its screen
-/// and, when it is still this runner's, its child.
+/// A saved process task with its saved definition, around its screen and
+/// what this image `inherited` of it.
 pub fn saved_task_registration(
   config: &Config,
   task_id: TaskId,
   saved: &snap::Task,
-  instance: Option<snap::Instance>,
+  inherited: Inherited,
 ) -> anyhow::Result<TaskRegistration> {
   let here = TaskLayer::from_changes(&saved.changes, &project_dir(config))?;
   let base = TaskLayer::from_flat(&saved.base)?;
@@ -139,9 +139,8 @@ pub fn saved_task_registration(
     run
       .map(|run| TaskLayer::from_flat(run).and_then(Def::of))
       .transpose()?,
-    &saved.process.screen,
-    instance,
-    saved.process.sd_notify.clone(),
+    saved,
+    inherited,
   )?;
   registration.def.origin = saved.origin.clone();
   registration.def.pinned = saved.pinned;

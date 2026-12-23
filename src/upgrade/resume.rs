@@ -35,9 +35,7 @@ use crate::{
     socket::{ServerSocket, adopt_connection},
   },
   spec::Base,
-  task::{
-    config_tasks::saved_task_registration, process_task::resumed_instance,
-  },
+  task::{config_tasks::saved_task_registration, process_task::Inherited},
   term::{Geometry, Size},
   upgrade::{set_cloexec, snapshot as snap},
 };
@@ -320,7 +318,7 @@ fn prepare<'a>(
     let task_id = TaskId(task.id);
     // Refused whole: a task left out would leave its child behind.
     let registration =
-      saved_task_registration(config, task_id, task, resumed_instance(task))
+      saved_task_registration(config, task_id, task, Inherited::of(task))
         .with_context(|| {
           let name = task.path.clone().unwrap_or(task.id.to_string());
           format!("saved task {name}")

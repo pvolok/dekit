@@ -60,7 +60,10 @@ use windows::{
 use crate::{
   error::ResultLogger,
   kernel::task::TaskId,
-  process::{process::Process, process_spec::SessionToken},
+  process::{
+    process::{Io, Process},
+    process_spec::SessionToken,
+  },
   term::Winsize,
 };
 
@@ -710,17 +713,20 @@ impl Process for WinProcess {
     self.pid as u32
   }
 
-  async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    let count = self.reader.read(buf).await?;
-    Ok(count)
-  }
-
-  async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.writer.write(buf).await
-  }
-
-  async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-    self.writer.write_all(buf).await
+  async fn io(&mut self, output: Option<&mut [u8]>, input: &[u8]) -> Io {
+    let (reader, writer) = (&mut self.reader, &mut self.writer);
+    let read = async {
+      match output {
+        Some(buf) => reader.read(buf).await,
+        None => std::future::pending().await,
+      }
+    };
+    tokio::select! {
+      read = read => Io::Read(read),
+      written = writer.write(input), if !input.is_empty() => {
+        Io::Written(written)
+      }
+    }
   }
 
   fn send_signal(&mut self, sig: i32, group: bool) -> io::Result<()> {

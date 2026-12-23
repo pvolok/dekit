@@ -70,20 +70,16 @@ impl TrieNode {
       .or(self.folder)
   }
 
-  /// Walk the trie matching glob pattern components: the tasks, or with
-  /// `groups` every node, as the pattern's paths.
+  /// Walk the trie matching glob pattern components.
   fn glob_walk(
     &self,
     prefix: &str,
     pattern: &[&str],
-    groups: bool,
-    result: &mut Vec<(TaskPath, Option<TaskId>)>,
+    result: &mut Vec<(TaskPath, TaskId)>,
   ) {
     if pattern.is_empty() {
-      if (groups || self.task.is_some())
-        && let Ok(path) = TaskPath::new(prefix)
-      {
-        result.push((path, self.task));
+      if let (Some(task), Ok(path)) = (self.task, TaskPath::new(prefix)) {
+        result.push((path, task));
       }
       return;
     }
@@ -93,21 +89,21 @@ impl TrieNode {
 
     if pat == "**" {
       // Match zero components (skip **)
-      self.glob_walk(prefix, rest, groups, result);
+      self.glob_walk(prefix, rest, result);
       // Match one or more components
       for (component, child) in &self.children {
         // Continue with ** (match more) and with rest (done matching **)
-        child.glob_walk(&join(prefix, component), pattern, groups, result);
+        child.glob_walk(&join(prefix, component), pattern, result);
       }
     } else if pat == "*" {
       // Match exactly one component
       for (component, child) in &self.children {
-        child.glob_walk(&join(prefix, component), rest, groups, result);
+        child.glob_walk(&join(prefix, component), rest, result);
       }
     } else {
       // Literal match
       if let Some(child) = self.children.get(pat) {
-        child.glob_walk(&join(prefix, pat), rest, groups, result);
+        child.glob_walk(&join(prefix, pat), rest, result);
       }
     }
   }
@@ -116,7 +112,7 @@ impl TrieNode {
 /// Why a task cannot go at a path.
 #[derive(Debug, Eq, PartialEq)]
 pub enum PathConflict {
-  /// A task is at the path already.
+  /// A task or folder is at the path already.
   Taken(TaskId),
   /// A task is above or under the path. Tasks are always leaves.
   Nested(TaskPath),
@@ -131,8 +127,9 @@ pub struct Moved {
 }
 
 /// Task paths, the names under each path in list order: the order they
-/// were added. Tasks are leaves, and every non-task node has a task under
-/// it, but for the places `place` holds while a batch is registered.
+/// were added. Tasks are leaves, and every other node is a folder or has
+/// something under it, but for the places `place` holds while a batch is
+/// registered.
 pub struct PathTrie {
   root: TrieNode,
 }
@@ -144,15 +141,9 @@ impl PathTrie {
     }
   }
 
-  /// Refused, with no change, if a task is above `path`, or a task or
-  /// folder is at or under it. A new path is listed last among those
-  /// beside it, or right after `after` when that is one of them.
-  pub fn insert(
-    &mut self,
-    path: &TaskPath,
-    id: TaskId,
-    place: &Place,
-  ) -> Result<(), PathConflict> {
+  /// Whether a task can go at `path`: not if a task is above it, or a task
+  /// or folder is at or under it.
+  pub fn check_free(&self, path: &TaskPath) -> Result<(), PathConflict> {
     self.task_above(path)?;
     if let Some(node) = self.walk_to(path) {
       if let Some(existing) = node.id() {
@@ -162,6 +153,18 @@ impl PathTrie {
         return Err(PathConflict::Nested(below));
       }
     }
+    Ok(())
+  }
+
+  /// Refused, with no change, if `path` is not free. A new path is listed
+  /// at `place` among those beside it: last, unless that says otherwise.
+  pub fn insert(
+    &mut self,
+    path: &TaskPath,
+    id: TaskId,
+    place: &Place,
+  ) -> Result<(), PathConflict> {
+    self.check_free(path)?;
     self.make(path, place).task = Some(id);
     Ok(())
   }
@@ -214,10 +217,14 @@ impl PathTrie {
           let place = match place {
             _ if components.peek().is_some() => last,
             Place::First => 0,
-            Place::After(after) if after.parent() == path.parent() => node
-              .children
-              .get_index_of(after.name())
-              .map_or(last, |index| index + 1),
+            Place::After(after)
+              if after != path && after.parent() == path.parent() =>
+            {
+              node
+                .children
+                .get_index_of(after.name())
+                .map_or(last, |index| index + 1)
+            }
             Place::Keep | Place::Last | Place::After(_) => last,
           };
           node.children.move_index(last, place);
@@ -463,32 +470,10 @@ impl PathTrie {
   /// Find all tasks whose paths match a glob pattern, sorted by path.
   /// Supports `*` (single component) and `**` (recursive).
   pub fn glob(&self, pattern: &str) -> Vec<(TaskPath, TaskId)> {
-    self
-      .glob_walk(pattern, false)
-      .into_iter()
-      .filter_map(|(path, id)| Some((path, id?)))
-      .collect()
-  }
-
-  /// Every task, folder, and group whose path matches a glob pattern,
-  /// sorted by path.
-  pub fn glob_nodes(&self, pattern: &str) -> Vec<TaskPath> {
-    self
-      .glob_walk(pattern, true)
-      .into_iter()
-      .map(|(path, _)| path)
-      .collect()
-  }
-
-  fn glob_walk(
-    &self,
-    pattern: &str,
-    groups: bool,
-  ) -> Vec<(TaskPath, Option<TaskId>)> {
     let parts: Vec<&str> =
       pattern.split('/').filter(|c| !c.is_empty()).collect();
     let mut result = Vec::new();
-    self.root.glob_walk("", &parts, groups, &mut result);
+    self.root.glob_walk("", &parts, &mut result);
     // A path can match through several `**` derivations.
     result.sort();
     result.dedup();
@@ -523,6 +508,17 @@ mod tests {
       .iter()
       .filter(|(path, _)| trie.resolve(path).is_some());
     tasks.map(|(path, _)| path.to_string()).collect()
+  }
+
+  /// A new path can't be put after itself: it goes last.
+  #[test]
+  fn a_place_after_itself_is_last() {
+    let mut trie = PathTrie::new();
+    trie.insert(&p("db"), TaskId(1), &Place::Last).unwrap();
+    trie.insert(&p("web"), TaskId(2), &after("web")).unwrap();
+    trie.insert_folder(&p("g"), TaskId(3), &after("g")).unwrap();
+    trie.insert(&p("g/x"), TaskId(4), &after("g/x")).unwrap();
+    assert_eq!(listed_paths(&trie), ["db", "web", "g/x"]);
   }
 
   #[test]
@@ -1010,28 +1006,6 @@ mod tests {
     trie.move_node(&p("w/v"), &p("v"), &Place::Last).unwrap();
     assert_eq!(trie.folder(&p("w")), Some(TaskId(4)));
     assert_eq!(nodes(&trie), [3, 1, 2, 4, 5]);
-  }
-
-  /// `glob_nodes` matches groups and folders as well as tasks.
-  #[test]
-  fn globs_match_groups_too() {
-    let mut trie = PathTrie::new();
-    trie
-      .insert(&p("apps/web"), TaskId(1), &Place::Last)
-      .unwrap();
-    trie
-      .insert(&p("apps/api/x"), TaskId(2), &Place::Last)
-      .unwrap();
-    trie
-      .insert_folder(&p("tools"), TaskId(3), &Place::Last)
-      .unwrap();
-    assert_eq!(trie.glob_nodes("apps"), [p("apps")]);
-    assert_eq!(trie.glob_nodes("*"), [p("apps"), p("tools")]);
-    assert!(trie.glob("*").is_empty());
-    assert_eq!(
-      trie.glob_nodes("apps/**"),
-      [p("apps"), p("apps/api"), p("apps/api/x"), p("apps/web")]
-    );
   }
 
   #[test]

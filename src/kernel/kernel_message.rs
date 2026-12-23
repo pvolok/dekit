@@ -6,13 +6,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::task::TaskTracker;
 
 pub use crate::term::ScreenHandle;
 
 use super::logs::LogStore;
-use super::sub_trie::SubMode;
 use super::task::{
-  ExitInfo, RunEnd, StateReason, Task, TaskCmd, TaskDef, TaskId, TaskKind,
+  RunEnd, StateReason, Task, TaskCmd, TaskDef, TaskId, TaskKind, TaskReport,
   TaskState,
 };
 use super::task_key::{TaskKey, TaskSpaceId};
@@ -35,6 +35,18 @@ pub struct TaskRegistration {
 pub enum Registration {
   Task(Box<TaskRegistration>),
   Folder(FolderDef),
+}
+
+impl Registration {
+  /// Where it is to be listed.
+  pub fn listed(&self) -> (&TaskSpaceId, Option<&TaskPath>, &Place) {
+    match self {
+      Registration::Task(task) => {
+        (&task.def.space, task.def.path.as_ref(), &task.def.place)
+      }
+      Registration::Folder(def) => (&def.space, Some(&def.path), &def.place),
+    }
+  }
 }
 
 impl From<TaskRegistration> for Registration {
@@ -93,16 +105,11 @@ impl TaskRegistration {
       factory: Box::new(|ctx| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let fut = f(ctx.clone(), rx);
-        tokio::spawn(async move {
+        ctx.clone().spawn(async move {
           // A panic ends only this task (the hook logs it); the kernel
           // must not wait for it as if it were still active.
-          if std::panic::AssertUnwindSafe(fut)
-            .catch_unwind()
-            .await
-            .is_err()
-          {
-            ctx.send(KernelCommand::TaskStopped(ExitInfo::error()));
-          }
+          let _ = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
+          ctx.send(KernelCommand::HandlerGone);
         });
         Box::new(ChannelTask::new(tx))
       }),
@@ -131,17 +138,18 @@ pub enum KernelCommand {
     reply: tokio::sync::oneshot::Sender<std::time::Duration>,
   },
 
-  /// Registration is atomic: deps are resolved, the path claimed, and the
-  /// task inserted in one dispatch, or nothing happens.
+  /// Registration is atomic: the path is claimed and the task inserted in
+  /// one dispatch, or nothing happens. Refused too when a dep its
+  /// definition says matches no task.
   RegisterTask(
     Box<TaskRegistration>,
     tokio::sync::oneshot::Sender<Result<(), RegisterError>>,
   ),
 
-  /// Registers each task as `RegisterTask` does, and each folder, all in
-  /// one dispatch. They are listed in the order given, whatever order
-  /// their dependencies make the kernel register them in. Answers with
-  /// one result for each, in that order.
+  /// Registers each task, whether what it waits for is there or not, and
+  /// each folder, all in one dispatch. They are listed in the order given, though the
+  /// folders are registered first. Answers with one result for each, in
+  /// that order.
   RegisterTasks(
     Vec<Registration>,
     tokio::sync::oneshot::Sender<Vec<Result<(), RegisterError>>>,
@@ -152,7 +160,6 @@ pub enum KernelCommand {
   /// The ack is answered in that dispatch with the matched-task count;
   /// for `up`, the size of its set.
   Act(Verb, TaskSelector, Ack),
-  Unpin(TaskSelector, Ack),
   /// Total: removes matching tasks in any state, killing running ones.
   /// A glob that matches a group or folder, or a folder's id, removes it
   /// with every task and folder under it. The ack counts both.
@@ -197,11 +204,10 @@ pub enum KernelCommand {
 
   Query(KernelQuery),
 
-  /// What changes in the list at `key`, with `mode`, comes on the
-  /// channel, under the id it was given, each with the task as it is in
-  /// that step. The tasks there already come first,
-  /// then `Heard::Caught`. Dropping the receiver ends it.
-  Listen(TaskId, TaskKey, SubMode, UnboundedSender<Heard>),
+  /// What changes in the list at or under the key comes on the channel,
+  /// each with the task as it is in that step. The tasks there already
+  /// come first, then `Heard::Caught`. Dropping the receiver ends it.
+  Listen(TaskKey, UnboundedSender<Heard>),
   /// Sends the tasks the selectors match at once, and again whenever
   /// that changes: a task joins or leaves, is renamed, or becomes active
   /// or idle. Dropping the receiver ends it.
@@ -210,10 +216,11 @@ pub enum KernelCommand {
   /// reporting on the request's channel; dropping the receiver ends it.
   Wait(Box<WaitRequest>),
 
-  // Task reporting
-  TaskStarted,
-  TaskReady,
-  TaskStopped(ExitInfo),
+  /// What the sending task reports of the run with this number. One the
+  /// kernel gave up on may end yet, and is not the run there is now.
+  Report(u64, TaskReport),
+  /// What drove the sending task is gone, and what it ran with it.
+  HandlerGone,
   TaskBell,
   TaskNotify {
     title: String,
@@ -322,17 +329,24 @@ pub struct WaitRequest {
 /// What a `Listen` hears.
 #[derive(Clone, Debug)]
 pub enum Heard {
-  /// What a subscriber is told of a task or folder, with the task as it
-  /// is once it happened (none for a folder or one removed) and what is
-  /// listed right before it then.
+  /// What happened to a task or folder. For one that is new, moved, or
+  /// changed, with how it is once that happened, and what is listed right
+  /// before it then.
   Notify {
     from: TaskId,
     notify: super::task::TaskNotify,
-    now: Option<Box<TaskDescription>>,
+    now: Option<Now>,
     after: Option<TaskId>,
   },
   /// The tasks and folders there when the listen began have been told.
   Caught,
+}
+
+/// A task or folder as it is now.
+#[derive(Clone, Debug)]
+pub enum Now {
+  Task(Box<TaskDescription>),
+  Folder(Box<FolderInfo>),
 }
 
 /// A task of a watched set (`WatchSet`).
@@ -498,6 +512,13 @@ impl SpaceSelector {
   pub fn default_space() -> Self {
     SpaceSelector::One(TaskSpaceId::default_space())
   }
+
+  pub fn selects(&self, space: &TaskSpaceId) -> bool {
+    match self {
+      SpaceSelector::One(one) => one == space,
+      SpaceSelector::Any => true,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -544,6 +565,8 @@ pub enum RegisterError {
   PathTaken(TaskKey),
   /// A task is above the path, or under it: the path, then the other task.
   PathNested(TaskKey, TaskKey),
+  /// A dep that is not a task's exact path, and why.
+  BadDep(String),
   /// A dep selector matched no task.
   MissingDep(TaskSelector),
   /// The dep needs the task, directly or through others.
@@ -591,7 +614,9 @@ impl fmt::Display for RegisterError {
       RegisterError::NoDefinition => {
         f.write_str("the task is not one made from a definition")
       }
-      RegisterError::Invalid(why) => f.write_str(why),
+      RegisterError::BadDep(why) | RegisterError::Invalid(why) => {
+        f.write_str(why)
+      }
       RegisterError::FolderAt(key) => write!(f, "'{}' is a folder", key),
     }
   }
@@ -711,6 +736,7 @@ pub struct DepExplain {
 pub struct TaskContext {
   next_task_id: Arc<AtomicUsize>,
   logs: Arc<LogStore>,
+  spawned: TaskTracker,
   sender: UnboundedSender<KernelMessage>,
   pub task_id: TaskId,
 }
@@ -719,15 +745,23 @@ impl TaskContext {
   pub fn new(
     next_task_id: Arc<AtomicUsize>,
     logs: Arc<LogStore>,
+    spawned: TaskTracker,
     task_id: TaskId,
     sender: UnboundedSender<KernelMessage>,
   ) -> Self {
     Self {
       next_task_id,
       logs,
+      spawned,
       sender,
       task_id,
     }
+  }
+
+  /// Runs what is a part of a task: the kernel has it end before it ends
+  /// itself.
+  pub fn spawn(&self, part: impl Future<Output = ()> + Send + 'static) {
+    self.spawned.spawn(part);
   }
 
   /// The runner's log store.
@@ -750,6 +784,11 @@ impl TaskContext {
         self.task_id.0,
       );
     }
+  }
+
+  /// What the task reports of the run with this number (`Run`).
+  pub fn report(&self, run: u64, report: TaskReport) {
+    self.send(KernelCommand::Report(run, report));
   }
 
   pub fn send_msg<T: Any + Send + 'static>(&self, to: TaskId, msg: T) {
@@ -841,14 +880,14 @@ impl TaskContext {
     rx
   }
 
-  /// Hears what changes in the list at `key` (`KernelCommand::Listen`).
+  /// Hears what changes in the list at or under `key`
+  /// (`KernelCommand::Listen`).
   pub fn listen(
     &self,
     key: TaskKey,
-    mode: SubMode,
   ) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    self.send(KernelCommand::Listen(self.alloc_id(), key, mode, tx));
+    self.send(KernelCommand::Listen(key, tx));
     rx
   }
 
@@ -894,36 +933,5 @@ impl TaskContext {
     space: TaskSpaceId,
   ) -> impl std::future::Future<Output = Vec<FolderInfo>> + Send + 'static {
     self.ask(|reply| KernelQuery::Folders(space, reply))
-  }
-
-  pub fn get_task_sender(&self, target_id: TaskId) -> TaskSender {
-    TaskSender {
-      task_id: target_id,
-      from_id: self.task_id,
-      sender: self.sender.clone(),
-    }
-  }
-}
-
-#[derive(Clone)]
-pub struct TaskSender {
-  pub task_id: TaskId,
-  pub from_id: TaskId,
-  sender: UnboundedSender<KernelMessage>,
-}
-
-impl TaskSender {
-  pub fn send<T: Any + Send + 'static>(&self, msg: T) {
-    let r = self.sender.send(KernelMessage {
-      from: self.from_id,
-      command: KernelCommand::TaskMsg(self.task_id, Box::new(msg)),
-    });
-    if let Err(_err) = r {
-      log::debug!(
-        "TaskSender.send() to closed channel. from_id:{} task_id:{}",
-        self.from_id.0,
-        self.task_id.0
-      );
-    }
   }
 }

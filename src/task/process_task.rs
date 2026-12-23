@@ -4,6 +4,7 @@ use std::future::{Future, pending};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -13,14 +14,15 @@ use crate::kernel::kernel_message::{
   KernelCommand, TaskContext, TaskRegistration,
 };
 use crate::kernel::logs::RecordKind;
-use crate::kernel::task::{ExitInfo, NextRun, Run, TaskCmd, TaskDef, TaskId};
+use crate::kernel::phase::RunPolicy;
+use crate::kernel::task::{
+  ExitInfo, Run, TaskCmd, TaskDef, TaskId, TaskReport,
+};
 use crate::kernel::task_key::TaskKey;
 use crate::kernel::task_path::TaskPath;
-use crate::kernel::task_screen::{
-  DEFAULT_SIZE, TaskScreen, TaskScreenCmd, TaskScreenEffect,
-};
 use crate::process::NativeProcess;
-use crate::process::process::Process as _;
+use crate::process::input::Input;
+use crate::process::process::{Io, Process as _};
 use crate::process::process_spec::ProcessSpec;
 use crate::runner::RunnerSpec;
 #[cfg(unix)]
@@ -28,12 +30,15 @@ use crate::runner::datagram::DatagramSocket;
 use crate::spec::{Def, TaskLayer, TaskSpec};
 #[cfg(unix)]
 use crate::task::logger::LogSink;
-use crate::task::logger::{LogSpec, spawn_logger};
+use crate::task::logger::{LogSpec, TaskLog};
 #[cfg(windows)]
 use crate::task::ready::command;
 #[cfg(unix)]
 use crate::task::ready::wait_sd_notify;
 use crate::task::ready::{ReadyCheck, ReadyConfig, wait_ready};
+use crate::task::task_screen::{
+  DEFAULT_SIZE, TaskScreen, TaskScreenCmd, TaskScreenEffect,
+};
 use crate::term::key::Key;
 use crate::term::vt::emit;
 use crate::term::{Screen, ScreenHandle, Winsize};
@@ -159,6 +164,8 @@ impl RunCx {
 /// starts, and kept until the next start.
 #[derive(Clone)]
 pub struct ProcessRun {
+  /// The kernel's number for it, which its reports are made under.
+  pub number: u64,
   pub spec: ProcessSpec,
   pub stop: StopSignal,
   pub log: Option<LogSpec>,
@@ -170,8 +177,9 @@ pub struct ProcessRun {
 
 impl ProcessRun {
   /// A run of `spec`, for the task at `path`, which names its log.
-  fn of(cx: &RunCx, spec: &TaskSpec, path: &str) -> ProcessRun {
+  fn of(cx: &RunCx, number: u64, spec: &TaskSpec, path: &str) -> ProcessRun {
     ProcessRun {
+      number,
       spec: crate::config::task::process_spec(spec, cx.runner.as_ref()),
       stop: spec.stop.clone(),
       log: spec.log.clone().map(|log| LogSpec {
@@ -197,57 +205,69 @@ pub fn process_task(
   cx.check(def.flat())?;
   let screen = Screen::new(DEFAULT_SIZE, def.spec().scrollback_len);
   Ok(registration(
-    cx, task_id, key, def, None, screen, None, None,
+    cx,
+    task_id,
+    key,
+    def,
+    None,
+    0,
+    screen,
+    Inherited::default(),
   ))
 }
 
-/// A process task around a saved screen, its sd_notify socket if it has one,
-/// and, if the child is still this runner's, its inherited PTY.
+/// A process task around its saved screen and what this image `inherited`.
 /// `run` is what the run under way started from, when the task was
 /// redefined since.
-#[allow(clippy::too_many_arguments)]
 pub fn process_task_resumed(
   cx: &Arc<RunCx>,
   task_id: TaskId,
   key: Option<TaskKey>,
   def: Def,
   run: Option<Def>,
-  screen: &snap::Screen,
-  instance: Option<snap::Instance>,
-  sd_notify: Option<snap::SdNotifySocket>,
+  saved: &snap::Task,
+  inherited: Inherited,
 ) -> anyhow::Result<TaskRegistration> {
   cx.check(def.flat())?;
   if let Some(run) = &run {
     cx.check(run.flat())?;
   }
-  let screen = Screen::from_snapshot(screen)?;
+  let screen = Screen::from_snapshot(&saved.process.screen)?;
   Ok(registration(
-    cx, task_id, key, def, run, screen, instance, sd_notify,
+    cx, task_id, key, def, run, saved.runs, screen, inherited,
   ))
 }
 
-/// The saved child as its task resumes it. The kernel waits for a ready
-/// report only in a restored `Running` state; in any other it keeps what
-/// it has (a `Ready` task stays ready when the new config adds a check),
-/// so no check runs.
-#[cfg(unix)]
-pub fn resumed_instance(saved: &snap::Task) -> Option<snap::Instance> {
-  let mut instance = saved.process.instance.clone()?;
-  match saved.state {
-    snap::TaskState::Running {} => (),
-    snap::TaskState::Idle {}
-    | snap::TaskState::Starting {}
-    | snap::TaskState::Ready {}
-    | snap::TaskState::Stopping {}
-    | snap::TaskState::Backoff(_)
-    | snap::TaskState::Done(_)
-    | snap::TaskState::Exited(_) => instance.ready_sent = true,
+/// What of a saved task only an exec hands on to the next image: its child
+/// and the descriptors.
+#[derive(Default)]
+#[cfg_attr(windows, allow(dead_code))]
+pub struct Inherited {
+  instance: Option<snap::Instance>,
+  sd_notify: Option<snap::SdNotifySocket>,
+}
+
+impl Inherited {
+  /// The kernel waits for a ready report only in a restored `Running`
+  /// state; in any other it keeps what it has (a `Ready` task stays ready
+  /// when the new config adds a check), so no check runs.
+  #[cfg(unix)]
+  pub fn of(saved: &snap::Task) -> Inherited {
+    let mut instance = saved.process.instance.clone();
+    if let Some(instance) = &mut instance
+      && !matches!(saved.state, snap::TaskState::Running {})
+    {
+      instance.ready_sent = true;
+    }
+    Inherited {
+      instance,
+      sd_notify: saved.process.sd_notify.clone(),
+    }
   }
-  Some(instance)
 }
 
 /// `def` is the task's definition; `run`, what the run under way
-/// started from when that is older.
+/// started from when that is older; `number`, that run's or the last's.
 #[allow(clippy::too_many_arguments)]
 fn registration(
   cx: &Arc<RunCx>,
@@ -255,9 +275,9 @@ fn registration(
   key: Option<TaskKey>,
   def: Def,
   run: Option<Def>,
+  number: u64,
   screen: Screen,
-  instance: Option<snap::Instance>,
-  sd_notify: Option<snap::SdNotifySocket>,
+  inherited: Inherited,
 ) -> TaskRegistration {
   let handle = ScreenHandle::new(screen.frame());
   let task_handle = handle.clone();
@@ -268,21 +288,20 @@ fn registration(
   let spec = def.spec().clone();
   // The kernel's run fields are the run's; the next run is the task's.
   let (run, next) = match run {
-    Some(run) => (run, Some(Box::new(NextRun::of(def)))),
+    Some(run) => (run, Some(def)),
     None => (def, None),
   };
   let name = path.as_ref().map_or("", TaskPath::as_str);
-  let process_run = ProcessRun::of(cx, run.spec(), name);
-  let run = NextRun::of(run);
+  let process_run = ProcessRun::of(cx, number, run.spec(), name);
+  let policy = RunPolicy::of(&run);
   let copier = cx.clone();
   TaskRegistration::async_task(
     task_id,
     TaskDef {
-      kind: run.kind,
-      ready: run.ready,
+      kind: policy.kind,
+      ready: policy.ready,
       restart: spec.autorestart,
-      stop_timeout: run.stop_timeout,
-      deps: Vec::new(),
+      stop_timeout: policy.stop_timeout,
       space,
       path,
       label: spec.label.clone(),
@@ -291,7 +310,7 @@ fn registration(
       tags: spec.all_tags(),
       pinned: false,
       saved_pin: false,
-      def: run.def,
+      def: Some(run),
       origin: Default::default(),
       next,
       make_copy: Some(Arc::new(move |task_id, key, def| {
@@ -308,8 +327,7 @@ fn registration(
           task_handle,
           cx,
           process_run,
-          instance,
-          sd_notify,
+          inherited,
         )
         .await;
       }
@@ -328,8 +346,7 @@ struct Instance {
   ready_sent: bool,
   /// A stop was sent: no ready check runs.
   stop_sent: bool,
-  /// The log path is resolved per spawn (it may contain the pid).
-  current_log: Option<(std::path::PathBuf, u64)>,
+  input: Input,
 }
 
 impl Instance {
@@ -460,10 +477,10 @@ fn snapshot(
     stdout_eof: instance.stdout_eof,
     ready_sent: instance.ready_sent,
     stop_sent: instance.stop_sent,
-    log_path: instance
-      .current_log
-      .as_ref()
-      .map(|(path, _)| path.to_string_lossy().into_owned()),
+    input: snap::to_base64(&instance.input.to_vec()),
+    log_path: task_screen
+      .log()
+      .map(|log| log.path().to_string_lossy().into_owned()),
   });
   #[cfg(not(unix))]
   let instance = {
@@ -487,8 +504,7 @@ async fn process_main(
   // The run under way, or the last one: what the task stops, checks and
   // logs by.
   mut config: ProcessRun,
-  saved: Option<snap::Instance>,
-  saved_sd_notify: Option<snap::SdNotifySocket>,
+  inherited: Inherited,
 ) {
   let mut task_screen =
     TaskScreen::new(ctx.task_id, screen, handle, config.mouse_scroll_speed);
@@ -499,23 +515,11 @@ async fn process_main(
   // went away): one that ignores SIGHUP survives the PTY's hangup. Like
   // every hard kill, this takes the whole tree; `group` is the stop's.
   let mut process =
-    scopeguard::guard(None, move |process: Option<NativeProcess>| {
-      #[cfg(unix)]
-      if let Some(p) = process {
-        crate::process::unix_processes_waiter::UnixProcessesWaiter::kill(
-          p.pid,
-          libc::SIGKILL,
-          true,
-        );
-      }
-      #[cfg(windows)]
-      if let Some(mut p) = process {
-        p.send_signal(9, true).log_ignore();
-      }
-    });
+    scopeguard::guard(None, |process| process.map_or((), abandon));
   let mut instance = Instance::default();
   let mut read_buf = [0u8; 8 * 1024];
-  let mut key_buf: Vec<u8> = Vec::new();
+  // Until when a run that is ending waits for a log without room.
+  let mut room_by: Option<tokio::time::Instant> = None;
   // Frozen for an upgrade: no reads until thawed.
   let mut frozen = false;
   // The ready check that polls, while the task is starting.
@@ -524,7 +528,7 @@ async fn process_main(
   // with the check, kept for the task's life, inherited across an upgrade.
   #[cfg(unix)]
   let mut sd_notify: Option<DatagramSocket> =
-    saved_sd_notify.and_then(|saved| {
+    inherited.sd_notify.and_then(|saved| {
       DatagramSocket::adopt(saved.fd, PathBuf::from(&saved.path))
         .map_err(|err| {
           log::error!("Failed to adopt sd_notify socket {}: {err}", saved.path)
@@ -532,13 +536,10 @@ async fn process_main(
         .ok()
     });
   #[cfg(not(unix))]
-  let mut sd_notify: Option<DatagramSocket> = {
-    let _ = saved_sd_notify;
-    None
-  };
+  let mut sd_notify: Option<DatagramSocket> = None;
 
   #[cfg(unix)]
-  if let Some(saved) = saved {
+  if let Some(saved) = inherited.instance {
     match adopt_native(&saved, config.spec.pty) {
       Ok((adopted, receiver)) => {
         *process = Some(adopted);
@@ -548,52 +549,78 @@ async fn process_main(
         instance.stdout_eof = saved.stdout_eof;
         instance.ready_sent = saved.ready_sent;
         instance.stop_sent = saved.stop_sent;
+        match snap::from_base64(&saved.input) {
+          Ok(input) => instance.input.typed(&input),
+          Err(err) => log::error!("Lost what was typed: {err:#}"),
+        }
         let screen = task_screen.screen_mut();
         instance.look_for_ready(&config.ready, screen);
         if instance.log_ready(screen) {
-          ctx.send(KernelCommand::TaskReady);
+          ctx.report(config.number, TaskReport::Ready);
         }
         probe = start_probe(&config, &instance, sd_notify.as_ref());
-        if let Some(path) = saved.log_path {
-          let path = std::path::PathBuf::from(path);
-          let id = task_screen.add_logger(spawn_logger(LogSink {
-            path: path.clone(),
-            append: true,
-          }));
-          instance.current_log = Some((path, id));
-        }
+        let log = saved.log_path.map(|path| LogSink {
+          path: path.into(),
+          append: true,
+        });
+        task_screen.set_log(&ctx, log);
       }
       Err(err) => {
         log::error!("Failed to adopt child {}: {err}", saved.pid);
         // No process to wait for: without this report the task would
         // stay active forever.
-        stopped(&ctx, &mut task_screen, ExitInfo::error());
+        stopped(&ctx, config.number, &mut task_screen, ExitInfo::error());
       }
     }
   }
   #[cfg(not(unix))]
-  let _ = saved;
+  let _ = inherited;
 
   loop {
-    if instance.stdout_eof
+    // While frozen the process stays as the snapshot has it.
+    if !frozen
+      && instance.stdout_eof
       && let Some(info) = instance.exit_info
       && process.take().is_some()
     {
-      stopped(&ctx, &mut task_screen, info);
+      stopped(&ctx, config.number, &mut task_screen, info);
     }
 
     enum Next {
       Cmd(Option<TaskCmd>),
-      Read(std::io::Result<usize>),
+      Io(Io),
+      LogRoom(bool),
       Exited(Option<ExitInfo>),
       Ready,
       DragScroll,
       SyncTimeout,
     }
-    let read_fut = async {
+    // The program waits for a log slower than it is, but its end does not:
+    // from the stop on, each wait has a deadline.
+    let ending = instance.stop_sent || instance.exit_info.is_some();
+    let has_room = task_screen.log().is_none_or(TaskLog::has_room);
+    room_by = match ending && !has_room {
+      true => room_by.or_else(|| Some(tokio::time::Instant::now() + LOG_FLUSH)),
+      false => None,
+    };
+    let room_fut = async {
+      match (task_screen.log(), room_by) {
+        (Some(log), Some(by)) => {
+          tokio::time::timeout_at(by, log.room()).await.is_ok()
+        }
+        (Some(log), None) if !has_room => {
+          log.room().await;
+          true
+        }
+        (Some(_) | None, _) => pending().await,
+      }
+    };
+    let io_fut = async {
       match process.as_mut() {
-        Some(p) if !instance.stdout_eof && !frozen => {
-          p.read(&mut read_buf).await
+        Some(p) if !frozen => {
+          let reads = !instance.stdout_eof && has_room;
+          let output = reads.then_some(&mut read_buf[..]);
+          p.io(output, instance.input.next()).await
         }
         _ => pending().await,
       }
@@ -629,7 +656,8 @@ async fn process_main(
     };
     let next = tokio::select! {
       cmd = receiver.recv() => Next::Cmd(cmd),
-      n = read_fut => Next::Read(n),
+      io = io_fut => Next::Io(io),
+      has_room = room_fut => Next::LogRoom(has_room),
       info = exit_fut => Next::Exited(info),
       () = probe_fut => Next::Ready,
       () = drag_scroll_fut => Next::DragScroll,
@@ -639,56 +667,57 @@ async fn process_main(
     match next {
       Next::Cmd(None) => break,
       Next::Cmd(Some(cmd)) => match cmd {
-        TaskCmd::Start(run) if process.is_none() => {
-          if let Some(Run { spec, path }) = run.map(|run| *run) {
+        TaskCmd::Start(run) => {
+          // The kernel gave up on a process that is still here.
+          if let Some(process) = process.take() {
+            abandon(process);
+          }
+          instance = Instance::default();
+          let Run { number, spec, path } = *run;
+          config.number = number;
+          if let Some(spec) = spec {
             let path = path.as_ref().map_or("", TaskPath::as_str);
-            config = ProcessRun::of(&cx, &spec, path);
+            config = ProcessRun::of(&cx, number, &spec, path);
           }
           let spec = match sd_notify_spec(&ctx, &cx, &config, &mut sd_notify) {
             Ok(spec) => spec,
             Err(message) => {
-              task_screen
-                .process(message.as_bytes(), &mut screen_effects)
-                .await;
+              task_screen.process(message.as_bytes(), &mut screen_effects);
               screen_effects.clear();
-              stopped(&ctx, &mut task_screen, ExitInfo::error());
+              stopped(&ctx, config.number, &mut task_screen, ExitInfo::error());
               continue;
             }
           };
           match start_instance(&ctx, &config, &spec, &mut task_screen) {
             Ok((p, receiver)) => {
-              instance.exit_info = None;
-              instance.stdout_eof = false;
-              instance.ready_sent = false;
-              instance.stop_sent = false;
               instance.look_for_ready(&config.ready, task_screen.screen_mut());
               probe = start_probe(&config, &instance, sd_notify.as_ref());
-              update_log_observer(
-                &mut task_screen,
-                &config.log,
-                &mut instance.current_log,
-                ctx.task_id,
-                p.pid(),
-              );
+              // Its path may name the pid.
+              let log = config.log.as_ref();
+              let log = log.and_then(|log| log.resolve(ctx.task_id.0, p.pid()));
+              task_screen.set_log(&ctx, log);
               *process = Some(p);
               instance.exits = Some(receiver);
             }
             Err(message) => {
-              task_screen
-                .process(message.as_bytes(), &mut screen_effects)
-                .await;
+              task_screen.process(message.as_bytes(), &mut screen_effects);
               screen_effects.clear();
-              stopped(&ctx, &mut task_screen, ExitInfo::error());
+              stopped(&ctx, config.number, &mut task_screen, ExitInfo::error());
             }
           }
         }
-        TaskCmd::Start(_) => {}
         TaskCmd::Stop => {
           probe = None;
           instance.stop_sent = true;
           if let Some(p) = process.as_mut() {
-            stop_process(p, &config.stop, task_screen.screen(), &config.spec)
-              .await;
+            stop_process(
+              p,
+              &mut instance.input,
+              &config.stop,
+              task_screen.screen(),
+              &config.spec,
+            )
+            .await;
           }
         }
         TaskCmd::Kill => {
@@ -708,7 +737,12 @@ async fn process_main(
           {
             instance.exited(info, process.as_mut());
           }
-          task_screen.flush_loggers().await;
+          if let Some(log) = task_screen.log()
+            && tokio::time::timeout(LOG_FLUSH, log.flush()).await.is_err()
+          {
+            let path = log.path().display();
+            log::warn!("{path} is stuck: what is not in it yet is lost");
+          }
           frozen = true;
           probe = None;
           let saved = snapshot(
@@ -731,11 +765,10 @@ async fn process_main(
             apply_effects(
               &ctx,
               &mut screen_effects,
-              &mut process,
+              process.as_mut(),
+              &mut instance.input,
               task_screen.screen(),
-              &mut key_buf,
-            )
-            .await;
+            );
           }
           Err(_) => log::error!("ProcessTask received unknown Msg"),
         },
@@ -750,21 +783,19 @@ async fn process_main(
       Next::Ready => {
         probe = None;
         instance.ready_sent = true;
-        ctx.send(KernelCommand::TaskReady);
+        ctx.report(config.number, TaskReport::Ready);
       }
       Next::DragScroll => task_screen.drag_scroll_tick(),
       Next::SyncTimeout => task_screen.sync_timeout(),
-      Next::Read(Ok(0)) => {
+      Next::Io(Io::Read(Ok(0))) => {
         instance.stdout_eof = true;
         // Nothing more will end an open synchronized update.
         task_screen.sync_timeout();
       }
-      Next::Read(Ok(n)) => {
-        task_screen
-          .process(&read_buf[..n], &mut screen_effects)
-          .await;
+      Next::Io(Io::Read(Ok(n))) => {
+        task_screen.process(&read_buf[..n], &mut screen_effects);
         if instance.log_ready(task_screen.screen_mut()) {
-          ctx.send(KernelCommand::TaskReady);
+          ctx.report(config.number, TaskReport::Ready);
         }
         task_screen.take_log_lines(&mut log_lines);
         let open = task_screen.screen().open_log_line();
@@ -773,20 +804,32 @@ async fn process_main(
         apply_effects(
           &ctx,
           &mut screen_effects,
-          &mut process,
+          process.as_mut(),
+          &mut instance.input,
           task_screen.screen(),
-          &mut key_buf,
-        )
-        .await;
+        );
       }
-      Next::Read(Err(e)) => {
+      Next::Io(Io::Read(Err(e))) => {
         log::warn!("Process read error: {}", e);
         instance.stdout_eof = true;
         task_screen.sync_timeout();
       }
+      Next::Io(Io::Written(Ok(n))) => instance.input.taken(n),
+      Next::Io(Io::Written(Err(e))) => {
+        log::warn!("Process write error: {}", e);
+        instance.input = Input::default();
+      }
+      Next::LogRoom(true) => (),
+      Next::LogRoom(false) => {
+        log::warn!("The log is stuck: the last of the run is not in it.");
+        task_screen.give_up_log();
+      }
     }
   }
 }
+
+/// How long a freeze, or a run that is ending, waits for the log.
+const LOG_FLUSH: Duration = Duration::from_secs(2);
 
 type ProbeFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -833,32 +876,6 @@ fn sd_notify_wait(_sd_notify: Option<&DatagramSocket>) -> Option<ProbeFuture> {
   None
 }
 
-fn update_log_observer(
-  task_screen: &mut TaskScreen,
-  log: &Option<LogSpec>,
-  current: &mut Option<(std::path::PathBuf, u64)>,
-  task_id: TaskId,
-  pid: u32,
-) {
-  let Some(log) = log else {
-    return;
-  };
-  let Some(sink) = log.resolve(task_id.0, pid) else {
-    return;
-  };
-  if let Some((path, _)) = current
-    && *path == sink.path
-  {
-    return;
-  }
-  if let Some((_, id)) = current.take() {
-    task_screen.remove_logger(id);
-  }
-  let path = sink.path.clone();
-  let id = task_screen.add_logger(spawn_logger(sink));
-  *current = Some((path, id));
-}
-
 fn start_instance(
   ctx: &TaskContext,
   run: &ProcessRun,
@@ -871,7 +888,7 @@ fn start_instance(
   match spawn_native(ctx, spec, size) {
     Ok(spawned) => {
       ctx.logs().push(ctx.task_id, [RecordKind::Started], None);
-      ctx.send(KernelCommand::TaskStarted);
+      ctx.report(run.number, TaskReport::Started);
       Ok(spawned)
     }
     Err(err) => {
@@ -883,7 +900,12 @@ fn start_instance(
 
 /// Reports that the program is gone (or never started): its last line
 /// and the exit go to the log first.
-fn stopped(ctx: &TaskContext, task_screen: &mut TaskScreen, info: ExitInfo) {
+fn stopped(
+  ctx: &TaskContext,
+  run: u64,
+  task_screen: &mut TaskScreen,
+  info: ExitInfo,
+) {
   if task_screen.clear_progress() {
     ctx.send(KernelCommand::TaskProgress(None));
   }
@@ -893,7 +915,7 @@ fn stopped(ctx: &TaskContext, task_screen: &mut TaskScreen, info: ExitInfo) {
   let records = lines.into_iter().map(RecordKind::Line);
   let records = records.chain([RecordKind::Exited(info)]);
   ctx.logs().push(ctx.task_id, records, None);
-  ctx.send(KernelCommand::TaskStopped(info));
+  ctx.report(run, TaskReport::Stopped(info));
 }
 
 /// What the task's screen shows when its program could not start.
@@ -905,32 +927,29 @@ fn spawn_error_message(spec: &ProcessSpec, err: &anyhow::Error) -> String {
   )
 }
 
-async fn apply_effects(
+/// `input` is what waits to be written to the process, if there is one.
+fn apply_effects(
   ctx: &TaskContext,
   effects: &mut Vec<TaskScreenEffect>,
-  process: &mut Option<NativeProcess>,
+  mut process: Option<&mut NativeProcess>,
+  input: &mut Input,
   vt: &Screen,
-  key_buf: &mut Vec<u8>,
 ) {
   for effect in effects.drain(..) {
     match effect {
-      TaskScreenEffect::Write(s) => {
-        if let Some(p) = process.as_mut() {
-          p.write_all(&s).await.log_ignore();
-        }
-      }
-      TaskScreenEffect::Key(key) => {
-        if let Some(p) = process.as_mut() {
-          send_key(p, vt, key, key_buf).await;
-        }
-      }
+      // No process to type into.
+      TaskScreenEffect::Reply(_)
+      | TaskScreenEffect::Typed(_)
+      | TaskScreenEffect::Key(_)
+      | TaskScreenEffect::Paste(_)
+        if process.is_none() => {}
+      TaskScreenEffect::Reply(bytes) => input.reply(&bytes),
+      TaskScreenEffect::Typed(bytes) => input.typed(&bytes),
+      TaskScreenEffect::Key(key) => type_key(input, vt, &key),
       TaskScreenEffect::Paste(text) => {
-        if let Some(p) = process.as_mut() {
-          let bracketed = vt.bracketed_paste();
-          key_buf.clear();
-          emit::paste(key_buf, &text, bracketed);
-          p.write_all(key_buf).await.log_ignore();
-        }
+        let mut buf = Vec::new();
+        emit::paste(&mut buf, &text, vt.bracketed_paste());
+        input.typed(&buf);
       }
       TaskScreenEffect::Resize(size) => {
         if let Some(p) = process.as_mut() {
@@ -954,22 +973,21 @@ async fn apply_effects(
   }
 }
 
-async fn send_key(
-  process: &mut NativeProcess,
-  vt: &Screen,
-  key: Key,
-  buf: &mut Vec<u8>,
-) {
-  buf.clear();
-  vt.encode_key(buf, &key);
-  if !buf.is_empty() {
-    process.write_all(buf).await.log_ignore();
-  }
+fn type_key(input: &mut Input, vt: &Screen, key: &Key) {
+  let mut buf = Vec::new();
+  vt.encode_key(&mut buf, key);
+  input.typed(&buf);
+}
+
+/// Ends a process no one waits for any more, and its tree.
+fn abandon(mut process: NativeProcess) {
+  process.send_signal(9, true).log_ignore();
 }
 
 #[cfg(not(windows))]
 async fn stop_process(
   process: &mut NativeProcess,
+  input: &mut Input,
   stop: &StopSignal,
   vt: &Screen,
   spec: &ProcessSpec,
@@ -979,9 +997,8 @@ async fn stop_process(
       process.send_signal(sig.to_libc(), *group).log_ignore();
     }
     StopSignal::Keys(keys) => {
-      let mut buf = Vec::new();
       for key in keys {
-        send_key(process, vt, key.clone(), &mut buf).await;
+        type_key(input, vt, key);
       }
     }
     StopSignal::Cmd(argv) => run_stop_cmd(spec, argv),
@@ -991,6 +1008,7 @@ async fn stop_process(
 #[cfg(windows)]
 async fn stop_process(
   process: &mut NativeProcess,
+  input: &mut Input,
   stop: &StopSignal,
   vt: &Screen,
   spec: &ProcessSpec,
@@ -1005,9 +1023,8 @@ async fn stop_process(
       _ => log::debug!("{sig:?} has no Windows equivalent; ignoring"),
     },
     StopSignal::Keys(keys) => {
-      let mut buf = Vec::new();
       for key in keys {
-        send_key(process, vt, key.clone(), &mut buf).await;
+        type_key(input, vt, key);
       }
     }
     StopSignal::Cmd(argv) => run_stop_cmd(spec, argv),
@@ -1094,6 +1111,7 @@ fn adopt_native(
     saved.pid,
     saved.master_fd,
     pty,
+    saved.exit.is_some(),
   )?;
   // The previous image already collected this exit, freeing the pid for
   // reuse: waiting on it could catch an unrelated child.
@@ -1121,7 +1139,7 @@ mod tests {
       &crate::config::config::Config::make_default(),
       TaskId(saved.id),
       saved,
-      resumed_instance(saved),
+      Inherited::of(saved),
     )
     .unwrap()
   }
@@ -1351,7 +1369,7 @@ mod tests {
         &crate::config::config::Config::make_default(),
         TaskId(1),
         saved,
-        None,
+        Inherited::default(),
       )
       .unwrap()
       .def
@@ -1376,11 +1394,8 @@ mod tests {
     assert_eq!(restored.stop_timeout, Duration::from_secs(9));
     assert_eq!(restored.label.as_deref(), Some("v2"));
     let next = restored.next.expect("the edit is the next run's");
-    assert_eq!(next.kind, TaskKind::Service);
-    assert_eq!(
-      argv(next.def.as_ref()),
-      Some(vec!["forge".into(), "--v2".into()])
-    );
+    assert_eq!(next.spec().kind, TaskKind::Service);
+    assert_eq!(argv(Some(&next)), Some(vec!["forge".into(), "--v2".into()]));
   }
 
   #[cfg(unix)]
@@ -1397,6 +1412,7 @@ mod tests {
       stdout_eof: false,
       ready_sent: false,
       stop_sent: false,
+      input: String::new(),
       log_path: None,
     });
     let registration = resumed(&saved);
@@ -1644,6 +1660,7 @@ time.sleep(60)
         stdout_eof: false,
         ready_sent: false,
         stop_sent: false,
+        input: String::new(),
         log_path: None,
       });
       children.push((child, fds[1]));
@@ -1675,5 +1692,160 @@ time.sleep(60)
       let _ = child.wait();
       unsafe { libc::close(fd) };
     }
+  }
+
+  async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !check().await {
+      assert!(Instant::now() < deadline, "timed out waiting for {what}");
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  }
+
+  /// A program that reads nothing leaves its task free to answer.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn a_program_that_reads_nothing_can_be_frozen() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let id = spawn_process_task(
+      &pc,
+      "deaf",
+      "{cmd: [sh, -c, 'stty raw -echo; echo up; exec sleep 60'], \
+       ready: {log: up}}",
+    );
+    pc.send(KernelCommand::Act(Verb::Start, TaskSelector::Id(id), None));
+    let kernel_task = tokio::spawn(kernel.run());
+    until("the start", async || {
+      state_of(&pc, id).await == TaskState::Ready
+    })
+    .await;
+    paste(&pc, id, "x".repeat(1 << 20));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pc.send(KernelCommand::Freeze(tx));
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    let snapshot = snapshot.expect("no answer").unwrap().unwrap();
+    let instance = snapshot.tasks[0].process.instance.as_ref().unwrap();
+    // What it did not take goes on to the next image.
+    assert!(!instance.input.is_empty());
+    kernel_task.abort();
+  }
+
+  fn paste(pc: &TaskContext, to: TaskId, text: String) {
+    let input = TaskScreenCmd::Input {
+      observer: crate::task::task_screen::ObserverId::new(),
+      event: crate::term::TermEvent::Paste(text),
+    };
+    pc.send_msg(to, input);
+  }
+
+  /// What a program reads slowly all gets there, in order, while its
+  /// output is read.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn a_long_paste_gets_there_whole() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let id = spawn_process_task(
+      &pc,
+      "slow",
+      "{cmd: [sh, -c, 'stty raw -echo; echo up; \
+       head -c 30000 | tee /dev/stderr | { sum=$(cksum); echo; \
+       echo \"$sum\"; }'], ready: {log: up}}",
+    );
+    pc.send(KernelCommand::Act(Verb::Start, TaskSelector::Id(id), None));
+    let kernel_task = tokio::spawn(kernel.run());
+    until("the start", async || {
+      state_of(&pc, id).await == TaskState::Ready
+    })
+    .await;
+    paste(&pc, id, "0123456789".repeat(3_000));
+    let expected = std::process::Command::new("sh")
+      .args(["-c", "yes 0123456789 | tr -d '\\n' | head -c 30000 | cksum"])
+      .output()
+      .unwrap();
+    let expected = String::from_utf8(expected.stdout).unwrap();
+    until("the checksum", async || {
+      let tail = pc.logs().tail(&[id], usize::MAX, None);
+      kinds(&tail).iter().any(|kind| match kind {
+        RecordKind::Line(line) => line.ends_with(expected.trim()),
+        RecordKind::Started | RecordKind::Exited(_) => false,
+      })
+    })
+    .await;
+    kernel_task.abort();
+  }
+
+  /// A process still there when the kernel gives up on its stop is let go
+  /// of by the next start, which is a run of its own. (Nothing reaps here,
+  /// so no exit is ever heard of.)
+  #[cfg(unix)]
+  #[tokio::test(start_paused = true)]
+  async fn a_start_after_a_given_up_stop_starts() {
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let id = spawn_process_task(&pc, "a", "{cmd: [sleep, '60']}");
+    let kernel_task = tokio::spawn(kernel.run());
+    for verb in [Verb::Start, Verb::Restart] {
+      pc.send(KernelCommand::Act(verb, TaskSelector::Id(id), None));
+    }
+    let starts = || {
+      let tail = pc.logs().tail(&[id], usize::MAX, None);
+      let started = |kind: &&RecordKind| **kind == RecordKind::Started;
+      kinds(&tail).iter().filter(started).count()
+    };
+    let waited = tokio::time::Instant::now();
+    while starts() < 2 {
+      assert!(waited.elapsed() < Duration::from_secs(60), "never started");
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state_of(&pc, id).await, TaskState::Ready);
+    kernel_task.abort();
+  }
+
+  /// A log that takes nothing holds up the program, not its task.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn a_stuck_log_leaves_the_task_free() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = std::env::temp_dir()
+      .join(format!("dekit_stuck_log_{}", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    // Opening the log is stuck in a thread, which the runtime waits for: a
+    // reader lets it go.
+    let _reader = scopeguard::guard(fifo.clone(), |fifo| {
+      let _ = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo);
+      let _ = std::fs::remove_file(&fifo);
+    });
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let id = spawn_process_task(
+      &pc,
+      "talker",
+      &format!(
+        "{{cmd: [sh, -c, 'yes'], log: {{file: {}}}}}",
+        yaml_path(&fifo)
+      ),
+    );
+    pc.send(KernelCommand::Act(Verb::Start, TaskSelector::Id(id), None));
+    let kernel_task = tokio::spawn(kernel.run());
+    let lines = || pc.logs().tail(&[id], usize::MAX, None).records.len();
+    // It goes on until the log is full, and then waits.
+    until("the log to fill", async || {
+      let before = lines();
+      tokio::time::sleep(Duration::from_millis(200)).await;
+      before > 1 && lines() == before
+    })
+    .await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pc.send(KernelCommand::Freeze(tx));
+    let snapshot = tokio::time::timeout(LOG_FLUSH * 2, rx).await;
+    assert!(snapshot.expect("no answer").unwrap().is_ok());
+    kernel_task.abort();
   }
 }

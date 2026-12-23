@@ -20,13 +20,11 @@ use crate::{
     task_state,
   },
   kernel::{
-    copy_mode::CopyMove,
     kernel_message::{
       KernelCommand, ScreenHandle, TaskContext, TaskSelector, WaitCond,
       WaitEvent, WaitOn, WaitTask,
     },
     task::TaskId,
-    task_screen::{ObserverId, ScreenNotify, ScrollUnit, TaskScreenCmd},
   },
   protocol::{
     Bye, ConnReceiver, ConnSender, CtlMsg, Event, Feature, Msg, RpcError,
@@ -41,6 +39,10 @@ use crate::{
     screen,
   },
   target::Target,
+  task::{
+    copy_mode::CopyMove,
+    task_screen::{ObserverId, ScreenNotify, ScrollUnit, TaskScreenCmd},
+  },
   term::{
     Frame, Geometry, MouseProtocolMode, Painter, Progress, TermEvent,
     key::{KeyCode, KeyEventKind, KeyMods},
@@ -1310,10 +1312,8 @@ mod tests {
   #[tokio::test]
   async fn until_exit_keeps_the_verdict_sent_as_the_runner_quits() {
     use crate::{
-      kernel::{
-        task::{Effects, ExitInfo, Task, TaskCmd},
-        task_screen::{ScreenNotify, TaskScreenCmd},
-      },
+      kernel::task::{Effects, ExitInfo, Task, TaskCmd},
+      task::task_screen::{ScreenNotify, TaskScreenCmd},
       term::{Frame, ScreenHandle, Size},
     };
     use tokio::sync::mpsc::UnboundedSender;
@@ -1511,10 +1511,8 @@ mod tests {
     screens: &[(&str, &str)],
   ) -> (TaskContext, Vec<TaskId>, tokio::task::JoinHandle<()>) {
     use crate::{
-      kernel::{
-        task::{Effects, ExitInfo, Task, TaskCmd},
-        task_screen::{ScreenNotify, TaskScreenCmd},
-      },
+      kernel::task::{Effects, ExitInfo, Task, TaskCmd},
+      task::task_screen::{ScreenNotify, TaskScreenCmd},
       term::{Screen, ScreenHandle, Size},
     };
 
@@ -2316,7 +2314,7 @@ mod tests {
     use crate::{
       kernel::{
         kernel_message::{TaskRegistration, TaskSelector, Verb},
-        task::{ExitInfo, TaskCmd, TaskDef},
+        task::{ExitInfo, TaskCmd, TaskDef, TaskReport},
       },
       protocol::rpc::{
         EVENT_TASK, EVENT_TASK_EXIT, EVENT_TASK_START, EVENT_TASKS, RpcListed,
@@ -2338,9 +2336,9 @@ mod tests {
       def,
       |ctx, mut receiver| async move {
         while let Some(cmd) = receiver.recv().await {
-          if let TaskCmd::Start(_) = cmd {
-            ctx.send(KernelCommand::TaskStarted);
-            ctx.send(KernelCommand::TaskStopped(ExitInfo::code(3)));
+          if let TaskCmd::Start(run) = cmd {
+            ctx.report(run.number, TaskReport::Started);
+            ctx.report(run.number, TaskReport::Stopped(ExitInfo::code(3)));
           }
         }
       },

@@ -360,20 +360,6 @@ fn invalid_spec(err: anyhow::Error) -> CommandError {
   CommandError::InvalidCommand(format!("{err:#}"))
 }
 
-/// The tasks a definition's deps name: each by its exact key.
-pub fn dep_keys(deps: &[String]) -> Result<Vec<TaskSelector>, CommandError> {
-  deps
-    .iter()
-    .map(|dep| {
-      let invalid =
-        |err| CommandError::InvalidTarget(format!("dep '{dep}': {err}"));
-      let target = dep.parse::<Target>().map_err(invalid)?;
-      target.key().map_err(invalid)?;
-      target.selector().map_err(invalid)
-    })
-    .collect()
-}
-
 fn dispatch(
   pc: &TaskContext,
   config: &Config,
@@ -462,11 +448,9 @@ fn dispatch(
     } => {
       let key = target.key().map_err(invalid_target)?;
       let def = added_task(config, spec).map_err(invalid_spec)?;
-      let deps = dep_keys(def.flat().deps())?;
       let mut registration =
         process_task(&RunCx::of(config), pc.alloc_id(), Some(key), def)
           .map_err(invalid_spec)?;
-      registration.def.deps = deps;
       registration.def.place = place.clone();
       registration.def.pinned = *start;
       pending.push(Pending::Registered(pc.register_task(registration)));
@@ -523,7 +507,6 @@ fn set_here(
   let layer = TaskLayer::from_changes(changes, &project_dir(config))
     .map_err(invalid_spec)?;
   RunCx::of(config).check(&layer).map_err(invalid_spec)?;
-  dep_keys(layer.deps())?;
   Ok(layer)
 }
 
@@ -673,6 +656,7 @@ mod tests {
     let pc = TaskContext::new(
       std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
       std::sync::Arc::default(),
+      Default::default(),
       crate::kernel::task::INIT_TASK_ID,
       tx,
     );
@@ -703,6 +687,7 @@ mod tests {
     let pc = TaskContext::new(
       std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
       std::sync::Arc::default(),
+      Default::default(),
       crate::kernel::task::INIT_TASK_ID,
       tx,
     );
@@ -779,6 +764,7 @@ mod tests {
     let pc = TaskContext::new(
       std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
       std::sync::Arc::default(),
+      Default::default(),
       crate::kernel::task::INIT_TASK_ID,
       tx,
     );
@@ -1090,7 +1076,7 @@ mod tests {
     for deps in ["['d*']", "['+web']"] {
       let err = execute(&pc, &config, &add("web", deps)).await.unwrap_err();
       assert!(
-        matches!(err, CommandError::InvalidTarget(_)),
+        matches!(err, CommandError::Register(RegisterError::BadDep(_))),
         "{deps}: {err}"
       );
     }

@@ -9,14 +9,17 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 
-use super::{Graph, Kernel, SentCmd};
+use super::{Graph, Kernel};
+use crate::kernel::graph::SentCmd;
 use crate::kernel::kernel_message::{
-  Heard, KernelCommand, KernelMessage, SpaceSelector, TaskSelector, Verb,
+  Heard, KernelCommand, KernelMessage, SpaceSelector, TaskRegistration,
+  TaskSelector, Verb,
 };
-use crate::kernel::sub_trie::SubMode;
+use crate::kernel::phase::{Node, Phase};
 use crate::kernel::task::{
-  Effects, ExitInfo, INIT_TASK_ID, ReadyMode, RestartMode, STOP_TIMEOUT, Task,
-  TaskCmd, TaskDef, TaskId, TaskKind, TaskState,
+  Effects, ExitInfo, INIT_TASK_ID, ReadyMode, RestartMode, STOP_TIMEOUT,
+  StateReason, TargetTask, Task, TaskCmd, TaskDef, TaskId, TaskKind,
+  TaskReport, TaskState,
 };
 use crate::kernel::task_key::{TaskKey, TaskSpaceId};
 use crate::kernel::task_path::TaskPath;
@@ -105,7 +108,6 @@ enum Intent {
   Stop,
   Kill,
   Restart,
-  Unpin,
   Veto,
 }
 
@@ -127,14 +129,16 @@ enum Cmd {
   Stop(Sel),
   Kill(Sel),
   Restart(Sel),
-  Unpin(Sel),
   Veto(Sel),
   Register(usize),
   Remove(usize),
   /// A listener on a task's path, kept for the rest of the run.
   Listen(usize),
-  Report(usize, ReportKind),
+  /// Of the run there is now, or of the one before it.
+  Report(usize, ReportKind, bool),
   FireTimer(usize),
+  SetRestart(usize, RestartMode),
+  SetDeps(usize, Vec<usize>),
 }
 
 #[derive(Clone, Debug)]
@@ -226,12 +230,15 @@ fn cmd(n: usize) -> impl Strategy<Value = Cmd> {
     2 => sel(n).prop_map(Cmd::Stop),
     1 => sel(n).prop_map(Cmd::Kill),
     2 => sel(n).prop_map(Cmd::Restart),
-    1 => sel(n).prop_map(Cmd::Unpin),
     1 => sel(n).prop_map(Cmd::Veto),
     2 => (0..n).prop_map(Cmd::Register),
     1 => (0..n).prop_map(Cmd::Remove),
     1 => (0..n).prop_map(Cmd::Listen),
-    2 => (0..n, report_kind()).prop_map(|(t, k)| Cmd::Report(t, k)),
+    2 => (0..n, report_kind(), prop::bool::weighted(0.8))
+      .prop_map(|(t, kind, current)| Cmd::Report(t, kind, current)),
+    1 => (0..n, restart_mode()).prop_map(|(t, mode)| Cmd::SetRestart(t, mode)),
+    1 => (0..n, prop::collection::vec(0..n, 0..3))
+      .prop_map(|(t, deps)| Cmd::SetDeps(t, deps)),
     3 => (0..16usize).prop_map(Cmd::FireTimer),
   ]
 }
@@ -274,7 +281,11 @@ struct Run {
   epochs: HashMap<TaskId, u64>,
   /// What the listeners hear, held so that they keep listening.
   heard: Vec<tokio::sync::mpsc::UnboundedReceiver<Heard>>,
+  /// How each task was when its listeners were last told.
+  told: HashMap<TaskId, Told>,
 }
+
+type Told = (TaskState, Option<StateReason>, bool, bool);
 
 impl Run {
   fn new() -> Self {
@@ -284,6 +295,7 @@ impl Run {
       dropped: Vec::new(),
       epochs: HashMap::new(),
       heard: Vec::new(),
+      told: HashMap::new(),
     }
   }
 
@@ -313,15 +325,15 @@ impl Run {
   /// `StateTimeout` would fail the epoch check.
   fn update_timers(&mut self) {
     let g = &mut self.kernel.graph;
-    for task_id in g.take_timer_changes() {
-      let timer = g.timer(task_id).map(|(epoch, _)| epoch);
+    for task_id in g.orch.take_timer_changes() {
+      let timer = g.orch.timer(task_id).map(|(epoch, _)| epoch);
       match (self.timers.get(&task_id), timer) {
         (Some(armed), Some(epoch)) if *armed == epoch => continue,
         _ => (),
       }
       if let Some(armed) = self.timers.remove(&task_id) {
         assert!(
-          g.tasks.get(&task_id).is_none_or(|t| t.epoch != armed),
+          g.node(task_id).is_none_or(|t| t.epoch != armed),
           "dropped the live timer {:?}@{}",
           task_id,
           armed
@@ -344,11 +356,11 @@ impl Run {
       from: INIT_TASK_ID,
       command: KernelCommand::StateTimeout(task_id, epoch),
     });
-    let g = &self.kernel.graph;
+    let g = &mut self.kernel.graph;
     assert!(
-      g.transitions.is_empty()
-        && g.timer_changes.is_empty()
-        && g.pending_effects.is_empty()
+      g.orch.transitions.is_empty()
+        && g.orch.take_timer_changes().is_empty()
+        && !g.orch.step()
         && g.sent.is_empty(),
       "the dropped timer {:?}@{} acted",
       task_id,
@@ -358,25 +370,22 @@ impl Run {
   }
 
   fn state_of(&self, t: TaskId) -> Option<TaskState> {
-    self.kernel.graph.tasks.get(&t).map(|h| h.state)
+    self.graph().node(t).map(Node::state)
   }
 
   fn pinned(&self, t: TaskId) -> bool {
-    self
-      .kernel
-      .graph
-      .edges
-      .get(&INIT_TASK_ID)
-      .is_some_and(|s| s.contains(&t))
+    self.graph().pinned(t)
   }
 
   fn vetoed(&self, t: TaskId) -> Option<bool> {
-    self.kernel.graph.tasks.get(&t).map(|h| h.vetoed)
+    self.graph().node(t).map(|node| node.vetoed)
   }
 
   fn register(&mut self, world: &World, i: usize) {
     let task = &world.tasks[i];
     let task_id = TaskId(i + 1);
+    let deps = task.deps.iter().map(|dep| format!("t{}", dep + 1));
+    let deps: Vec<String> = deps.collect();
     let def = TaskDef {
       kind: if task.job {
         TaskKind::Job
@@ -392,11 +401,6 @@ impl Run {
       },
       restart: task.restart,
       stop_timeout: STOP_TIMEOUT,
-      deps: task
-        .deps
-        .iter()
-        .map(|d| TaskSelector::Id(TaskId(d + 1)))
-        .collect(),
       pinned: task.pinned,
       saved_pin: task.saved_pin && !task.pinned,
       space: TaskSpaceId::default_space(),
@@ -404,18 +408,24 @@ impl Run {
       label: None,
       vt: None,
       tags: vec![tag_name(i).to_string()],
+      def: Some(crate::test_util::def(&format!(
+        "{{cmd: [x], deps: [{}]}}",
+        deps.join(", ")
+      ))),
       ..TaskDef::default()
     };
     let script = task.script;
     // Predicted outcome: refused on a duplicate id or a missing dep.
-    let live = |t: &TaskId| self.kernel.graph.tasks.contains_key(t);
+    let live = |t: &TaskId| self.graph().node(*t).is_some();
     let expect_ok =
       !live(&task_id) && task.deps.iter().all(|d| live(&TaskId(d + 1)));
-    let registered = self.kernel.graph.register_task_with_id(
-      task_id,
-      def,
-      Box::new(move |_| Box::new(ScriptedTask { script })),
-      None,
+    let registered = self.kernel.graph.add(
+      INIT_TASK_ID,
+      Box::new(TaskRegistration {
+        task_id,
+        def,
+        factory: Box::new(move |_| Box::new(ScriptedTask { script })),
+      }),
     );
     assert_eq!(
       registered.is_ok(),
@@ -436,7 +446,7 @@ impl Run {
     let n = world.tasks.len();
     let live = |k: usize| {
       let t = TaskId((k % n) + 1);
-      self.kernel.graph.tasks.contains_key(&t).then_some(t)
+      self.graph().node(t).map(|_| t)
     };
     match sel {
       Sel::Id(k) | Sel::Exact(k) => live(*k).into_iter().collect(),
@@ -476,10 +486,10 @@ impl Run {
       Intent::Up => {
         let mut saved: Vec<TaskId> = self
           .graph()
-          .tasks
-          .iter()
+          .orch
+          .nodes()
           .filter(|(id, t)| t.saved_pin && !expected.contains(id))
-          .map(|(id, _)| *id)
+          .map(|(id, _)| id)
           .collect();
         saved.sort_unstable();
         expected.extend(saved);
@@ -488,17 +498,16 @@ impl Run {
       | Intent::Stop
       | Intent::Kill
       | Intent::Restart
-      | Intent::Unpin
       | Intent::Veto => (),
     }
     let pre: Vec<(TaskId, Option<TaskState>)> =
       expected.iter().map(|t| (*t, self.state_of(*t))).collect();
     let done_before: Vec<(TaskId, TaskState)> = self
       .graph()
-      .tasks
-      .iter()
-      .filter_map(|(id, t)| match t.state {
-        TaskState::Done(_) => Some((*id, t.state)),
+      .orch
+      .nodes()
+      .filter_map(|(id, t)| match t.state() {
+        TaskState::Done(_) => Some((id, t.state())),
         TaskState::Idle
         | TaskState::Starting
         | TaskState::Running
@@ -516,7 +525,6 @@ impl Run {
       Intent::Stop => KernelCommand::Act(Verb::Stop, selector, Some(tx)),
       Intent::Kill => KernelCommand::Act(Verb::Kill, selector, Some(tx)),
       Intent::Restart => KernelCommand::Act(Verb::Restart, selector, Some(tx)),
-      Intent::Unpin => KernelCommand::Unpin(selector, Some(tx)),
       Intent::Veto => KernelCommand::Act(Verb::Veto, selector, Some(tx)),
     };
     let sent = self.turn(INIT_TASK_ID, command);
@@ -530,7 +538,7 @@ impl Run {
     // `up` consumes every saved pin and never runs a done job again.
     match intent {
       Intent::Up => {
-        for (id, task) in &self.graph().tasks {
+        for (id, task) in self.graph().orch.nodes() {
           assert!(!task.saved_pin, "up left the saved pin on {:?}", id);
         }
         for (id, state) in done_before {
@@ -541,7 +549,6 @@ impl Run {
       | Intent::Stop
       | Intent::Kill
       | Intent::Restart
-      | Intent::Unpin
       | Intent::Veto => (),
     }
 
@@ -549,7 +556,7 @@ impl Run {
     // swallowed; pins and vetoes follow the verb, and the latest wish
     // replaces a saved pin.
     for (t, pre_state) in pre {
-      if let Some(task) = self.graph().tasks.get(&t) {
+      if let Some(task) = self.graph().node(t) {
         assert!(
           !task.saved_pin,
           "{:?} left the saved pin on {:?}",
@@ -619,9 +626,6 @@ impl Run {
             );
           }
         }
-        Intent::Unpin => {
-          assert!(!self.pinned(t), "unpin left the pin on {:?}", t);
-        }
         Intent::Veto => {
           assert!(!self.pinned(t), "veto left the pin on {:?}", t);
           if let Some(v) = self.vetoed(t) {
@@ -641,7 +645,6 @@ impl Run {
       Cmd::Stop(sel) => self.exec_intent(world, sel, Intent::Stop),
       Cmd::Kill(sel) => self.exec_intent(world, sel, Intent::Kill),
       Cmd::Restart(sel) => self.exec_intent(world, sel, Intent::Restart),
-      Cmd::Unpin(sel) => self.exec_intent(world, sel, Intent::Unpin),
       Cmd::Veto(sel) => self.exec_intent(world, sel, Intent::Veto),
       Cmd::Register(k) => self.register(world, k % n),
       Cmd::Remove(t) => {
@@ -659,30 +662,47 @@ impl Run {
         let path = TaskPath::new(format!("t{}", (b % n) + 1)).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.heard.push(rx);
-        // Clear of the tasks' ids, which are small.
-        let listener = TaskId(usize::MAX - self.heard.len());
         self.turn(
           INIT_TASK_ID,
-          KernelCommand::Listen(
-            listener,
-            TaskKey::default_space(path),
-            SubMode::Subtree,
-            tx,
-          ),
+          KernelCommand::Listen(TaskKey::default_space(path), tx),
         );
       }
-      Cmd::Report(t, kind) => {
-        let command = match kind {
-          ReportKind::Started => KernelCommand::TaskStarted,
-          ReportKind::Ready => KernelCommand::TaskReady,
-          ReportKind::StoppedOk => {
-            KernelCommand::TaskStopped(ExitInfo::code(0))
-          }
-          ReportKind::StoppedErr => {
-            KernelCommand::TaskStopped(ExitInfo::code(1))
-          }
+      Cmd::Report(t, kind, current) => {
+        let t = id(*t);
+        let report = match kind {
+          ReportKind::Started => TaskReport::Started,
+          ReportKind::Ready => TaskReport::Ready,
+          ReportKind::StoppedOk => TaskReport::Stopped(ExitInfo::code(0)),
+          ReportKind::StoppedErr => TaskReport::Stopped(ExitInfo::code(1)),
         };
-        self.turn(id(*t), command);
+        let Some(node) = self.graph().node(t) else {
+          return;
+        };
+        let (epoch, runs) = (node.epoch, node.runs);
+        let Some(run) = runs.checked_sub(u64::from(!current)) else {
+          return;
+        };
+        self.turn(t, KernelCommand::Report(run, report));
+        let now = self.graph().node(t).map(|node| node.epoch);
+        assert!(*current || now == Some(epoch), "an earlier run's report");
+      }
+      Cmd::SetRestart(t, mode) => {
+        self.kernel.graph.orch.set_restart(id(*t), *mode);
+        self.finish_turn();
+      }
+      Cmd::SetDeps(t, deps) => {
+        let there = |t: &TaskId| self.graph().node(*t).is_some();
+        let t = id(*t);
+        if there(&t) {
+          let deps = deps.iter().map(|dep| id(*dep));
+          let deps = deps.filter(|dep| there(dep) && *dep != t).collect();
+          let orch = &mut self.kernel.graph.orch;
+          let all = orch.nodes().map(|(id, _)| (id, orch.deps(id).collect()));
+          let mut all: BTreeMap<TaskId, Vec<TaskId>> = all.collect();
+          all.insert(t, deps);
+          orch.set_deps(all.into_iter().collect());
+          self.finish_turn();
+        }
       }
       Cmd::FireTimer(k) => {
         let total = self.timers.len() + self.dropped.len();
@@ -715,12 +735,30 @@ impl Run {
 
   // ---- Invariants, checked after every turn ----
 
+  /// Every task that is not as it was is told of, and watches look again.
+  fn check_told(&mut self) {
+    let untold = self.kernel.graph.orch.take_untold();
+    let now = self.kernel.graph.orch.nodes().map(|(id, node)| {
+      let reason = node.phase.reason();
+      (id, (node.state(), reason, node.wanted, node.live))
+    });
+    let now: HashMap<TaskId, Told> = now.collect();
+    for (id, now) in &now {
+      let same = self.told.get(id).is_none_or(|was| was == now);
+      assert!(
+        same || untold.contains(id),
+        "{id:?} is not told of: {now:?}"
+      );
+    }
+    self.told = now;
+  }
+
   fn check(&mut self) {
     // Every transition follows the legal state diagram; in particular a
     // commanded stop always lands in Idle, and only the stop of a failed
     // start lands as a failed exit.
     for (id, from, to, start_failed) in
-      std::mem::take(&mut self.kernel.graph.transitions)
+      std::mem::take(&mut self.kernel.graph.orch.transitions)
     {
       assert!(
         legal_transition(from, to, start_failed),
@@ -732,161 +770,58 @@ impl Run {
       );
     }
 
-    let g = &self.kernel.graph;
-    assert!(
-      g.pending_effects.is_empty(),
-      "settle left effects pending (budget fired?)"
-    );
-    assert!(g.dirty.is_empty(), "settle left dirty tasks");
-    #[cfg(debug_assertions)]
-    g.debug_check_invariants();
+    self.check_told();
+    let orch = &mut self.kernel.graph.orch;
+    assert!(!orch.step(), "settle left something to do (budget fired?)");
+    orch.check_caches();
+    orch.check_edges();
 
-    // Graph shape: edges/redges are exact inverses, no self edges, no
-    // edges into init, and no cycle survives insertion checks.
-    // Every edge endpoint is a registered task (INIT may only be a
-    // source): dangling edges cannot exist.
-    for (from, tos) in &g.edges {
-      assert!(
-        *from == INIT_TASK_ID || g.tasks.contains_key(from),
-        "edge from unregistered {:?}",
-        from
-      );
-      for to in tos {
-        assert_ne!(from, to, "self edge");
-        assert_ne!(*to, INIT_TASK_ID, "edge into init");
-        assert!(
-          g.tasks.contains_key(to),
-          "edge {:?}->{:?} points at an unregistered id",
-          from,
-          to
-        );
-        assert!(
-          g.redges.get(to).is_some_and(|s| s.contains(from)),
-          "edge {:?}->{:?} missing from redges",
-          from,
-          to
-        );
-      }
-    }
-    for (to, froms) in &g.redges {
-      for from in froms {
-        assert!(
-          g.edges.get(from).is_some_and(|s| s.contains(to)),
-          "redge {:?}<-{:?} missing from edges",
-          to,
-          from
-        );
-      }
-    }
-    assert!(!has_cycle(&g.edges), "cycle in edges");
-
-    for (id, task) in &g.tasks {
-      if task.killed {
-        assert_eq!(
-          task.state,
-          TaskState::Stopping,
-          "killed flag outside Stopping for {:?}",
-          id
-        );
-      }
-      if task.start_failed {
-        assert_eq!(
-          task.state,
-          TaskState::Stopping,
-          "start_failed outside Stopping for {:?}",
-          id
-        );
-        assert!(task.ready.timeout().is_some(), "failed without a timeout");
-      }
+    for (id, task) in self.kernel.graph.orch.nodes() {
       // A saved pin is only on an unpinned task: whatever pins clears it.
-      if task.saved_pin {
-        assert!(
-          !g.edges.get(&INIT_TASK_ID).is_some_and(|s| s.contains(id)),
-          "saved pin on the pinned {:?}",
-          id
-        );
-      }
-      // A settled supported task is never left sitting Idle.
-      if task.supported {
-        assert_ne!(
-          task.state,
-          TaskState::Idle,
-          "supported task left idle: {:?}",
-          id
-        );
-      }
-      // An unsupported task keeps running only while a dependent holds
-      // it up (Stopping means the stop is already underway).
-      match task.state {
-        TaskState::Starting | TaskState::Running | TaskState::Ready => {
+      assert!(
+        !task.saved_pin || !self.pinned(id),
+        "saved pin on the pinned {:?}",
+        id
+      );
+      match task.phase {
+        Phase::Idle { .. } => {
+          assert!(!task.supported, "supported task left idle: {:?}", id);
+        }
+        // An unsupported task keeps running only while a dependent holds
+        // it up (Stopping means the stop is already underway).
+        Phase::Starting | Phase::Running { .. } | Phase::Ready => {
           assert!(
             task.supported || task.active_dependents > 0,
             "unsupported task left up with no active dependent: {:?}",
             id
           );
         }
-        TaskState::Idle
-        | TaskState::Stopping
-        | TaskState::Backoff(_)
-        | TaskState::Done(_)
-        | TaskState::Exited(_) => (),
+        Phase::Stopping { .. }
+        | Phase::Backoff { .. }
+        | Phase::Done(_)
+        | Phase::Exited(_) => (),
       }
-      // An end state is where its own exit lands as the task is
-      // configured (what a restore keeps); so only a job is ever done.
-      match task.state {
-        TaskState::Backoff(info)
-        | TaskState::Done(info)
-        | TaskState::Exited(info) => {
-          assert_eq!(
-            task.exit_state(info),
-            task.state,
-            "end state its config does not file its exit as, for {:?}",
-            id
-          );
-          assert!(
-            !info.ready_timeout || task.ready.timeout().is_some(),
-            "not ready in time without a ready timeout, for {:?}",
-            id
-          );
-        }
-        TaskState::Idle
-        | TaskState::Starting
-        | TaskState::Running
-        | TaskState::Ready
-        | TaskState::Stopping => (),
+      // A run is timed exactly when its task has a ready timeout.
+      if let Phase::Running { ready_by } = task.phase {
+        let timed = task.policy.ready.timeout().is_some();
+        assert_eq!(ready_by.is_some(), timed, "{:?}", id);
       }
-      // A timer runs exactly in the states that have one, and the shell
-      // holds exactly it: every timer the shell keeps passes the epoch
-      // check.
-      let timed = match task.state {
-        TaskState::Stopping | TaskState::Backoff(_) => true,
-        TaskState::Running => task.ready.timeout().is_some(),
-        TaskState::Idle
-        | TaskState::Starting
-        | TaskState::Ready
-        | TaskState::Done(_)
-        | TaskState::Exited(_) => false,
-      };
+      // The shell holds exactly the timers of the phases that have one:
+      // every timer it keeps passes the epoch check.
       assert_eq!(
-        task.deadline.is_some(),
-        timed,
-        "deadline in {:?} for {:?}",
-        task.state,
-        id
-      );
-      assert_eq!(
-        self.timers.get(id).copied(),
-        task.deadline.map(|_| task.epoch),
+        self.timers.get(&id).copied(),
+        task.phase.deadline().map(|_| task.epoch),
         "shell timer disagrees with the deadline of {:?}",
         id
       );
       // Epochs only move forward.
-      let last = self.epochs.entry(*id).or_insert(task.epoch);
+      let last = self.epochs.entry(id).or_insert(task.epoch);
       assert!(task.epoch >= *last, "epoch went backward for {:?}", id);
       *last = task.epoch;
     }
     for id in self.timers.keys() {
-      assert!(g.tasks.contains_key(id), "timer of a removed task {:?}", id);
+      let there = self.graph().node(*id).is_some();
+      assert!(there, "timer of a removed task {:?}", id);
     }
   }
 }
@@ -944,37 +879,6 @@ fn legal_transition(
   }
 }
 
-fn has_cycle(edges: &HashMap<TaskId, HashSet<TaskId>>) -> bool {
-  fn visit(
-    id: TaskId,
-    edges: &HashMap<TaskId, HashSet<TaskId>>,
-    done: &mut HashSet<TaskId>,
-    stack: &mut HashSet<TaskId>,
-  ) -> bool {
-    if done.contains(&id) {
-      return false;
-    }
-    if !stack.insert(id) {
-      return true;
-    }
-    if let Some(tos) = edges.get(&id) {
-      for to in tos {
-        if visit(*to, edges, done, stack) {
-          return true;
-        }
-      }
-    }
-    stack.remove(&id);
-    done.insert(id);
-    false
-  }
-  let mut done = HashSet::new();
-  let mut stack = HashSet::new();
-  edges
-    .keys()
-    .any(|id| visit(*id, edges, &mut done, &mut stack))
-}
-
 // ---- The property ----
 
 fn run_case(world: &World) {
@@ -1000,7 +904,7 @@ fn run_case(world: &World) {
   // Quit liveness: from any reachable state, quit plus firing the armed
   // timers must reach no-active within the stop -> kill -> give-up chain.
   // Its bound is read from the graph it begins on.
-  let within = run.graph().stop_within();
+  let within = run.graph().orch.stop_within();
   let (reply, mut rx) = tokio::sync::oneshot::channel();
   run.turn(
     INIT_TASK_ID,
@@ -1012,7 +916,7 @@ fn run_case(world: &World) {
     within
   );
   let mut rounds = 0;
-  while !run.graph().no_active_tasks() {
+  while !run.graph().orch.no_active_tasks() {
     assert!(
       !run.timers.is_empty(),
       "active tasks under quit with no timer to make progress"
@@ -1024,9 +928,55 @@ fn run_case(world: &World) {
   }
 }
 
+/// The edges of as many tasks as there are lists of deps, by index, once
+/// they have had each of `declared` in turn; and what was left out.
+fn edges_of(
+  declared: &[&Vec<Vec<usize>>],
+) -> (Kernel, Vec<HashSet<TaskId>>, HashSet<(TaskId, TaskId)>) {
+  let mut kernel = Kernel::new();
+  let ids: Vec<TaskId> = declared[0]
+    .iter()
+    .map(|_| kernel.register_task(TaskDef::default(), |_| Box::new(TargetTask)))
+    .collect();
+  let orch = &mut kernel.graph.orch;
+  let mut refused = HashSet::new();
+  for deps in declared {
+    let deps = deps.iter().map(|deps| deps.iter().map(|dep| ids[*dep]));
+    let deps = deps.map(Iterator::collect);
+    let left_out = orch.set_deps(ids.iter().copied().zip(deps).collect());
+    refused = left_out.into_iter().collect();
+    orch.check_edges();
+  }
+  let edges = ids.iter().map(|id| orch.deps(*id).collect()).collect();
+  (kernel, edges, refused)
+}
+
+fn deps_of(n: usize) -> impl Strategy<Value = Vec<Vec<usize>>> {
+  prop::collection::vec(prop::collection::vec(0..n, 0..4), n)
+}
+
 proptest! {
   #[test]
   fn kernel_holds_invariants_under_random_traffic(w in world()) {
     run_case(&w);
+  }
+
+  /// The edges follow from the deps, whatever they were before, and one is
+  /// left out only for a cycle.
+  #[test]
+  fn edges_follow_from_the_deps(
+    (before, now) in (1..7usize).prop_flat_map(|n| (deps_of(n), deps_of(n)))
+  ) {
+    let (kernel, edges, refused) = edges_of(&[&before, &now]);
+    let (_, fresh, _) = edges_of(&[&now]);
+    assert_eq!(edges, fresh);
+    for (i, deps) in now.iter().enumerate() {
+      for dep in deps {
+        let (id, dep) = (TaskId(i + 1), TaskId(dep + 1));
+        let left_out = refused.contains(&(id, dep));
+        assert_eq!(edges[i].contains(&dep), !left_out);
+        assert!(!left_out || kernel.graph.orch.requires(dep, id));
+      }
+    }
   }
 }

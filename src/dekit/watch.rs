@@ -16,8 +16,9 @@ use crate::{
     rpc_task_described,
   },
   kernel::{
-    kernel_message::{Heard, SpaceSelector, TaskDescription, TaskSelector},
-    sub_trie::SubMode,
+    kernel_message::{
+      FolderInfo, Heard, Now, SpaceSelector, TaskDescription, TaskSelector,
+    },
     task::{TaskId, TaskNotify},
     task_key::{TaskKey, TaskSpaceId},
     task_path::TaskPath,
@@ -116,7 +117,7 @@ impl Watch {
 
   fn listen(&self, ctx: &ServerCtx) -> UnboundedReceiver<Heard> {
     let key = TaskKey::new(self.space.clone(), TaskPath::root());
-    ctx.pc.listen(key, SubMode::Subtree)
+    ctx.pc.listen(key)
   }
 
   /// The ids the target selects among `ids`: settled once, as each task
@@ -150,25 +151,13 @@ async fn caught(
       Heard::Caught => break,
       Heard::Notify {
         from,
-        notify: TaskNotify::Added { after, .. },
+        notify: TaskNotify::Added,
         now: Some(now),
-        ..
-      } => tasks.push((from, after, now)),
-      Heard::Notify {
-        from,
-        notify:
-          TaskNotify::FolderAdded {
-            path,
-            after,
-            collapsed,
-          },
-        ..
-      } => folders.push(RpcFolder {
-        id: from,
-        path: TaskKey::new(watch.space.clone(), path).to_string(),
         after,
-        collapsed,
-      }),
+      } => match now {
+        Now::Task(now) => tasks.push((from, after, now)),
+        Now::Folder(now) => folders.push(rpc_folder(*now)),
+      },
       Heard::Notify { .. } => (),
     }
   }
@@ -177,10 +166,7 @@ async fn caught(
   let tasks: Vec<RpcListed> = tasks
     .into_iter()
     .filter(|(id, ..)| selected.contains(id))
-    .map(|(_, after, now)| RpcListed {
-      info: rpc_task_described(&now),
-      after,
-    })
+    .map(|(_, after, now)| rpc_listed(&now, after))
     .collect();
   // Folders are part of the list of every task, and of no selection.
   let folders = match watch.all() {
@@ -191,6 +177,22 @@ async fn caught(
     .chain(folders.iter().map(|folder| folder.id))
     .collect();
   Some(WatchTasksEvent { tasks, folders })
+}
+
+fn rpc_listed(now: &TaskDescription, after: Option<TaskId>) -> RpcListed {
+  RpcListed {
+    info: rpc_task_described(now),
+    after,
+  }
+}
+
+fn rpc_folder(now: FolderInfo) -> RpcFolder {
+  RpcFolder {
+    id: now.id,
+    path: TaskKey::new(now.space, now.path).to_string(),
+    after: now.after,
+    collapsed: now.settings.collapsed,
+  }
 }
 
 async fn run_watch(ctx: &Arc<ServerCtx>, conn: SessionConn, mut watch: Watch) {
@@ -319,43 +321,27 @@ async fn notify_event(
   else {
     return None;
   };
-  let folder = |path: TaskPath, collapsed: bool| {
-    let folder = RpcFolder {
-      id: from,
-      path: TaskKey::new(watch.space.clone(), path).to_string(),
-      after,
-      collapsed,
-    };
-    event(EVENT_FOLDER, &folder)
-  };
-  let task = |now: &TaskDescription| {
-    let listed = RpcListed {
-      info: rpc_task_described(now),
-      after,
-    };
-    event(EVENT_TASK, &listed)
+  let listed = |now: Now| match now {
+    Now::Task(now) => event(EVENT_TASK, &rpc_listed(&now, after)),
+    Now::Folder(now) => event(EVENT_FOLDER, &rpc_folder(*now)),
   };
   match notify {
-    TaskNotify::Added { .. } => {
+    TaskNotify::Added => {
       let now = now?;
-      if !watch.selected(ctx, &[from]).await.contains(&from) {
+      let selected = match &now {
+        Now::Task(_) => watch.selected(ctx, &[from]).await.contains(&from),
+        // Folders are part of the list of every task, and of no selection.
+        Now::Folder(_) => watch.all(),
+      };
+      if !selected {
         return None;
       }
       watch.known.insert(from);
-      Some(task(&now))
+      Some(listed(now))
     }
-    TaskNotify::FolderAdded {
-      path, collapsed, ..
-    } => {
-      if !watch.all() {
-        return None;
-      }
-      watch.known.insert(from);
-      Some(folder(path, collapsed))
-    }
-    TaskNotify::StateChanged(_)
-    | TaskNotify::Changed { .. }
-    | TaskNotify::Moved { .. }
+    TaskNotify::StateChanged
+    | TaskNotify::Changed
+    | TaskNotify::Moved
     | TaskNotify::Bell
     | TaskNotify::Notify { .. }
     | TaskNotify::Progress(_)
@@ -366,15 +352,9 @@ async fn notify_event(
     {
       None
     }
-    TaskNotify::StateChanged(_) | TaskNotify::Changed { .. } => {
-      let now = now?;
-      Some(task(&now))
+    TaskNotify::StateChanged | TaskNotify::Changed | TaskNotify::Moved => {
+      Some(listed(now?))
     }
-    // A folder has no task to describe.
-    TaskNotify::Moved { path, .. } => match now {
-      Some(now) => Some(task(&now)),
-      None => Some(folder(path?, false)),
-    },
     TaskNotify::Removed => {
       if !watch.known.remove(&from) {
         return None;

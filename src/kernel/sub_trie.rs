@@ -1,120 +1,64 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use super::task::TaskId;
 use super::task_path::TaskPath;
 
-/// How a subscriber wants to match a path.
+/// One subscriber's id; it has one subscription.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SubMode {
-  /// Notifications for this exact path only.
-  Exact,
-  /// Notifications for this path and all of its descendants.
-  Subtree,
-}
+pub struct ListenerId(pub u64);
 
+/// Who hears of each path: a subscriber is on one path, and hears of all
+/// that is at or under it.
 #[derive(Default)]
-struct SubNode {
-  exact: HashSet<TaskId>,
-  subtree: HashSet<TaskId>,
-  children: BTreeMap<String, SubNode>,
-}
-
-impl SubNode {
-  fn is_empty(&self) -> bool {
-    self.exact.is_empty() && self.subtree.is_empty() && self.children.is_empty()
-  }
-}
-
 pub struct SubTrie {
-  root: SubNode,
-  by_subscriber: HashMap<TaskId, HashSet<(TaskPath, SubMode)>>,
+  ids: HashSet<ListenerId>,
+  children: BTreeMap<String, SubTrie>,
 }
 
 impl SubTrie {
-  pub fn new() -> Self {
-    Self {
-      root: SubNode::default(),
-      by_subscriber: HashMap::new(),
-    }
+  fn is_empty(&self) -> bool {
+    self.ids.is_empty() && self.children.is_empty()
   }
 
-  pub fn subscribe(
-    &mut self,
-    subscriber: TaskId,
-    path: &TaskPath,
-    mode: SubMode,
-  ) {
-    let mut node = &mut self.root;
+  pub fn subscribe(&mut self, id: ListenerId, path: &TaskPath) {
+    let mut node = self;
     for component in path.components() {
       node = node.children.entry(component.to_string()).or_default();
     }
-    match mode {
-      SubMode::Exact => node.exact.insert(subscriber),
-      SubMode::Subtree => node.subtree.insert(subscriber),
-    };
-    self
-      .by_subscriber
-      .entry(subscriber)
-      .or_default()
-      .insert((path.clone(), mode));
+    node.ids.insert(id);
   }
 
-  /// Drop every subscription held by `subscriber`.
-  pub fn remove_subscriber(&mut self, subscriber: TaskId) {
-    let Some(subs) = self.by_subscriber.remove(&subscriber) else {
-      return;
-    };
-    for (path, mode) in subs {
-      let components: Vec<&str> = path.components().collect();
-      Self::remove_one(&mut self.root, &components, subscriber, mode);
+  /// Takes back what `subscribe` was given.
+  pub fn unsubscribe(&mut self, id: ListenerId, path: &TaskPath) {
+    fn remove<'a>(
+      node: &mut SubTrie,
+      mut components: impl Iterator<Item = &'a str>,
+      id: ListenerId,
+    ) {
+      let Some(component) = components.next() else {
+        node.ids.remove(&id);
+        return;
+      };
+      if let Some(child) = node.children.get_mut(component) {
+        remove(child, components, id);
+        if child.is_empty() {
+          node.children.remove(component);
+        }
+      }
     }
+    remove(self, path.components(), id);
   }
 
-  pub fn collect(&self, path: &TaskPath, out: &mut HashSet<TaskId>) {
-    let mut node = &self.root;
-    out.extend(node.subtree.iter().copied());
-    let mut reached = true;
+  pub fn collect(&self, path: &TaskPath) -> HashSet<ListenerId> {
+    let mut node = self;
+    let mut ids = node.ids.clone();
     for component in path.components() {
-      match node.children.get(component) {
-        Some(child) => {
-          node = child;
-          out.extend(node.subtree.iter().copied());
-        }
-        None => {
-          reached = false;
-          break;
-        }
-      }
+      let Some(child) = node.children.get(component) else {
+        break;
+      };
+      node = child;
+      ids.extend(&node.ids);
     }
-    if reached {
-      out.extend(node.exact.iter().copied());
-    }
-  }
-
-  fn remove_one(
-    node: &mut SubNode,
-    components: &[&str],
-    subscriber: TaskId,
-    mode: SubMode,
-  ) {
-    match components.split_first() {
-      Some((first, rest)) => {
-        if let Some(child) = node.children.get_mut(*first) {
-          Self::remove_one(child, rest, subscriber, mode);
-          if child.is_empty() {
-            node.children.remove(*first);
-          }
-        }
-      }
-      None => match mode {
-        SubMode::Exact => {
-          node.exact.remove(&subscriber);
-        }
-        SubMode::Subtree => {
-          node.subtree.remove(&subscriber);
-        }
-      },
-    }
+    ids
   }
 }
 
@@ -126,75 +70,33 @@ mod tests {
     TaskPath::new(s).unwrap()
   }
 
-  fn collect(trie: &SubTrie, p: &str) -> HashSet<TaskId> {
-    let mut out = HashSet::new();
-    trie.collect(&path(p), &mut out);
-    out
+  #[test]
+  fn a_subscriber_hears_of_its_path_and_what_is_under_it() {
+    let mut trie = SubTrie::default();
+    trie.subscribe(ListenerId(1), &TaskPath::root());
+    trie.subscribe(ListenerId(2), &path("a"));
+    trie.subscribe(ListenerId(3), &path("a/b"));
+    for (at, ids) in [
+      ("a", &[1, 2][..]),
+      ("a/b", &[1, 2, 3]),
+      ("a/b/c", &[1, 2, 3]),
+      ("a/bc", &[1, 2]),
+      ("b", &[1]),
+    ] {
+      let ids = ids.iter().map(|id| ListenerId(*id)).collect();
+      assert_eq!(trie.collect(&path(at)), ids, "{at}");
+    }
   }
 
   #[test]
-  fn exact_matches_only_that_path() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &path("services/api"), SubMode::Exact);
-
-    assert_eq!(collect(&trie, "services/api"), HashSet::from([TaskId(1)]));
-    assert!(collect(&trie, "services/api/v2").is_empty());
-    assert!(collect(&trie, "services").is_empty());
-  }
-
-  #[test]
-  fn subtree_matches_path_and_descendants() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &path("services"), SubMode::Subtree);
-
-    assert_eq!(collect(&trie, "services"), HashSet::from([TaskId(1)]));
-    assert_eq!(collect(&trie, "services/api"), HashSet::from([TaskId(1)]));
-    assert_eq!(
-      collect(&trie, "services/api/v2"),
-      HashSet::from([TaskId(1)])
-    );
-    assert!(collect(&trie, "tools").is_empty());
-  }
-
-  #[test]
-  fn root_subtree_matches_everything() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &TaskPath::root(), SubMode::Subtree);
-
-    assert_eq!(collect(&trie, "a"), HashSet::from([TaskId(1)]));
-    assert_eq!(collect(&trie, "a/b/c"), HashSet::from([TaskId(1)]));
-  }
-
-  #[test]
-  fn overlapping_subscriptions_dedup() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &path("a"), SubMode::Subtree);
-    trie.subscribe(TaskId(1), &path("a/b"), SubMode::Exact);
-
-    // Matches both subscriptions but is delivered as a single subscriber.
-    assert_eq!(collect(&trie, "a/b"), HashSet::from([TaskId(1)]));
-  }
-
-  #[test]
-  fn remove_subscriber_purges_all() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &path("a"), SubMode::Subtree);
-    trie.subscribe(TaskId(1), &path("b/c"), SubMode::Exact);
-    trie.subscribe(TaskId(2), &path("a"), SubMode::Subtree);
-
-    trie.remove_subscriber(TaskId(1));
-
-    assert_eq!(collect(&trie, "a"), HashSet::from([TaskId(2)]));
-    assert!(collect(&trie, "b/c").is_empty());
-  }
-
-  #[test]
-  fn ancestor_subtree_and_exact_both_match() {
-    let mut trie = SubTrie::new();
-    trie.subscribe(TaskId(1), &path("a"), SubMode::Subtree);
-    trie.subscribe(TaskId(2), &path("a/b"), SubMode::Exact);
-    trie.subscribe(TaskId(3), &path("a/b/c"), SubMode::Exact);
-
-    assert_eq!(collect(&trie, "a/b"), HashSet::from([TaskId(1), TaskId(2)]));
+  fn unsubscribe_leaves_the_others() {
+    let mut trie = SubTrie::default();
+    trie.subscribe(ListenerId(1), &path("a"));
+    trie.subscribe(ListenerId(2), &path("a"));
+    trie.subscribe(ListenerId(3), &path("b/c"));
+    trie.unsubscribe(ListenerId(1), &path("a"));
+    trie.unsubscribe(ListenerId(3), &path("b/c"));
+    assert_eq!(trie.collect(&path("a")), HashSet::from([ListenerId(2)]));
+    assert_eq!(trie.children.len(), 1, "empty nodes go");
   }
 }

@@ -1063,7 +1063,7 @@ mod tests {
       kernel::{
         kernel::Kernel,
         kernel_message::{KernelCommand, TaskRegistration, TaskSelector, Verb},
-        task::{TaskCmd, TaskDef},
+        task::{TaskCmd, TaskDef, TaskReport},
       },
       term::Geometry,
     };
@@ -1081,9 +1081,9 @@ mod tests {
       def,
       |ctx, mut receiver| async move {
         while let Some(cmd) = receiver.recv().await {
-          if let TaskCmd::Start(_) = cmd {
-            ctx.send(KernelCommand::TaskStarted);
-            ctx.send(KernelCommand::TaskStopped(ExitInfo::code(3)));
+          if let TaskCmd::Start(run) = cmd {
+            ctx.report(run.number, TaskReport::Started);
+            ctx.report(run.number, TaskReport::Stopped(ExitInfo::code(3)));
           }
         }
       },

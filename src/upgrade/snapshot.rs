@@ -180,6 +180,18 @@ pub mod v2 {
     pub screen: Screen,
   }
 
+  impl ProcessTask {
+    /// Of a task with no process and nothing on its screen.
+    pub fn none() -> Self {
+      let size = crate::task::task_screen::DEFAULT_SIZE;
+      ProcessTask {
+        sd_notify: None,
+        instance: None,
+        screen: crate::term::Screen::new(size, 0).snapshot(),
+      }
+    }
+  }
+
   #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
   #[serde(deny_unknown_fields)]
   pub struct SdNotifySocket {
@@ -199,6 +211,9 @@ pub mod v2 {
     /// A stop was sent: no ready check runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_sent: bool,
+    /// Base64: what was typed or pasted and the child has not taken yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
   }

@@ -14,7 +14,10 @@ use tokio::io::unix::AsyncFd;
 
 use crate::{
   kernel::task::{ExitInfo, TaskId},
-  process::{process::Process, unix_processes_waiter::UnixProcessesWaiter},
+  process::{
+    process::{Io, Process},
+    unix_processes_waiter::UnixProcessesWaiter,
+  },
   term::Winsize,
 };
 
@@ -26,6 +29,9 @@ pub struct UnixProcess {
   /// other end is the child's stdin, stdout and stderr.
   master: AsyncFd<OwnedFd>,
   pty: bool,
+  /// It has exited and left nothing in its process group, whose number
+  /// may be another's by now: there is nothing to signal.
+  group_gone: bool,
 }
 
 /// The user a task runs as (`user:`), looked up before the fork: the
@@ -280,6 +286,7 @@ impl UnixProcess {
       pid,
       master: AsyncFd::new(master)?,
       pty,
+      group_gone: false,
     })
   }
 }
@@ -355,8 +362,13 @@ pub fn spawn_command(
 impl UnixProcess {
   /// Takes over a child and its PTY master inherited across an exec. The
   /// fd is already non-blocking. Unlike `spawn`, the caller registers
-  /// for the exit: the child may already be reaped.
-  pub fn adopt(pid: u32, master_fd: RawFd, pty: bool) -> std::io::Result<Self> {
+  /// for the exit: the child may already be reaped, which `exited` says.
+  pub fn adopt(
+    pid: u32,
+    master_fd: RawFd,
+    pty: bool,
+    exited: bool,
+  ) -> std::io::Result<Self> {
     let pid = Pid::from_raw(pid as i32).ok_or_else(|| {
       std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid 0")
     })?;
@@ -365,6 +377,7 @@ impl UnixProcess {
       pid,
       master: AsyncFd::new(master)?,
       pty,
+      group_gone: exited && !signal_group(pid, 0),
     })
   }
 
@@ -373,14 +386,20 @@ impl UnixProcess {
   }
 }
 
+/// Signals the process group of a child that has exited; false if nothing
+/// is left in it. Its number is not given out again while something is.
+fn signal_group(pid: Pid, sig: i32) -> bool {
+  let pid: i32 = pid.as_raw_nonzero().into();
+  let sent = unsafe { libc::kill(-pid, sig) } == 0;
+  sent || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 impl Process for UnixProcess {
   /// A terminal hangs up when its session leader exits, and the kernel
   /// sends the rest of the session SIGHUP. Without one, so does this.
   fn on_exited(&mut self) {
-    if !self.pty {
-      let pid: i32 = self.pid.as_raw_nonzero().into();
-      unsafe { libc::kill(-pid, libc::SIGHUP) };
-    }
+    let sig = if self.pty { 0 } else { libc::SIGHUP };
+    self.group_gone = !signal_group(self.pid, sig);
   }
 
   fn pid(&self) -> u32 {
@@ -388,40 +407,33 @@ impl Process for UnixProcess {
     raw as u32
   }
 
-  async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-    loop {
-      let mut guard = self.master.readable().await?;
-      match guard.try_io(|fd| Ok(rustix::io::read(fd, &mut *buf)?)) {
-        Ok(result) => {
-          break Ok(result?);
-        }
-        Err(_would_block) => {
-          continue;
+  async fn io(&mut self, output: Option<&mut [u8]>, input: &[u8]) -> Io {
+    let read = async {
+      match output {
+        Some(buf) => loop {
+          let mut ready = self.master.readable().await?;
+          let read =
+            |fd: &AsyncFd<OwnedFd>| Ok(rustix::io::read(fd, &mut *buf)?);
+          if let Ok(result) = ready.try_io(read) {
+            break result;
+          }
+        },
+        None => std::future::pending().await,
+      }
+    };
+    let write = async {
+      loop {
+        let mut ready = self.master.writable().await?;
+        let write = |fd: &AsyncFd<OwnedFd>| Ok(rustix::io::write(fd, input)?);
+        if let Ok(result) = ready.try_io(write) {
+          break result;
         }
       }
+    };
+    tokio::select! {
+      read = read => Io::Read(read),
+      written = write, if !input.is_empty() => Io::Written(written),
     }
-  }
-
-  async fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    loop {
-      let mut guard = self.master.writable().await?;
-      match guard.try_io(|fd| Ok(rustix::io::write(fd, buf)?)) {
-        Ok(result) => {
-          break Ok(result?);
-        }
-        Err(_would_block) => {
-          continue;
-        }
-      }
-    }
-  }
-
-  async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-    let mut count = 0;
-    while count < buf.len() {
-      count += self.write(&buf[count..]).await?;
-    }
-    Ok(())
   }
 
   fn send_signal(&mut self, sig: i32, group: bool) -> std::io::Result<()> {
@@ -429,10 +441,13 @@ impl Process for UnixProcess {
     // Signaling the whole group reaches children that outlive the shell — e.g.
     // `sh -c "...; tail -f /dev/null"`, which would otherwise keep the pty slave
     // open so the master never EOFs and the task never reports as stopped.
+    if self.group_gone {
+      return Ok(());
+    }
     let pid: i32 = self.pid.as_raw_nonzero().into();
-    let target = if group { -pid } else { pid };
-    if unsafe { libc::kill(target, sig) } < 0 {
-      return Err(std::io::Error::last_os_error());
+    // They also outlive the leader's collection, so the group comes first.
+    if !(group && unsafe { libc::kill(-pid, sig) } == 0) {
+      UnixProcessesWaiter::kill(self.pid, sig, group);
     }
     Ok(())
   }
@@ -611,6 +626,7 @@ impl ErrnoText {
 
 #[cfg(test)]
 mod tests {
+  use std::os::fd::IntoRawFd;
   use std::time::{Duration, Instant};
 
   use crate::process::process_spec::ProcessSpec;
@@ -666,6 +682,30 @@ mod tests {
       libc::kill(-(proc.pid() as i32), libc::SIGKILL);
     }
     assert!(eof, "group SIGTERM should kill the child and EOF the pty");
+  }
+
+  /// What a program leaves in its group when it exits is still signalled;
+  /// once it leaves nothing, its number is not.
+  #[tokio::test]
+  async fn a_group_is_signalled_only_while_it_has_members() {
+    for (script, gone) in [("exit", true), ("sleep 100 & exit", false)] {
+      let script = format!("trap '' HUP; {script}");
+      let argv = vec!["sh".into(), "-c".into(), script.clone()];
+      let spec = ProcessSpec::from_argv(argv);
+      let mut proc =
+        UnixProcess::spawn(TaskId(0), &spec, size(), Box::new(|_| {})).unwrap();
+      let options = rustix::process::WaitOptions::empty();
+      // Fails once it is gone if another test's reaper collected it.
+      let _ = rustix::process::waitpid(Some(proc.pid), options);
+      proc.on_exited();
+      assert_eq!(proc.group_gone, gone, "{script}");
+      // So it is for the runner a live upgrade hands it to.
+      let master = proc.master.get_ref().try_clone().unwrap().into_raw_fd();
+      let adopted = UnixProcess::adopt(proc.pid(), master, true, true).unwrap();
+      assert_eq!(adopted.group_gone, gone, "{script}, adopted");
+      proc.send_signal(libc::SIGKILL, true).unwrap();
+      read_to_eof(&mut proc).await;
+    }
   }
 
   fn size() -> Winsize {

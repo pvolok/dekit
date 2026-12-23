@@ -6,6 +6,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
+use lib::protocol::{
+  ConnReceiver, ConnSender, CtlMsg, Request, RpcRequest, client_handshake,
+  ctl::{GeometryParams, InputDialect},
+};
+use lib::runner::socket::connect_socket;
+use lib::term::{Geometry, TermEvent, key::Key};
+
 pub const DEKIT: &str = env!("CARGO_BIN_EXE_dekit");
 
 /// Unique temp dir, removed on drop.
@@ -128,6 +135,64 @@ pub fn task_line(runner: &TestRunner, task: &str) -> String {
     .find(|line| line.split_whitespace().any(|word| word == task))
     .map(str::to_string)
     .unwrap_or_default()
+}
+
+/// A connection to the runner, past the handshake.
+pub async fn connect(runner: &TestRunner) -> (ConnSender, ConnReceiver) {
+  let status = runner.ok(&["--json", "runner", "status"]);
+  let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+  let socket = status["socket"].as_str().expect("socket path");
+  let (mut sender, mut receiver) = connect_socket(socket).await.unwrap();
+  client_handshake(&mut sender, &mut receiver).await.unwrap();
+  (sender, receiver)
+}
+
+pub async fn attach(
+  runner: &TestRunner,
+  target: &str,
+) -> (ConnSender, ConnReceiver) {
+  attach_as(runner, target, None).await
+}
+
+/// `attach`, named `name` when one is given.
+pub async fn attach_as(
+  runner: &TestRunner,
+  target: &str,
+  name: Option<&str>,
+) -> (ConnSender, ConnReceiver) {
+  let (mut sender, mut receiver) = connect(runner).await;
+  let (method, params) = RpcRequest::Attach {
+    target: target.parse().unwrap(),
+    geometry: GeometryParams::of(Geometry::cells(80, 24)),
+    until_exit: false,
+    caps: None,
+    name: name.map(str::to_string),
+    stay: name.is_some(),
+  }
+  .to_wire();
+  sender
+    .send_ctl(CtlMsg::Request(Request {
+      id: 1,
+      method,
+      params,
+    }))
+    .await
+    .unwrap();
+  match receiver.recv_ctl().await.unwrap() {
+    CtlMsg::Response(response) => assert!(response.error.is_none()),
+    msg => panic!("expected attach response, got {msg:?}"),
+  }
+  (sender, receiver)
+}
+
+pub async fn send_key(sender: &mut ConnSender, spec: &str) {
+  let key = Key::parse(spec).unwrap();
+  sender
+    .send_ctl(CtlMsg::Event(
+      InputDialect::Named.input_event(&TermEvent::Key(key)),
+    ))
+    .await
+    .unwrap();
 }
 
 impl Drop for TestRunner {

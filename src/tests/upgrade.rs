@@ -10,15 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-use lib::protocol::{
-  ConnReceiver, ConnSender, CtlMsg, Msg, Request, RpcRequest, client_handshake,
-  ctl::{GeometryParams, InputDialect},
-};
-use lib::runner::socket::connect_socket;
-use lib::term::{Geometry, Size, TermEvent, key::Key, screen::Screen};
+use lib::protocol::{ConnReceiver, Msg};
+use lib::term::{Size, screen::Screen};
 
 mod common;
-use common::{DEKIT, TestRunner, stderr_of as stderr, task_line, wait_until};
+use common::{
+  DEKIT, TestRunner, attach, attach_as, send_key, stderr_of as stderr,
+  task_line, wait_until,
+};
 
 impl TestRunner {
   /// The published record, as `runner status --json` reports it.
@@ -360,49 +359,6 @@ exec "{DEKIT}" "$@"
   assert_eq!(status["status"], "failed", "{status}");
 }
 
-async fn attach(
-  runner: &TestRunner,
-  target: &str,
-) -> (ConnSender, ConnReceiver) {
-  attach_as(runner, target, None).await
-}
-
-/// `attach`, named `name` when one is given.
-async fn attach_as(
-  runner: &TestRunner,
-  target: &str,
-  name: Option<&str>,
-) -> (ConnSender, ConnReceiver) {
-  let socket = runner.record()["socket"]
-    .as_str()
-    .expect("socket path")
-    .to_string();
-  let (mut sender, mut receiver) = connect_socket(&socket).await.unwrap();
-  client_handshake(&mut sender, &mut receiver).await.unwrap();
-  let (method, params) = RpcRequest::Attach {
-    target: target.parse().unwrap(),
-    geometry: GeometryParams::of(Geometry::cells(80, 24)),
-    until_exit: false,
-    caps: None,
-    name: name.map(str::to_string),
-    stay: name.is_some(),
-  }
-  .to_wire();
-  sender
-    .send_ctl(CtlMsg::Request(Request {
-      id: 1,
-      method,
-      params,
-    }))
-    .await
-    .unwrap();
-  match receiver.recv_ctl().await.unwrap() {
-    CtlMsg::Response(response) => assert!(response.error.is_none()),
-    msg => panic!("expected attach response, got {msg:?}"),
-  }
-  (sender, receiver)
-}
-
 /// What an attached client shows: its frames, fed to a terminal of the
 /// attach's geometry. The bytes themselves say little: the paint after a
 /// resume sweeps the screen in cells, and a paint sends what changed, so
@@ -454,16 +410,6 @@ impl Shown {
       .collect::<Vec<_>>()
       .join("\n")
   }
-}
-
-async fn send_key(sender: &mut ConnSender, spec: &str) {
-  let key = Key::parse(spec).unwrap();
-  sender
-    .send_ctl(CtlMsg::Event(
-      InputDialect::Named.input_event(&TermEvent::Key(key)),
-    ))
-    .await
-    .unwrap();
 }
 
 /// A `wait` in flight is carried across: the client keeps its
