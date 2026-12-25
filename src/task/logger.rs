@@ -10,8 +10,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::error::ResultLogger;
 use crate::kernel::kernel_message::TaskContext;
 
-/// How many writes may wait for the file.
-const MAX_WRITES: usize = 256;
+/// How many writes may wait for the file. Tests fill it, in a debug build.
+const MAX_WRITES: usize = if cfg!(test) { 16 } else { 256 };
 
 pub struct LogSink {
   pub path: PathBuf,

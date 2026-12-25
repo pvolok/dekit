@@ -1824,11 +1824,14 @@ time.sleep(60)
     });
     let kernel = Kernel::new();
     let pc = kernel.context();
+    // Long lines, so that the kept records do not run out of room, and stop
+    // growing, before the log does.
     let id = spawn_process_task(
       &pc,
       "talker",
       &format!(
-        "{{cmd: [sh, -c, 'yes'], log: {{file: {}}}}}",
+        "{{cmd: ['yes', '{}'], log: {{file: {}}}}}",
+        "x".repeat(500),
         yaml_path(&fifo)
       ),
     );
