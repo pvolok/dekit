@@ -192,6 +192,12 @@ jobs:
           gh release upload "$tag" dist/release/* --clobber
           gh release edit "$tag" --draft=false
 
+      - name: Tell dekit.run about the release
+        continue-on-error: true
+        run: |
+          curl -fsS --retry 3 -X POST https://dekit.run/api/release \
+            -H "Authorization: Bearer ${{ secrets.DEKIT_RUN_KEY }}"
+
   publish-crate:
     needs: [meta, github-release]
     runs-on: ubuntu-latest
