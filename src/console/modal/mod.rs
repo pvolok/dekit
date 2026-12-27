@@ -9,3 +9,4 @@ pub mod remove_task;
 pub mod runner_select;
 pub mod save;
 pub mod task_dialog;
+pub mod update;

@@ -90,6 +90,7 @@ impl Default for KeymapConfig {
       table: LEADER.to_string(),
     };
     keymap.bind(KeymapGroup::Global.table(), "<C-a>", open);
+    keymap.bind(KeymapGroup::Tasks.table(), "U", Action::ShowUpdate);
     keymap.add_leader_defaults();
     keymap
   }

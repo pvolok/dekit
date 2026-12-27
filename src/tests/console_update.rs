@@ -1,0 +1,525 @@
+//! Updating dekit from its console, on a real terminal: `U` after a build
+//! or a release, the runner switched live, and the console going on in
+//! the new dekit, in the same process.
+
+#![cfg(unix)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::{fs::MetadataExt, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lib::term::{Size, screen::Screen};
+
+mod common;
+use common::{DEKIT, INSTALLER, TestRunner, wait_until, write_release};
+
+const SIZE: Size = Size {
+  width: 100,
+  height: 30,
+};
+
+/// A dekit at a path of its own, which another can be put at.
+struct Dekit {
+  runner: TestRunner,
+  exe: PathBuf,
+}
+
+impl Dekit {
+  fn new(name: &str) -> Self {
+    let runner = TestRunner::new(name);
+    let exe = runner.own_dekit();
+    runner.yaml(
+      "tasks:\n  alpha:\n    cmd: [sleep, '600']\n    autostart: true\n  \
+       bravo:\n    cmd: [sh, -c, 'echo pid $$; exec sleep 600']\n    \
+       autostart: true\n",
+    );
+    Dekit { runner, exe }
+  }
+
+  /// As a build does: a new file, with a time of its own.
+  fn build(&self) {
+    let new = self.exe.with_extension("new");
+    std::fs::copy(DEKIT, &new).unwrap();
+    let file = File::options().write(true).open(&new).unwrap();
+    file.set_modified(std::time::SystemTime::now()).unwrap();
+    std::fs::rename(&new, &self.exe).unwrap();
+  }
+
+  /// One that runs as dekit, but takes no runner over.
+  fn build_that_refuses(&self) {
+    let script = format!(
+      "#!/bin/sh\n[ \"$1 $2\" = 'runner resume' ] && {{ echo too old >&2; \
+       exit 1; }}\nexec '{DEKIT}' \"$@\"\n"
+    );
+    replace(&self.exe, &script);
+  }
+
+  /// One that checks the snapshot of a runner as dekit does, then goes on
+  /// with one that names a socket it never had.
+  fn build_that_dies(&self) {
+    let script = format!(
+      "#!/bin/sh\ncase \"$*\" in\n*--check*) ;;\n'runner resume'*)\n\
+       sed 's/\"listener_fd\":[0-9]*/\"listener_fd\":999/' \"$4\" \
+       >\"$4.new\"\nmv \"$4.new\" \"$4\" ;;\nesac\nexec '{DEKIT}' \"$@\"\n"
+    );
+    replace(&self.exe, &script);
+  }
+
+  /// Another project, with a task `zulu`, its runner started by `exe`.
+  fn start_other(&self, exe: &Path) {
+    let other = self.runner.work.path.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let yaml = "tasks: {zulu: {cmd: [sleep, '600'], autostart: true}}\n";
+    std::fs::write(other.join("dekit.yaml"), yaml).unwrap();
+    let up = self.command_of(exe).arg("up").arg(&other).output().unwrap();
+    assert!(up.status.success(), "{up:?}");
+  }
+
+  fn command(&self) -> Command {
+    self.command_of(&self.exe)
+  }
+
+  fn command_of(&self, exe: &Path) -> Command {
+    let mut command = self.runner.raw_cmd_of(exe);
+    command
+      .current_dir(&self.runner.work.path)
+      .env_remove("DEKIT_RUNNER_ROOT")
+      .env("TERM", "xterm-256color");
+    command
+  }
+
+  fn json(&self, args: &[&str]) -> serde_json::Value {
+    let out = self.command().arg("--json").args(args).output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+  }
+
+  fn status(&self) -> serde_json::Value {
+    self.json(&["runner", "status"])
+  }
+
+  fn task_pid(&self) -> Option<u32> {
+    self.runner.printed_pid("bravo")
+  }
+
+  /// The pid of the task once it runs, as another process than `was`.
+  fn new_task_pid(&self, was: Option<u32>) -> u32 {
+    let mut pid = None;
+    wait_until("the task's pid", || {
+      pid = self.task_pid();
+      pid.is_some() && pid != was
+    });
+    pid.unwrap()
+  }
+}
+
+impl Drop for Dekit {
+  // The runners of other projects too, which outlive a failed test.
+  fn drop(&mut self) {
+    let dekit = || self.command_of(Path::new(DEKIT));
+    let list = dekit().args(["--json", "runner", "list"]).output();
+    let list = list.map(|out| out.stdout).unwrap_or_default();
+    let list: Vec<serde_json::Value> =
+      serde_json::from_slice(&list).unwrap_or_default();
+    for root in list.iter().filter_map(|runner| runner["root"].as_str()) {
+      let _ = dekit().args(["-C", root, "runner", "stop"]).output();
+    }
+  }
+}
+
+/// A console on a terminal, and what the terminal shows.
+struct Console {
+  child: Child,
+  terminal: File,
+  screen: Arc<Mutex<Screen>>,
+}
+
+impl Console {
+  fn open(dekit: &Dekit) -> Self {
+    Self::start(dekit.command())
+  }
+
+  fn start(mut command: Command) -> Self {
+    let (terminal, console) = open_pty();
+    let side = || Stdio::from(console.try_clone().unwrap());
+    command.stdin(side()).stdout(side()).stderr(side());
+    unsafe {
+      command.pre_exec(|| {
+        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+          return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+      });
+    }
+    let child = command.spawn().unwrap();
+    let screen = Arc::new(Mutex::new(Screen::new(SIZE, 0)));
+    let (mut output, shown) = (terminal.try_clone().unwrap(), screen.clone());
+    std::thread::spawn(move || {
+      let mut buf = [0; 8192];
+      while let Ok(n @ 1..) = output.read(&mut buf) {
+        shown.lock().unwrap().process(&buf[..n]);
+      }
+    });
+    Console {
+      child,
+      terminal,
+      screen,
+    }
+  }
+
+  fn text(&self) -> String {
+    let frame = self.screen.lock().unwrap().frame();
+    (0..SIZE.height)
+      .map(|row| frame.row_text(row, 0, SIZE.width) + "\n")
+      .collect()
+  }
+
+  fn shows(&self, what: &str) {
+    let shown = || self.text().contains(what);
+    // Long: macOS scans each new binary before it runs, one at a time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !shown() {
+      let text = self.text();
+      assert!(
+        std::time::Instant::now() < deadline,
+        "no {what:?} in:\n{text}"
+      );
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  }
+
+  fn press(&mut self, keys: &str) {
+    self.terminal.write_all(keys.as_bytes()).unwrap();
+  }
+
+  fn show_all_projects(&mut self) {
+    self.press("pshow all projects");
+    self.shows("/ show all projects");
+    self.press("\r");
+  }
+
+  /// The task shown is the selected one.
+  fn selects(&self, task: &str, output: &str) {
+    self.shows(task);
+    self.shows(output);
+  }
+}
+
+impl Drop for Console {
+  fn drop(&mut self) {
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+fn open_pty() -> (File, OwnedFd) {
+  let (mut ours, mut theirs) = (0, 0);
+  let mut size = libc::winsize {
+    ws_row: SIZE.height,
+    ws_col: SIZE.width,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+  };
+  let opened = unsafe {
+    libc::openpty(
+      &mut ours,
+      &mut theirs,
+      std::ptr::null_mut(),
+      std::ptr::null_mut(),
+      &mut size,
+    )
+  };
+  assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+  // The console must not hold our end open.
+  unsafe { libc::fcntl(ours, libc::F_SETFD, libc::FD_CLOEXEC) };
+  unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) }
+}
+
+/// The development loop: a build with the version it had, then `U` and
+/// Enter. The task and the console's process go on, and the console comes
+/// back on the task it had selected.
+#[test]
+fn a_build_is_taken_by_the_runner_and_the_console() {
+  let dekit = Dekit::new("cub");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let (task, before) = (dekit.new_task_pid(None), dekit.status());
+  console.press("j");
+  console.selects("bravo", &format!("pid {task}"));
+
+  // Nothing is new yet.
+  console.press("U");
+  console.shows("Nothing to update.");
+  console.press("\r");
+
+  dekit.build();
+  assert_eq!(dekit.status()["restart_required"], true);
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  // The same process, on the task it had.
+  assert!(console.child.try_wait().unwrap().is_none());
+  console.selects("bravo", &format!("pid {task}"));
+
+  let after = dekit.status();
+  assert_eq!(after["restart_required"], false, "{after}");
+  assert_eq!(after["pid"], before["pid"]);
+  assert_ne!(after["stamp"], before["stamp"]);
+  assert_eq!(dekit.task_pid(), Some(task));
+  // Both are on the new build now.
+  console.press("U");
+  console.shows("Nothing to update.");
+  console.press("\r");
+
+  // Showing every project, it does so again in the next build.
+  console.show_all_projects();
+  console.shows("· 1 project");
+  console.shows(&format!("pid {task}"));
+  dekit.build();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  console.shows("· 1 project");
+  console.shows(&format!("pid {task}"));
+}
+
+/// A runner that can't switch live is offered a restart, which the
+/// console waits out even when it shows no other runner.
+#[test]
+fn a_runner_that_refuses_is_restarted_once_agreed() {
+  // `#` is no part of a runner reference, but can be in a path.
+  let dekit = Dekit::new("cu#r");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let (task, before) = (dekit.new_task_pid(None), dekit.status());
+  console.press("j");
+  console.selects("bravo", &format!("pid {task}"));
+
+  dekit.build_that_refuses();
+
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("too old");
+  console.shows("restart 1 runner, stops its tasks");
+  assert_eq!(
+    dekit.task_pid(),
+    Some(task),
+    "stopped before it was agreed to"
+  );
+  console.press("\r");
+  console.shows("Updated to a new build");
+  let again = dekit.new_task_pid(Some(task));
+  assert_ne!(dekit.status()["pid"], before["pid"]);
+  // On the task it had, though the restart emptied the list.
+  console.selects("bravo", &format!("pid {again}"));
+}
+
+/// The same in a console that has nothing new for itself, which stays.
+#[test]
+fn a_console_shows_a_restarted_runner_as_it_was() {
+  shows_a_restarted_runner_as_it_was(Dekit::new("cus"), false);
+}
+
+#[test]
+fn so_does_a_console_that_shows_all_projects() {
+  shows_a_restarted_runner_as_it_was(Dekit::new("cup"), true);
+}
+
+fn shows_a_restarted_runner_as_it_was(dekit: Dekit, all_projects: bool) {
+  let up = dekit.command().arg("up").output().unwrap();
+  assert!(up.status.success(), "{up:?}");
+  // Another project, restarted beside the one selected.
+  dekit.start_other(&dekit.exe);
+
+  let mut console = Console::start(dekit.command_of(Path::new(DEKIT)));
+  console.shows("bravo");
+  let task = dekit.new_task_pid(None);
+  console.press("j");
+  console.selects("bravo", &format!("pid {task}"));
+  if all_projects {
+    console.show_all_projects();
+    console.shows("· 2 projects");
+    console.shows("other");
+  }
+
+  dekit.build_that_refuses();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("restart 2 runners, stops their tasks");
+  console.press("\r");
+  console.shows("Updated 2 runners.");
+  let again = dekit.new_task_pid(Some(task));
+  console.selects("bravo", &format!("pid {again}"));
+}
+
+/// A dekit the script installed gets the release the page of the latest
+/// one redirects to, from the console.
+#[test]
+fn a_release_is_installed_from_the_console() {
+  let dekit = Dekit::new("cui");
+  // Not the build the release holds.
+  dekit.build();
+  let data = dekit.runner.data_dir();
+  std::fs::create_dir_all(&data).unwrap();
+  let receipt = format!("{}\n", dekit.exe.display());
+  std::fs::write(data.join("install"), receipt).unwrap();
+  let releases = dekit.runner.work.path.join("releases");
+  write_release(&releases.join("download/v99.0.0"), None);
+  let url = serve(releases);
+
+  let mut command = dekit.command();
+  command
+    .env("DEKIT_INSTALL_URL", format!("file://{INSTALLER}"))
+    .env("DEKIT_RELEASES_URL", url);
+  let mut console = Console::start(command);
+  console.shows("bravo");
+  let (task, before) = (dekit.new_task_pid(None), dekit.status());
+  let inode = || std::fs::metadata(&dekit.exe).unwrap().ino();
+  let installed = inode();
+
+  // By a click on the version, at the right end of the header.
+  let (x, y) = (SIZE.width - 3, 1);
+  console.press(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+  console.shows("→ 99.0.0  installs, then opens here");
+  console.press("\r");
+  // The release holds this very build.
+  console.shows("Updated to a new build");
+  assert_ne!(inode(), installed, "nothing was installed");
+  let after = dekit.status();
+  assert_eq!(after["pid"], before["pid"]);
+  assert_ne!(after["stamp"], before["stamp"]);
+  assert_eq!(dekit.task_pid(), Some(task));
+}
+
+/// Serves `releases` as GitHub does: `/latest` redirects to the page of
+/// v99.0.0, the rest are files.
+fn serve(releases: PathBuf) -> String {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("http://{}", listener.local_addr().unwrap());
+  let page = format!("{url}/tag/v99.0.0");
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      let mut stream = stream.unwrap();
+      let mut request = Vec::new();
+      let mut buf = [0; 1024];
+      while !request.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+          Ok(n @ 1..) => request.extend_from_slice(&buf[..n]),
+          _ => break,
+        }
+      }
+      let request = String::from_utf8_lossy(&request).into_owned();
+      let path = request.split_whitespace().nth(1).unwrap_or("/");
+      let (status, body) = match path {
+        "/latest" => (format!("302 Found\r\nLocation: {page}"), Vec::new()),
+        path => match std::fs::read(releases.join(&path[1..])) {
+          Ok(body) => ("200 OK".to_string(), body),
+          Err(_) => ("404 Not Found".to_string(), Vec::new()),
+        },
+      };
+      let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+      );
+      let _ = stream.write_all(head.as_bytes());
+      let _ = stream.write_all(&body);
+    }
+  });
+  url
+}
+
+/// A project deleted under its runner, which can't be started again: it
+/// is stopped, and the console goes on.
+#[test]
+fn a_runner_whose_folder_is_gone_is_stopped_once_agreed() {
+  let dekit = Dekit::new("cug");
+  let project = dekit.runner.work.path.join("deleted");
+  std::fs::create_dir_all(&project).unwrap();
+  std::fs::write(project.join("dekit.yaml"), "tasks: {}\n").unwrap();
+  let up = dekit.command().arg("up").arg(&project).output().unwrap();
+  assert!(up.status.success(), "{up:?}");
+  std::fs::remove_dir_all(&project).unwrap();
+  let runners = || {
+    let list = dekit.json(&["runner", "list"]);
+    list.as_array().unwrap().len()
+  };
+
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  assert_eq!(runners(), 2);
+  dekit.build_that_refuses();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("its folder is gone, so it can only stop");
+  console.shows("restart 1 runner, stop 1");
+  assert_eq!(runners(), 2, "stopped before it was agreed to");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  console.shows("bravo");
+  assert_eq!(runners(), 1);
+}
+
+/// A build that takes the runner over and then fails has killed its
+/// tasks: the console stays to say so, and starts the runner again.
+#[test]
+fn a_runner_that_dies_in_the_switch_is_started_again() {
+  let dekit = Dekit::new("cud");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let task = dekit.new_task_pid(None);
+
+  dekit.build_that_dies();
+
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("could not resume the runner");
+  assert_eq!(dekit.status()["status"], "failed");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  console.shows("bravo");
+  dekit.new_task_pid(Some(task));
+}
+
+/// One left as it died is not started by the new console, which has
+/// another to show.
+#[test]
+fn a_runner_that_dies_stays_so_if_it_is_skipped() {
+  let dekit = Dekit::new("cuk");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  dekit.start_other(Path::new(DEKIT));
+  console.show_all_projects();
+  console.shows("· 2 projects");
+
+  dekit.build_that_dies();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("could not resume the runner");
+  console.press("\x1b");
+  console.shows("Updated to a new build");
+  console.shows("· 1 project");
+  console.shows("zulu");
+  assert_eq!(dekit.status()["status"], "failed");
+}
+
+/// Puts an executable script at `path`, as a new file.
+fn replace(path: &Path, script: &str) {
+  use std::os::unix::fs::PermissionsExt;
+  let new = path.with_extension("new");
+  std::fs::write(&new, script).unwrap();
+  let mode = std::fs::Permissions::from_mode(0o755);
+  std::fs::set_permissions(&new, mode).unwrap();
+  std::fs::rename(&new, path).unwrap();
+}

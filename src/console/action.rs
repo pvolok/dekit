@@ -129,6 +129,8 @@ pub enum Action {
   /// What was done to the tasks here that dekit.yaml can be made to say,
   /// to save or leave.
   ShowSave,
+  /// What there is to update: this dekit, and each running runner.
+  ShowUpdate,
 
   CloseCurrentModal,
 
@@ -269,6 +271,7 @@ impl Action {
       Action::CopyTaskCommand => "Copy command".to_string(),
       Action::ShowReload => "Config changes, and reload".to_string(),
       Action::ShowSave => "Save to dekit.yaml".to_string(),
+      Action::ShowUpdate => "Update dekit".to_string(),
       Action::CloseCurrentModal => "Close current modal".to_string(),
       Action::ScrollUp { n, unit } => scroll_desc("up", *n, *unit),
       Action::ScrollDown { n, unit } => scroll_desc("down", *n, *unit),

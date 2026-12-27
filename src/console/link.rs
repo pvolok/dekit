@@ -75,13 +75,7 @@ impl Link {
   ) -> anyhow::Result<Link> {
     let hello =
       client_handshake_with(&mut sender, &mut receiver, Vec::new()).await?;
-    if !hello.has(FEATURE_WATCH) {
-      anyhow::bail!(
-        "the runner is dekit {}, older than this console: upgrade it with \
-         `dekit runner upgrade`",
-        hello.version
-      );
-    }
+    can_watch(&hello)?;
     let (requests, rx) = mpsc::unbounded_channel();
     tokio::spawn(serve_requests(sender, receiver, rx));
     Ok(Link {
@@ -98,7 +92,7 @@ impl Link {
     self.inner.runner.as_ref()
   }
 
-  /// What the runner said of itself.
+  /// What the runner said of itself as the link was made.
   pub fn hello(&self) -> &Hello {
     &self.inner.hello
   }
@@ -158,6 +152,17 @@ impl Link {
     });
     watch.abort_handle()
   }
+}
+
+fn can_watch(hello: &Hello) -> anyhow::Result<()> {
+  if !hello.has(FEATURE_WATCH) {
+    anyhow::bail!(
+      "the runner is dekit {}, older than this console: upgrade it with \
+       `dekit runner upgrade`",
+      hello.version
+    );
+  }
+  Ok(())
 }
 
 fn lost() -> anyhow::Error {
@@ -225,6 +230,8 @@ async fn serve_requests(
 /// again finds.
 #[derive(Debug)]
 pub enum RunnerEvent {
+  /// The runner's dekit version: it can be replaced live.
+  Version(String),
   /// The list as it is: in place of whatever was known of it.
   Tasks(WatchTasksEvent),
   /// A task, new or as it is now, and where it is listed.
@@ -251,7 +258,9 @@ async fn watch(
   link: &Link,
   events: &impl Fn(RunnerEvent),
 ) -> anyhow::Result<bool> {
-  let (mut sender, mut receiver, _) = link.session(Vec::new()).await?;
+  let (mut sender, mut receiver, hello) = link.session(Vec::new()).await?;
+  can_watch(&hello)?;
+  events(RunnerEvent::Version(hello.version));
   let (method, params) = RpcRequest::Watch { target: None }.to_wire();
   sender
     .send_ctl(CtlMsg::Request(Request {

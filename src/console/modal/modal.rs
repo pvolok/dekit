@@ -10,6 +10,11 @@ pub enum ModalResult {
   /// Keep the modal open, run the commands one after another, and tell
   /// it how that went (`Modal::issued`).
   Issue(Vec<Command>),
+  /// Close the modal, saying this.
+  CloseWith(String),
+  /// Keep the modal open, carry a step of an update out, and tell it how
+  /// that went (`Modal::update`).
+  Update(super::update::UpdateStep),
   /// Close the modal and carry the reload out as chosen.
   ApplyReload(Box<crate::reload::Plan>),
   /// Close the modal and show what can be saved to dekit.yaml, of the
@@ -84,6 +89,11 @@ pub trait Modal: Send {
 
   /// The text it asked to edit, as the editor left it, or why not.
   fn edited(&mut self, _edited: Result<String, String>) {}
+
+  /// How a step of the update it asked for went.
+  fn update(&mut self, _event: super::update::UpdateEvent) -> ModalResult {
+    ModalResult::Keep
+  }
 
   /// What the runner gives a task added now where its entry says
   /// nothing.

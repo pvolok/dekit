@@ -6,7 +6,7 @@ pub mod main;
 pub mod output;
 pub(crate) mod rpc_client;
 pub mod server;
-mod update;
+pub(crate) mod update;
 pub mod wait;
 pub mod wait_client;
 pub mod watch;

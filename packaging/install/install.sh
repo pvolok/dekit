@@ -96,6 +96,9 @@ main() {
   mkdir -p "$install_dir"
   cp "$tmp_dir/dekit" "$new"
   chmod 755 "$new"
+  # The release's own time: dekit tells by it that the same release put
+  # there again is nothing new.
+  touch -r "$tmp_dir/dekit" "$new" || true
   mv -f "$new" "$install_dir/dekit"
 
   # The receipt lets this binary run `dekit update`.

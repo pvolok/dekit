@@ -1,3 +1,16 @@
+## Unreleased
+
+- Update dekit from the console: press `U` or click the version in the
+  header. It installs the latest release, switches the running runners to
+  it live, and reopens the console
+- `dekit update` and `dekit runner upgrade --all` switch every runner whose
+  dekit file has changed, even if the version is the same
+- `dekit down <path>` stops a runner whose folder was deleted
+- Linux: script tasks still start after the runner's dekit file was
+  replaced
+- dekit refuses to use a `/tmp/dekit-<uid>` folder that belongs to another
+  user
+
 ## 0.12.1 - 2026-12-22
 
 - GitHub releases and canary builds now include a static Linux ARMv7

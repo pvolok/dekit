@@ -43,6 +43,7 @@ without asking. The other keys are in |config/user|.
 The console runs in `dekit`, not in the runner: it talks to the runner
 as any client does. A runner older than the console can't be shown:
 the console asks you to bring it up to date with |cli/runner/upgrade|.
+`<U>` updates dekit, the runners and the console: |cli/update|.
 
 `--name` makes the terminal a view, so another program can show a
 different task in it without the terminal closing: |cli/view|. A view

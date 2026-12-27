@@ -8,12 +8,14 @@ use tokio::time::{Instant, sleep};
 
 use crate::{
   attach_client::{AttachArgs, AttachEnd, client_main, no_views},
+  binary,
   command::Command,
   config::task::is_script,
   console::{
     app::{self as console, Setup},
     host::{Ended, run_on_terminal},
     link::{Link, socket_connector},
+    reopen::{self, Reopen, View},
   },
   dekit::{
     completions::{self, Shell},
@@ -24,6 +26,7 @@ use crate::{
     },
     rpc_client::{RpcConn, rpc_request},
     server::run_server,
+    update::{switch_runner, update, upgrade_all},
     wait_client::{cli_wait, timeout_ms},
   },
   js::js_vm::JsVm,
@@ -32,7 +35,7 @@ use crate::{
     ActResult, RpcRequest, RpcState, RpcWhy, ScreenResult, TaskListResult,
     WaitFor,
     ctl::{RpcError, codes},
-    rpc::{UpgradeResult, ViewsResult},
+    rpc::ViewsResult,
   },
   reload::{ChangeKind, ReloadResult},
   runner::{
@@ -539,106 +542,6 @@ fn running_record(
   }
 }
 
-/// Replaces the runner live with `binary`; the reply comes from the new
-/// image. A resume that fails after the switch records why, then exits.
-async fn switch_runner(
-  runner: &RunnerSpec,
-  binary: &Path,
-) -> anyhow::Result<UpgradeResult> {
-  let request = RpcRequest::Upgrade {
-    binary: binary.to_string_lossy().into_owned(),
-  };
-  match rpc_request(runner, request, false).await {
-    Ok(result) => Ok(serde_json::from_value(result)?),
-    Err(err) => match lockfile::get_runner_state(runner)? {
-      lockfile::RunnerState::Failed(error) => anyhow::bail!("{error}"),
-      lockfile::RunnerState::Absent
-      | lockfile::RunnerState::Starting
-      | lockfile::RunnerState::Ready(_)
-      | lockfile::RunnerState::Stale(_) => Err(err),
-    },
-  }
-}
-
-/// Switches every running runner that runs an older version of this
-/// binary, which is what an update leaves behind. Runners on another
-/// binary follow their own kernel.
-async fn upgrade_all(out: &Output) -> anyhow::Result<()> {
-  let exe = dunce::canonicalize(std::env::current_exe()?)?;
-  let version = env!("CARGO_PKG_VERSION");
-  let mut results = Vec::new();
-  let mut failed = false;
-  for info in lockfile::list_runners()? {
-    if !info.is_running {
-      continue;
-    }
-    let record = info.contents;
-    let root = &record.root;
-    let was = &record.version;
-    let mut error = None;
-    let (result, note) = if Path::new(&record.binary) != exe {
-      (
-        "kept",
-        format!("Kept {root} on dekit {was} ({}).", record.binary),
-      )
-    } else if was == version {
-      ("current", format!("{root} already runs dekit {version}."))
-    } else if cfg!(windows) {
-      (
-        "restart_needed",
-        format!(
-          "{root} runs dekit {was} until its runner restarts (`dekit down`, then `dekit up`)."
-        ),
-      )
-    } else {
-      let switched =
-        match RunnerSpec::exact(record.kind.clone(), Path::new(root)) {
-          Ok(runner) => switch_runner(&runner, &exe).await,
-          Err(err) => Err(err),
-        };
-      match switched {
-        Ok(_) => (
-          "upgraded",
-          format!("Upgraded {root} from dekit {was} to {version}."),
-        ),
-        Err(err) => {
-          error = Some(format!("{err:#}"));
-          ("failed", format!("Could not upgrade {root}: {err:#}"))
-        }
-      }
-    };
-    if error.is_some() {
-      failed = true;
-      if !out.json {
-        out.error(&note);
-      }
-    } else if !out.json {
-      let styled = match result {
-        "upgraded" => out.stdout.green(&note),
-        "restart_needed" => out.stdout.yellow(&note),
-        _ => out.stdout.dim(&note),
-      };
-      out.writeln_stdout(&styled)?;
-    }
-    results.push(serde_json::json!({
-      "kind": record.kind,
-      "root": root,
-      "result": result,
-      "version": if result == "upgraded" { version } else { was },
-      "error": error,
-    }));
-  }
-  if out.json {
-    out.emit_json(&results)?;
-  } else if results.is_empty() {
-    out.writeln_stdout(&out.stdout.dim("No runners are running."))?;
-  }
-  if failed {
-    anyhow::bail!("could not upgrade every runner");
-  }
-  Ok(())
-}
-
 /// What to say when a runner is behind its selected kernel: another
 /// binary is selected, or an update replaced this one under the runner.
 fn upgrade_hint(
@@ -651,14 +554,19 @@ fn upgrade_hint(
       selected.display()
     ));
   }
-  let version = env!("CARGO_PKG_VERSION");
-  let this = std::env::current_exe().and_then(dunce::canonicalize);
-  if record.version != version && this.is_ok_and(|exe| exe == selected) {
-    return Some(format!(
-      "The kernel is now dekit {version}; run `dekit runner upgrade` to switch live."
-    ));
+  // What this process runs: a runner is not to go to what replaced it.
+  let this = binary::this().ok().filter(|this| this.path == selected)?;
+  if record.runs(&this.build) {
+    return None;
   }
-  None
+  let version = &this.build.version;
+  let what = match record.version == *version {
+    true => "another build of dekit",
+    false => "dekit",
+  };
+  Some(format!(
+    "The kernel is now {what} {version}; run `dekit runner upgrade` to switch live."
+  ))
 }
 
 async fn start_runner(runner: &RunnerSpec, out: &Output) -> anyhow::Result<()> {
@@ -977,8 +885,12 @@ async fn view_verb(
   }
 }
 
-/// Runs the console here, on `runner`.
-async fn console(runner: RunnerSpec, start: bool) -> anyhow::Result<()> {
+/// Runs the console here, on `runner`, showing `view`.
+async fn console(
+  runner: RunnerSpec,
+  start: bool,
+  view: View,
+) -> anyhow::Result<()> {
   let (sender, receiver) = connect_client_socket(&runner, start).await?;
   let connector = socket_connector(runner.clone());
   let link =
@@ -992,11 +904,14 @@ async fn console(runner: RunnerSpec, start: bool) -> anyhow::Result<()> {
       caps,
       links: vec![link],
       follow_user_config: true,
+      view,
     })
   })
   .await?;
-  if let Ended::Closed(why) = ended {
-    eprintln!("dekit: {why}");
+  match ended {
+    Ended::Left => (),
+    Ended::Closed(why) => eprintln!("dekit: {why}"),
+    Ended::Reopen(reopen) => return Err(reopen.exec()),
   }
   Ok(())
 }
@@ -1337,7 +1252,7 @@ pub fn cli() -> ClapCommand {
             .action(clap::ArgAction::SetTrue)
             .conflicts_with_all(["runner", "binary"])
             .help(
-              "Upgrade every runner that runs an older version of this binary",
+              "Upgrade every runner whose binary was replaced since it started",
             ),
         ),
       ClapCommand::new("restart")
@@ -1653,20 +1568,33 @@ fn cli_for_run(color: ColorMode) -> ClapCommand {
   annotate(cli(), "").color(color.to_clap())
 }
 
+/// What has to be done before anything else, on the process's only
+/// thread. Returns the console `dekit_main` is to go on with, if any.
+pub fn before_threads() -> Option<Reopen> {
+  // Before an update can replace the file. Whoever needs it reports an
+  // error.
+  let _ = binary::this();
+  // SAFETY: there is no other thread.
+  unsafe { reopen::take_from_env() }
+}
+
 /// Runs the dekit CLI and returns its exit code. An error is reported
 /// with the output settings the command ran with: what clap parsed, not
 /// another reading of argv, where a script's or mprocs' own args may
 /// look like dekit flags.
-pub async fn dekit_main() -> i32 {
+pub async fn dekit_main(reopen: Option<Reopen>) -> i32 {
   // Text until the command line is parsed.
   let mut out = Output::new(ColorMode::Auto, false);
-  match run(&mut out).await {
+  match run(&mut out, reopen).await {
     Ok(()) => 0,
     Err(err) => out.report_error(&err),
   }
 }
 
-async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
+async fn run(
+  out_slot: &mut Output,
+  reopen: Option<Reopen>,
+) -> anyhow::Result<()> {
   // Started through an `mprocs` link: the same as `dekit mprocs`.
   let mut args = std::env::args_os();
   let name = args.next().map(PathBuf::from);
@@ -1687,6 +1615,11 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
   if raw_args.first().map(String::as_str) == Some("__complete") {
     completions::run_dynamic(&raw_args[1..]).await;
     return Ok(());
+  }
+
+  // In place of an earlier console, whose command line it still has.
+  if let Some(reopen) = reopen {
+    return console(reopen.runner, true, reopen.view).await;
   }
 
   // Clap prints its own parse errors; only their color comes from argv.
@@ -1743,7 +1676,9 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
             return Err(enrich_target_error(&runner, &typed, err).await);
           }
         }
-        None => console(resolve_runner(&matches)?, start).await?,
+        None => {
+          console(resolve_runner(&matches)?, start, View::default()).await?
+        }
       }
     }
     Some(("spawn", sub_m)) => {
@@ -2358,7 +2293,7 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
         let path = set_m
           .get_one::<String>("path")
           .map(PathBuf::from)
-          .unwrap_or(std::env::current_exe()?);
+          .unwrap_or(binary::this()?.path.clone());
         let path = set_default_binary(&path)?;
         if out.json {
           out.emit_json(&serde_json::json!({ "default": path }))?;
@@ -2381,7 +2316,7 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
     },
     Some(("update", sub_m)) => {
       let version = sub_m.get_one::<String>("release").map(String::as_str);
-      crate::dekit::update::update(version, out)?;
+      update(version, out).await?;
     }
     Some((arg, _sub_m)) => {
       return Err(unknown_command_error(arg).into());
@@ -2426,7 +2361,7 @@ async fn run(out_slot: &mut Output) -> anyhow::Result<()> {
               .await?;
           }
         }
-        console(runner, true).await?;
+        console(runner, true, View::default()).await?;
       }
     }
   }

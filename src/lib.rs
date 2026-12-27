@@ -1,4 +1,5 @@
 mod attach_client;
+mod binary;
 mod cfg;
 mod clipboard;
 mod command;

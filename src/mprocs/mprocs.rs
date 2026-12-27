@@ -287,6 +287,7 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
           caps,
           links: vec![link],
           follow_user_config: false,
+          view: Default::default(),
         });
         let app = started.app.clone();
         tokio::spawn(async move {
@@ -303,7 +304,7 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
       let _ = kernel_handle.await;
       drop(logger);
       match ret? {
-        Ended::Left => Ok(()),
+        Ended::Left | Ended::Reopen(_) => Ok(()),
         Ended::Closed(why) => {
           eprintln!("mprocs: {why}");
           Ok(())

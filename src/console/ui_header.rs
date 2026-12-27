@@ -11,15 +11,16 @@ const LOGO: &str = " ≡ dekit ";
 /// How far a hovered cell's background moves toward the text color.
 const HOVER: u8 = 24;
 
-/// What the header bar shows: the runner the console lives in and the
-/// dekit versions of the clients attached.
+/// What the header bar shows: the runner in focus, and the dekit versions
+/// of it and of the console.
 pub struct HeaderInfo<'a> {
   pub runner: Option<&'a RunnerSpec>,
   /// How many projects the list shows, when it shows every one.
   pub projects: Option<usize>,
   /// The runner's own dekit version.
   pub version: &'a str,
-  pub client_versions: Vec<&'a str>,
+  /// The console's.
+  pub client_version: &'a str,
   /// Where the mouse is, for the hover highlight.
   pub hover: Option<(u16, u16)>,
   /// A control drawn highlighted whatever the mouse does: the one whose
@@ -43,6 +44,8 @@ pub struct HeaderHits {
   /// "config changed", or "config error", and "changed here"; a click
   /// opens the config changes, or says why the config does not load.
   pub config: [Option<Rect>; 2],
+  /// The versions; a click opens what there is to update.
+  pub version: Option<Rect>,
 }
 
 /// The name a runner goes by in the bar: its root's last component, or
@@ -82,30 +85,23 @@ pub fn render_header(
 
   // Right side first, so the left gets whatever is left.
   let mut line = area;
-  let mut right: Vec<(String, Style)> = Vec::new();
-  let mut others: Vec<&str> = info
-    .client_versions
-    .iter()
-    .copied()
-    .filter(|v| *v != info.version)
-    .collect();
-  others.sort_unstable();
-  others.dedup();
-  if info.client_versions.len() > 1 {
-    right.push((format!("{} attached", info.client_versions.len()), dim));
-    right.push(("  ".to_string(), dim));
-  }
-  if !others.is_empty() {
-    right.push((
-      format!("client v{} ≠ ", others.join(", v")),
-      on_bg(block.key),
-    ));
+  let mut right: Vec<(String, Style)> = vec![(" ".to_string(), dim)];
+  if info.client_version != info.version {
+    let client = format!("client v{} ≠ ", info.client_version);
+    right.push((client, on_bg(block.key)));
   }
   right.push((format!("v{} ", info.version), dim));
   let right_w: usize = right.iter().map(|(s, _)| s.width()).sum();
   let mut right_area = line.take_right(right_w.min(line.width as usize) as u16);
-  for (s, attrs) in &right {
-    grid.draw_text(right_area.take_left(s.width() as u16), s, *attrs);
+  // `dekit mprocs` is no dekit to update.
+  hits.version = info.runner.is_some().then_some(right_area);
+  let lit = hits.version.is_some_and(hovered);
+  for (s, style) in &right {
+    let mut style = *style;
+    if lit {
+      style = style.bg(block.header_bg.blend(block.text, HOVER).into());
+    }
+    grid.draw_text(right_area.take_left(s.width() as u16), s, style);
   }
 
   let logo = line.take_left(LOGO.width() as u16);
@@ -221,7 +217,7 @@ mod tests {
       runner,
       projects: None,
       version: "0.10.1",
-      client_versions: vec!["0.10.1"],
+      client_version: "0.10.1",
       hover,
       held: None,
       config_changes: 0,
@@ -356,17 +352,17 @@ mod tests {
   }
 
   #[test]
-  fn flags_clients_on_another_version() {
+  fn tells_the_two_versions_apart_and_offers_an_update() {
     let mut grid = grid(70);
     let runner = spec(RunnerKind::Host, "/home/me/.config/dekit/host");
-    render_header(
+    let hits = render_header(
       grid.area(),
       &mut grid,
       &HeaderInfo {
         runner: Some(&runner),
         projects: None,
         version: "0.10.1",
-        client_versions: vec!["0.9.6", "0.10.1", "0.9.6"],
+        client_version: "0.9.6",
         hover: None,
         held: None,
         config_changes: 0,
@@ -377,10 +373,10 @@ mod tests {
     );
     let row = row_text(&grid);
     assert!(row.starts_with(" ≡ dekit  host   "), "{row:?}");
-    assert!(
-      row.ends_with("  3 attached  client v0.9.6 ≠ v0.10.1 "),
-      "{row:?}"
-    );
+    let versions = " client v0.9.6 ≠ v0.10.1 ";
+    assert!(row.ends_with(versions), "{row:?}");
+    let width = versions.width() as u16;
+    assert_eq!(hits.version, Some(Rect::new(70 - width, 0, width, 1)));
   }
 
   #[test]
@@ -394,6 +390,6 @@ mod tests {
     );
     assert_eq!(row_text(&grid), " ≡ dekit    v0.10.1 ");
     assert_eq!(hits.logo, Some(Rect::new(0, 0, 9, 1)));
-    assert_eq!(hits.runner, None);
+    assert_eq!((hits.runner, hits.version), (None, None));
   }
 }

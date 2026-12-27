@@ -16,7 +16,8 @@ A runner that crashed or was killed saved nothing, and one stopped with
 `dekit.yaml`.
 
 `down` takes a runner, not a target: `host`, `project`, or a path to a
-project root (|cli/runner|). To stop tasks and keep the runner, use
+project root (|cli/runner|), which still names a running runner once the
+folder itself is deleted. To stop tasks and keep the runner, use
 |cli/stop|; `dekit stop '**'` stops all of them. How `stop` differs from
 `veto` and `kill` is on |start/targets|.
 

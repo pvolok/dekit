@@ -468,3 +468,38 @@ async fn a_second_quit_kills_what_is_left() {
   quit(2).await;
   wait_until("the rest to end", || !runs());
 }
+
+/// A project's folder can be deleted under its runner, which is still
+/// told by it, here through a symlink, until it stops.
+#[test]
+fn down_stops_a_runner_whose_folder_is_gone() {
+  let runner = TestRunner::new("dg");
+  let (real, link) =
+    (runner.work.path.join("real"), runner.work.path.join("link"));
+  std::fs::create_dir_all(real.join("project")).unwrap();
+  std::os::unix::fs::symlink(&real, &link).unwrap();
+  let project = link.join("project");
+  let run = |args: &[&str]| {
+    let out = runner.raw_cmd().args(args).arg(&project).output();
+    out.unwrap()
+  };
+  std::fs::write(
+    project.join("dekit.yaml"),
+    "tasks: {alpha: {cmd: [sleep, '600'], autostart: true}}\n",
+  )
+  .unwrap();
+  let up = run(&["up"]);
+  assert!(up.status.success(), "{}", stderr(&up));
+  std::fs::remove_dir_all(real.join("project")).unwrap();
+
+  let status = run(&["--json", "runner", "status"]);
+  let status: serde_json::Value =
+    serde_json::from_slice(&status.stdout).unwrap();
+  assert_eq!(status["status"], "running", "{status}");
+  let down = run(&["--json", "down"]);
+  let down: serde_json::Value = serde_json::from_slice(&down.stdout).unwrap();
+  assert_eq!(down["stopped"], true, "{down}");
+  // It is no runner's folder any more.
+  let again = run(&["down"]);
+  assert!(stderr(&again).contains("invalid runner root"), "{again:?}");
+}

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,10 @@ use lib::runner::socket::connect_socket;
 use lib::term::{Geometry, TermEvent, key::Key};
 
 pub const DEKIT: &str = env!("CARGO_BIN_EXE_dekit");
+pub const INSTALLER: &str = concat!(
+  env!("CARGO_MANIFEST_DIR"),
+  "/../packaging/install/install.sh"
+);
 
 /// Unique temp dir, removed on drop.
 pub struct TmpDir {
@@ -59,7 +63,7 @@ impl TestRunner {
 
   pub fn start_runner(&self) {
     let out = self.run(&["runner", "start"]);
-    assert!(out.status.success(), "runner start: {}", stderr_of(&out));
+    assert!(out.status.success(), "runner start: {out:?}");
   }
 
   pub fn cmd(&self, args: &[&str]) -> Command {
@@ -70,13 +74,36 @@ impl TestRunner {
 
   /// The isolated test environment without a preselected runner.
   pub fn raw_cmd(&self) -> Command {
-    let mut cmd = Command::new(DEKIT);
+    self.raw_cmd_of(Path::new(DEKIT))
+  }
+
+  /// `raw_cmd`, with the dekit at `exe`.
+  pub fn raw_cmd_of(&self, exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
     cmd
       .env_remove("DEKIT_DATA_DIR")
       .env("XDG_RUNTIME_DIR", self.runtime.path.join("run"))
       .env("XDG_CONFIG_HOME", self.runtime.path.join("config"))
       .env("XDG_DATA_HOME", self.runtime.path.join("data"));
     cmd
+  }
+
+  /// A copy of dekit in a directory of its own, for another to replace.
+  /// Not a hard link: macOS kills some of the programs started from one.
+  pub fn own_dekit(&self) -> PathBuf {
+    let bin = self.work.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(DEKIT, bin.join("dekit")).unwrap();
+    std::fs::canonicalize(bin.join("dekit")).unwrap()
+  }
+
+  /// The pid the task printed as `pid N`, once it has.
+  pub fn printed_pid(&self, task: &str) -> Option<u32> {
+    let screen = self.ok(&["screen", task]);
+    // The line being written when the screen is taken can be cut short;
+    // the longest is whole.
+    let pids = screen.lines().filter_map(|l| l.trim().strip_prefix("pid "));
+    pids.max_by_key(|pid| pid.len())?.trim().parse().ok()
   }
 
   /// Where the runner's records and socket are.
@@ -117,6 +144,38 @@ impl TestRunner {
   pub fn yaml(&self, body: &str) {
     std::fs::write(self.work.path.join("dekit.yaml"), body).unwrap();
   }
+}
+
+/// Writes this build to `dir` as a release has it: the archive for this
+/// platform and its checksum, or `sums` in place of that.
+#[cfg(unix)]
+pub fn write_release(dir: &Path, sums: Option<&str>) {
+  use sha2::{Digest, Sha256};
+
+  let (cpu, os) = match (std::env::consts::OS, std::env::consts::ARCH) {
+    ("linux", "arm") => ("armv7", "unknown-linux-musleabihf"),
+    ("macos", cpu) => (cpu, "apple-darwin"),
+    (_, cpu) => (cpu, "unknown-linux-musl"),
+  };
+  let asset = format!("dekit-{cpu}-{os}.tar.gz");
+  std::fs::create_dir_all(dir).unwrap();
+  let tar = Command::new("tar")
+    .arg("-czf")
+    .arg(dir.join(&asset))
+    .arg("-C")
+    .arg(Path::new(DEKIT).parent().unwrap())
+    .arg("dekit")
+    .status()
+    .unwrap();
+  assert!(tar.success());
+  let sum = match sums {
+    Some(sum) => sum.to_string(),
+    None => Sha256::digest(std::fs::read(dir.join(&asset)).unwrap())
+      .iter()
+      .map(|byte| format!("{byte:02x}"))
+      .collect(),
+  };
+  std::fs::write(dir.join("SHA256SUMS"), format!("{sum}  {asset}\n")).unwrap();
 }
 
 pub fn wait_until(what: &str, mut check: impl FnMut() -> bool) {

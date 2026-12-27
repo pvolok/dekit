@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::console::app::{AppMsg, HostMsg, Started};
+use crate::console::reopen::Reopen;
 use crate::term::{Painter, TermEvent, vt::emit};
 use crate::term_driver::TermDriver;
 
@@ -16,6 +17,8 @@ pub enum Ended {
   Left,
   /// What it showed went away, with why.
   Closed(String),
+  /// Another dekit is to go on in its place.
+  Reopen(Reopen),
 }
 
 /// Runs a console on this process's terminal until it ends. `start`
@@ -62,13 +65,10 @@ async fn terminal_loop(
               urgency,
             } => term.notify_protocol().emit(&mut out, &title, &body, urgency),
             HostMsg::Copy(text) => copy(&mut out, text, remote),
-            HostMsg::Exit(why) => {
+            HostMsg::Exit(ended) => {
               stdout.write_all(&out).await?;
               stdout.flush().await?;
-              return Ok(match why {
-                None => Ended::Left,
-                Some(why) => Ended::Closed(why),
-              });
+              return Ok(ended);
             }
           }
         }

@@ -120,6 +120,11 @@ impl App {
     self.modal_runner = None;
   }
 
+  /// The modal that was opened as number `seq`, while it is open.
+  pub(super) fn modal_at(&mut self, seq: u64) -> Option<&mut Box<dyn Modal>> {
+    self.modal.as_mut().filter(|_| self.modal_seq == seq)
+  }
+
   /// `open`, for a modal whose commands go to `runner`.
   fn open_for(&mut self, runner: RunnerId, modal: Box<dyn Modal>) {
     self.open(modal);
@@ -165,12 +170,12 @@ impl App {
     for path in added {
       self.state.tasks.select_path(&path);
     }
-    match &mut self.modal {
-      Some(modal) if issuer == self.modal_seq => {
+    match self.modal_at(issuer) {
+      Some(modal) => {
         let result = modal.issued(result);
         self.modal_result(result);
       }
-      Some(_) | None => {
+      None => {
         if let Err(err) = result {
           self.toast(err.message, true);
         }
@@ -186,6 +191,11 @@ impl App {
     match result {
       ModalResult::Keep => (),
       ModalResult::Close => self.modal = None,
+      ModalResult::CloseWith(text) => {
+        self.modal = None;
+        self.toast(text, false);
+      }
+      ModalResult::Update(step) => self.update_step(step),
       ModalResult::Run(action) => {
         self.modal = None;
         self.handle_action(action);
@@ -241,9 +251,7 @@ impl App {
       move || render.post(|app| app.dirty = true),
       move |edited| {
         poster.post(move |app| {
-          if issuer == app.modal_seq
-            && let Some(modal) = &mut app.modal
-          {
+          if let Some(modal) = app.modal_at(issuer) {
             modal.edited(edited.map_err(|err| format!("{err:#}")));
             app.dirty = true;
           }
@@ -377,8 +385,8 @@ impl App {
     let seq = self.modal_seq;
     self.spawn(async move {
       let result = link.ask::<DefaultsResult>(RpcRequest::Defaults {}).await;
-      move |app: &mut App| match (result, &mut app.modal) {
-        (Ok(result), Some(modal)) if app.modal_seq == seq => {
+      move |app: &mut App| match (result, app.modal_at(seq)) {
+        (Ok(result), Some(modal)) => {
           modal.defaults(&result.defaults);
           app.dirty = true;
         }

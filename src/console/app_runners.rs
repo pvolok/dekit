@@ -35,7 +35,7 @@ use crate::runner::{RunnerSpec, lockfile};
 use crate::target::Target;
 use crate::tasks_diff::TasksDiff;
 
-use super::{App, AppMsg, list_path};
+use super::{App, AppMsg, Ended, list_path};
 
 /// How often the console looks for runners started since.
 const TICK: Duration = Duration::from_secs(2);
@@ -52,6 +52,10 @@ pub struct RunnerId(pub(crate) u64);
 pub struct Runner {
   pub id: RunnerId,
   pub link: Link,
+  /// The runner's dekit version, as it last said.
+  pub version: String,
+  /// Set once it is gone, until it is let go.
+  pub lost: Option<Lost>,
   /// The group its tasks are under; empty when its tasks are at the top.
   pub name: String,
   /// The folder in the list that its group is, while it has one.
@@ -69,6 +73,9 @@ pub struct Runner {
   /// Its path to select once its list comes in.
   select: Option<String>,
 }
+
+/// Why a runner is gone, unless it quit.
+pub struct Lost(pub Option<String>);
 
 /// A runner's list order, by its own ids: what each task and folder is
 /// listed right after, none for the first.
@@ -125,7 +132,12 @@ impl App {
 
   /// Shows a runner: in the list by name, whatever order the runners
   /// answer in, its group collapsed unless it is the first shown.
-  pub(super) fn add_runner(&mut self, link: Link) -> RunnerId {
+  /// `select` is its path to select.
+  pub(super) fn add_runner(
+    &mut self,
+    link: Link,
+    select: Option<String>,
+  ) -> RunnerId {
     self.next_runner += 1;
     let id = RunnerId(self.next_runner);
     let key = list_key(&link);
@@ -151,7 +163,9 @@ impl App {
     });
     let runner = Runner {
       id,
+      version: link.hello().version.clone(),
       link,
+      lost: None,
       name,
       folder,
       local: HashMap::new(),
@@ -160,7 +174,7 @@ impl App {
       status_dirty: true,
       status_running: false,
       watch,
-      select: None,
+      select,
     };
     self.runners.insert(at, runner);
     id
@@ -169,11 +183,15 @@ impl App {
   /// Shows a runner opened by hand: one the console opened on, or picked
   /// to be shown. It is a project used recently, as one shown because it
   /// runs is not.
-  pub(super) fn open_runner(&mut self, link: Link) -> RunnerId {
+  pub(super) fn open_runner(
+    &mut self,
+    link: Link,
+    select: Option<String>,
+  ) -> RunnerId {
     if let Some(spec) = link.runner().cloned() {
       tokio::task::spawn_blocking(move || crate::runner::recent::touch(&spec));
     }
-    self.add_runner(link)
+    self.add_runner(link, select)
   }
 
   /// Shows a runner picked to be shown, selecting it: in place of the one
@@ -183,19 +201,38 @@ impl App {
       for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
         self.drop_runner(id);
       }
-      self.open_runner(link);
+      self.open_runner(link, None);
       return;
     }
-    let id = self.open_runner(link);
-    if let Some(runner) = self.runner(id) {
+    let id = self.open_runner(link, None);
+    self.select_runner(id);
+  }
+
+  /// Selects a runner's group, open, when the list shows every runner.
+  fn select_runner(&mut self, id: RunnerId) {
+    if self.state.all_projects
+      && let Some(runner) = self.runner(id)
+    {
       let name = runner.name.clone();
       self.state.tasks.select_path(&name);
       self.state.tasks.expand();
     }
   }
 
+  /// Shows a runner started again, by a link to it, as what it was shown
+  /// as before.
+  pub(super) fn relink(&mut self, id: RunnerId, link: Link) {
+    let focused = self.focused().is_some_and(|runner| runner.id == id);
+    let select = self.selected_remote().filter(|_| focused);
+    self.drop_runner(id);
+    let id = self.add_runner(link, select);
+    if focused {
+      self.select_runner(id);
+    }
+  }
+
   /// Stops showing a runner.
-  fn drop_runner(&mut self, id: RunnerId) {
+  pub(super) fn drop_runner(&mut self, id: RunnerId) {
     let Some(at) = self.runners.iter().position(|runner| runner.id == id)
     else {
       return;
@@ -209,6 +246,40 @@ impl App {
       self.state.tasks.remove(folder);
     }
     self.sync_status();
+  }
+
+  /// Why a runner is gone, if it is: more than its link could tell.
+  pub(super) fn explain_lost(&mut self, id: RunnerId, why: String) {
+    let runner = self.runner_mut(id);
+    if let Some(lost) = runner.and_then(|runner| runner.lost.as_mut()) {
+      *lost = Lost(Some(why));
+    }
+  }
+
+  /// Stops showing the runners that are gone, and leaves once none is
+  /// shown. In an update a runner can be gone only for the time being.
+  pub(super) fn let_go(&mut self) {
+    if self.is_updating() {
+      return;
+    }
+    let mut last = None;
+    while let Some(runner) = self.runners.iter_mut().find(|r| r.lost.is_some())
+    {
+      let id = runner.id;
+      let why = runner.lost.take().and_then(|Lost(why)| why);
+      let name = runner.link.runner();
+      let name = name.map_or("the runner".to_string(), runner_name);
+      self.drop_runner(id);
+      match &why {
+        Some(why) => self.toast(format!("Lost {name}: {why}"), true),
+        None => self.toast(format!("{name} stopped."), false),
+      }
+      last = why.or(last);
+    }
+    if self.runners.is_empty() {
+      let why = last.unwrap_or_else(|| "the runner stopped".into());
+      self.exit(Ended::Closed(why));
+    }
   }
 
   /// The runner the selection is in, or the first.
@@ -264,6 +335,18 @@ impl App {
         .as_str()
         .strip_prefix(&format!("{}/", runner.name))
         .map(str::to_string),
+    }
+  }
+
+  /// The selected path, as its runner has it: none for a runner's group.
+  /// Until the runner's list comes in, the path to select then.
+  pub(super) fn selected_remote(&self) -> Option<String> {
+    if let Some(path) = self.focused().and_then(|r| r.select.as_ref()) {
+      return Some(path.clone());
+    }
+    match self.state.tasks.selected()? {
+      (_, Node::Task(task)) => self.remote_path(task),
+      (path, Node::Group(_)) => self.runner_at(path.as_str())?.1,
     }
   }
 
@@ -348,19 +431,14 @@ impl App {
             .update(local, |task| task.progress = progress);
         }
       }
-      RunnerEvent::Lost(why) => {
-        let name = self
-          .runner(id)
-          .and_then(|runner| runner.link.runner())
-          .map_or("the runner".to_string(), runner_name);
-        self.drop_runner(id);
-        if self.runners.is_empty() {
-          return self
-            .exit(Some(why.unwrap_or_else(|| "the runner stopped".into())));
+      RunnerEvent::Version(version) => {
+        if let Some(runner) = self.runner_mut(id) {
+          runner.version = version;
         }
-        match why {
-          Some(why) => self.toast(format!("Lost {name}: {why}"), true),
-          None => self.toast(format!("{name} stopped."), false),
+      }
+      RunnerEvent::Lost(why) => {
+        if let Some(runner) = self.runner_mut(id) {
+          runner.lost = Some(Lost(why));
         }
       }
     }
@@ -664,21 +742,12 @@ impl App {
       return;
     };
     let link = focused.link.clone();
-    let select = match self.state.tasks.selected() {
-      Some((_, Node::Task(task))) => self.remote_path(task),
-      Some((path, Node::Group(_))) => {
-        self.runner_at(path.as_str()).and_then(|(_, rest)| rest)
-      }
-      None => None,
-    };
+    let select = self.selected_remote();
     for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
       self.drop_runner(id);
     }
     self.state.all_projects = !self.state.all_projects;
-    let id = self.add_runner(link);
-    if let Some(runner) = self.runner_mut(id) {
-      runner.select = select;
-    }
+    self.add_runner(link, select);
     match self.state.all_projects {
       true => self.discovery = Some(discover(self.tx.clone())),
       false => {
@@ -700,17 +769,10 @@ impl App {
       Ok(spec) => spec,
       Err(err) => return self.toast(format!("{err:#}"), true),
     };
-    if let Some(runner) =
-      (self.runners.iter()).find(|runner| runner.link.runner() == Some(&spec))
-    {
-      if self.state.all_projects {
-        let name = runner.name.clone();
-        self.state.tasks.select_path(&name);
-        self.state.tasks.expand();
-      }
-      return;
+    match self.shown(&spec) {
+      Some(id) => self.select_runner(id),
+      None => self.connect(spec, true),
     }
-    self.connect(spec, true);
   }
 
   /// Connects to a runner off the loop, and shows it once it answers;
@@ -741,7 +803,7 @@ impl App {
           // Found while every runner was shown.
           Ok(link) => {
             if app.state.all_projects {
-              app.add_runner(link);
+              app.add_runner(link, None);
             }
           }
           Err(err) => {
@@ -765,12 +827,17 @@ impl App {
     let now = Instant::now();
     self.failed.retain(|_, at| now.duration_since(*at) < RETRY);
     for spec in running {
-      let shown =
-        (self.runners.iter()).any(|runner| runner.link.runner() == Some(&spec));
-      if !shown && !self.failed.contains_key(&spec) {
+      if self.shown(&spec).is_none() && !self.failed.contains_key(&spec) {
         self.connect(spec, false);
       }
     }
+  }
+
+  /// The runner of `spec`, if it is shown.
+  pub(super) fn shown(&self, spec: &RunnerSpec) -> Option<RunnerId> {
+    let mut runners = self.runners.iter();
+    let runner = runners.find(|runner| runner.link.runner() == Some(spec));
+    runner.map(|runner| runner.id)
   }
 }
 
@@ -985,6 +1052,7 @@ mod tests {
       caps: Default::default(),
       links: vec![link.unwrap()],
       follow_user_config: false,
+      view: Default::default(),
     });
     // The names down the list, as drawn.
     let listed = || {
@@ -1140,6 +1208,7 @@ mod tests {
       caps: Default::default(),
       links: vec![link.unwrap()],
       follow_user_config: false,
+      view: Default::default(),
     });
     // What the console tells the terminal, but the paints: `n` things,
     // or what it told by the time `wait` is up.
@@ -1225,6 +1294,7 @@ mod tests {
       caps: Default::default(),
       links,
       follow_user_config: false,
+      view: Default::default(),
     });
     let listed = || {
       let frame = screen.load();
@@ -1263,6 +1333,92 @@ mod tests {
         .unwrap()
         .unwrap();
     }
+  }
+
+  /// A runner shown again has an empty list at first: what was selected
+  /// still counts as selected, for a console reopened right then.
+  #[tokio::test]
+  async fn the_selection_outlives_an_empty_list() {
+    use crate::{
+      command::{Command, execute},
+      console::app::{ConsoleMsg, Setup, start},
+      kernel::{
+        kernel::Kernel,
+        kernel_message::{KernelCommand, Place},
+      },
+      term::Geometry,
+    };
+
+    let config = Arc::new(Config::make_default());
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    for path in ["alpha", "bravo"] {
+      let add = Command::Add {
+        target: Target::glob(path),
+        spec: serde_yaml::from_str("{cmd: [sh, -c, 'true']}").unwrap(),
+        place: Place::Keep,
+        start: false,
+      };
+      execute(&pc, &config, &add).await.unwrap();
+    }
+    let ctx =
+      crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+    let link =
+      Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
+    let console = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      links: vec![link.unwrap()],
+      follow_user_config: false,
+      view: crate::console::reopen::View {
+        select: Some("bravo".to_string()),
+        ..Default::default()
+      },
+    });
+    let on_console = async |f: fn(&mut App) -> (usize, Option<String>)| {
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      let msg = ConsoleMsg::new(move |app| drop(tx.send(f(app))));
+      console.app.send(AppMsg::Post(msg)).unwrap();
+      rx.await.unwrap()
+    };
+    let bravo = Some("bravo".to_string());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while on_console(|app| (app.state.tasks.iter().count(), None))
+      .await
+      .0
+      < 2
+    {
+      assert!(tokio::time::Instant::now() < deadline, "no list came in");
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // All in one message, so no list comes in between.
+    let shown_again = on_console(|app| {
+      let runner = &app.runners[0];
+      app.relink(runner.id, runner.link.clone());
+      (app.state.tasks.iter().count(), app.selected_remote())
+    });
+    assert_eq!(shown_again.await, (0, bravo.clone()));
+    // Under a group of its own too, and when shown again before its list
+    // came in.
+    let twice = on_console(|app| {
+      app.state.all_projects = true;
+      for _ in 0..2 {
+        let runner = &app.runners[0];
+        app.relink(runner.id, runner.link.clone());
+      }
+      (app.state.tasks.iter().count(), app.selected_remote())
+    });
+    assert_eq!(twice.await, (0, bravo));
+
+    pc.send(KernelCommand::Quit);
+    tokio::time::timeout(Duration::from_secs(5), kernel)
+      .await
+      .unwrap()
+      .unwrap();
   }
 
   /// Showing every project puts each one's tasks under a row of its
@@ -1322,6 +1478,7 @@ mod tests {
       caps,
       links,
       follow_user_config: false,
+      view: Default::default(),
     });
     // Each name down the list as drawn, '*' on the selected row.
     let drawn = || {
@@ -1426,6 +1583,7 @@ mod tests {
       caps: TermCaps::default(),
       links: vec![first],
       follow_user_config: false,
+      view: Default::default(),
     });
     // The root of each project down the list, the path selected, and
     // how many of the runners' lists are in, each with one task.
@@ -1473,7 +1631,7 @@ mod tests {
     for root in ["/none/zulu", "/none/b/app", "/none/Bravo", "/none/a/App"] {
       let link = open(Some(root)).await;
       let show = ConsoleMsg::new(move |app| {
-        app.add_runner(link);
+        app.add_runner(link, None);
       });
       app.send(AppMsg::Post(show)).unwrap();
     }
@@ -1576,6 +1734,7 @@ mod tests {
       caps,
       links: vec![link.unwrap()],
       follow_user_config: false,
+      view: Default::default(),
     });
     // Each name down the list as drawn, and whether its row is selected.
     let drawn = || {

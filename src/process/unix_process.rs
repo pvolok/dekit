@@ -498,7 +498,7 @@ pub(crate) unsafe fn reset_signals(empty_set: &libc::sigset_t) {
 /// unsets), as the `KEY=value` strings a child's `environ` points at. A
 /// name that is empty or holds `=`, or a NUL anywhere, cannot be passed
 /// on: an error naming the variable, not a mangled entry.
-fn child_environ(
+pub(super) fn child_environ(
   changes: impl IntoIterator<Item = (String, Option<String>)>,
 ) -> std::io::Result<Vec<CString>> {
   use std::ffi::OsString;
@@ -537,7 +537,7 @@ fn child_environ(
 }
 
 /// A null-terminated array of `strings`, for exec and `environ`.
-fn c_ptrs(strings: &[CString]) -> Vec<*const libc::c_char> {
+pub(super) fn c_ptrs(strings: &[CString]) -> Vec<*const libc::c_char> {
   strings
     .iter()
     .map(|string| string.as_ptr())

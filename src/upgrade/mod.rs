@@ -50,8 +50,7 @@ pub(crate) fn set_cloexec(fds: &[i32], on: bool) -> anyhow::Result<()> {
 mod unix {
   use std::{
     convert::Infallible,
-    ffi::{CString, OsString},
-    os::unix::ffi::OsStrExt,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime},
@@ -61,7 +60,7 @@ mod unix {
   use crate::{
     dekit::server::{RunnerHandle, ServerCtx},
     kernel::kernel_message::{KernelCommand, KernelSnapshot},
-    process::unix_processes_waiter::UnixProcessesWaiter,
+    process::{exec::exec, unix_processes_waiter::UnixProcessesWaiter},
     protocol::{RpcError, codes},
     runner::{atomic_write_with, lockfile, validate_binary},
   };
@@ -223,7 +222,7 @@ mod unix {
       // Only the fds the snapshot names are inherited.
       set_cloexec(fds, false)?;
       log::info!("Exec {} with snapshot {}", binary.display(), path.display());
-      anyhow::bail!("exec failed: {}", exec(binary, &args))
+      anyhow::bail!("exec failed: {}", exec(binary, &args, &[]))
     };
     let failed: anyhow::Result<Infallible> = attempt.await;
     match failed {
@@ -279,46 +278,5 @@ mod unix {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path)?;
     Ok((meta.dev(), meta.ino(), meta.len(), meta.modified()?))
-  }
-
-  /// Returns only if the exec failed.
-  fn exec(binary: &Path, args: &[OsString]) -> std::io::Error {
-    let argv = std::iter::once(binary.as_os_str())
-      .chain(args.iter().map(OsString::as_os_str))
-      .map(|arg| CString::new(arg.as_bytes()))
-      .collect::<Result<Vec<_>, _>>();
-    let argv = match argv {
-      Ok(argv) => argv,
-      Err(err) => return std::io::Error::other(err),
-    };
-    let mut ptrs: Vec<*const libc::c_char> =
-      argv.iter().map(|arg| arg.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-    // The exec resets handlers anyway, but on macOS a handled signal that
-    // arrives during the exec (the check child's late SIGCHLD) kills the
-    // new image with SIGILL before it runs. 64 is Linux's last signal;
-    // numbers past the platform's last one are refused.
-    let mut saved = Vec::new();
-    for sig in 1..=64 {
-      let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-      if unsafe { libc::sigaction(sig, std::ptr::null(), &mut action) } != 0 {
-        continue;
-      }
-      if action.sa_sigaction == libc::SIG_DFL
-        || action.sa_sigaction == libc::SIG_IGN
-      {
-        continue;
-      }
-      let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
-      default.sa_sigaction = libc::SIG_DFL;
-      unsafe { libc::sigaction(sig, &default, std::ptr::null_mut()) };
-      saved.push((sig, action));
-    }
-    unsafe { libc::execv(argv[0].as_ptr(), ptrs.as_ptr()) };
-    let err = std::io::Error::last_os_error();
-    for (sig, action) in &saved {
-      unsafe { libc::sigaction(*sig, action, std::ptr::null_mut()) };
-    }
-    err
   }
 }

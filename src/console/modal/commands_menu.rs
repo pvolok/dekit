@@ -28,10 +28,13 @@ struct MenuItem {
 }
 
 impl CommandsMenuModal {
-  pub fn new() -> Self {
+  /// `updates` is whether there is a dekit to update.
+  pub fn new(updates: bool) -> Self {
+    let mut items = menu_items();
+    items.retain(|item| updates || item.action != Action::ShowUpdate);
     let mut menu = CommandsMenuModal {
       filter: FilterList::default(),
-      items: menu_items(),
+      items,
     };
     menu.refilter();
     menu
@@ -207,6 +210,7 @@ fn menu_items() -> Vec<MenuItem> {
     Action::CopyTaskCommand,
     Action::ShowReload,
     Action::ShowSave,
+    Action::ShowUpdate,
     Action::ScrollDown {
       n: 1,
       unit: ScrollUnit::HalfScreen,
@@ -245,6 +249,16 @@ mod tests {
     let before = descs.len();
     descs.dedup();
     assert_eq!(descs.len(), before, "{descs:?}");
+  }
+
+  #[test]
+  fn an_update_is_listed_where_there_can_be_one() {
+    let lists = |updates| {
+      let menu = CommandsMenuModal::new(updates);
+      menu.items.iter().any(|i| i.action == Action::ShowUpdate)
+    };
+    assert!(lists(true));
+    assert!(!lists(false));
   }
 
   #[test]

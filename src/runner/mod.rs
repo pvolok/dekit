@@ -43,7 +43,7 @@ impl RunnerKind {
   }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct RunnerSpec {
   pub kind: RunnerKind,
   pub root: PathBuf,
@@ -51,9 +51,7 @@ pub struct RunnerSpec {
 
 impl RunnerSpec {
   pub fn exact(kind: RunnerKind, path: &Path) -> anyhow::Result<Self> {
-    let root = dunce::canonicalize(path)
-      .with_context(|| format!("invalid runner root `{}`", path.display()))?;
-    validate_root(&root)?;
+    let root = resolve_root(path)?;
     if kind == RunnerKind::Host {
       let host = Self::host()?;
       if root != host.root {
@@ -105,9 +103,7 @@ impl RunnerSpec {
   /// The runner of exactly this directory: the host runner when it is
   /// the host root, else a project runner there, whatever is above it.
   pub fn at(path: &Path) -> anyhow::Result<Self> {
-    let root = dunce::canonicalize(path)
-      .with_context(|| format!("invalid runner root `{}`", path.display()))?;
-    validate_root(&root)?;
+    let root = resolve_root(path)?;
     match Self::existing_host() {
       Some(host) if host.root == root => Ok(host),
       _ => Ok(Self {
@@ -131,6 +127,38 @@ impl RunnerSpec {
       kind: RunnerKind::Host,
       root,
     })
+  }
+}
+
+/// The runner root `path` names. A directory that is gone still is one
+/// while a project's runner runs there, which has to be stopped somehow.
+fn resolve_root(path: &Path) -> anyhow::Result<PathBuf> {
+  let root = dunce::canonicalize(path)
+    .or_else(|err| running_without_root(path).ok_or(err))
+    .with_context(|| format!("invalid runner root `{}`", path.display()))?;
+  validate_root(&root)?;
+  Ok(root)
+}
+
+fn running_without_root(path: &Path) -> Option<PathBuf> {
+  let path = std::path::absolute(path).ok()?;
+  // As it was when it was there: canonical as far as it still is.
+  let (dir, canonical) = path
+    .ancestors()
+    .find_map(|dir| Some((dir, dunce::canonicalize(dir).ok()?)))?;
+  let root = canonical.join(path.strip_prefix(dir).ok()?);
+  validate_root(&root).ok()?;
+  let runner = RunnerSpec {
+    kind: RunnerKind::Project,
+    root,
+  };
+  match lockfile::get_runner_state(&runner).ok()? {
+    lockfile::RunnerState::Starting | lockfile::RunnerState::Ready(_) => {
+      Some(runner.root)
+    }
+    lockfile::RunnerState::Absent
+    | lockfile::RunnerState::Stale(_)
+    | lockfile::RunnerState::Failed(_) => None,
   }
 }
 
@@ -282,9 +310,9 @@ pub fn resolve_kernel_binary(runner: &RunnerSpec) -> anyhow::Result<PathBuf> {
           "dekit: registered default kernel does not exist: {}; using this binary",
           path.display()
         );
-        validate_binary(std::env::current_exe()?)
+        validate_binary(crate::binary::this()?.path.clone())
       }
-      None => validate_binary(std::env::current_exe()?),
+      None => validate_binary(crate::binary::this()?.path.clone()),
     },
   }
 }

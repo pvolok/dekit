@@ -185,7 +185,7 @@ fn canonical(path: PathBuf) -> PathBuf {
   dunce::canonicalize(&path).unwrap_or(path)
 }
 
-fn basename(root: &Path) -> String {
+pub(crate) fn basename(root: &Path) -> String {
   root
     .file_name()
     .map(|name| name.to_string_lossy().into_owned())
@@ -216,7 +216,7 @@ fn untilde_with(
 }
 
 /// A path, under `~/` (or `~\` on Windows) when it is in `home`.
-fn tilde_with(path: &Path, home: Option<&Path>) -> String {
+pub fn tilde_with(path: &Path, home: Option<&Path>) -> String {
   if let Some(home) = home
     && let Ok(rest) = path.strip_prefix(home)
   {

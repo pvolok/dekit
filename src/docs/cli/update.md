@@ -12,9 +12,8 @@ A dekit installed another way, such as with a package manager, is updated
 that way; then |cli/runner/upgrade| with `--all` switches the runners.
 
 The last step is |cli/runner/upgrade| with `--all`. Runners on another
-binary, such as a project with a `kernel:` pin (|config/kernel|), are
-listed and left alone. Running `update` again when nothing is new changes
-nothing.
+binary, such as a project with a `kernel:` pin (|config/kernel|), stay on
+that binary. Running `update` again when nothing is new changes nothing.
 
 A version installs that release instead of the latest, which is also the
 way back from a bad one. `canary` is the latest build of the main branch.
@@ -24,6 +23,26 @@ Runners keep their version until they restart: |cli/down|, then |cli/up|.
 :::
 
 If `update` itself fails, install again as in |start/getting-started|.
+
+## From the console
+
+`<U>` in the console, a click on the version in its header, or "Update
+dekit" in its menus shows what there is to update: the console's own dekit
+and each running runner. The latest release is looked up then, and only
+then. `<CR>` updates it all: the release is installed, the runners switch
+with their tasks running, and the console opens again in the new dekit,
+on the task it had selected. `<Space>` leaves a runner out.
+
+A runner that can't switch live stays as it is, and is offered a restart:
+that stops its tasks, then starts them as |cli/down| and |cli/up| do, with
+the environment of this console, whichever project they are of. One
+whose folder was deleted can't start again, so it is offered a stop.
+
+A release is installed for a dekit from the install script. One from npm,
+pip or cargo shows the command that updates it, and one you build looks
+for no release: once a new dekit is at its path, `<U>` and `<CR>` do the
+rest. Other consoles stay on the dekit they run until you do the same
+there.
 
 :::usage
 

@@ -48,8 +48,9 @@ done
 runner_pid=$("$dekit" --json runner status | jq -r .pid)
 
 DEKIT_INSTALL_URL="$(release_url "$to")/install.sh" "$dekit" update "$to"
-# Two builds of one version count as the same to `update`. Switch anyway,
-# so the old runner always hands over to the new binary here.
+# A runner of a dekit up to 0.12.1 does not say which build it is of, so
+# `update` can take the new one for the same. Switch anyway, so the old
+# runner always hands over to the new binary here.
 "$dekit" runner upgrade
 
 version=$("$dekit" --version | awk '{ print $2 }')

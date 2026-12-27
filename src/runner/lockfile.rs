@@ -21,6 +21,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::binary::{self, Build, FileStamp};
 use crate::runner::{RunnerKind, RunnerSpec, atomic_write};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,6 +36,10 @@ pub struct RunnerRecord {
   pub started_at: u64,
   pub version: String,
   pub binary: String,
+  /// The file at `binary` the runner was started from; a dekit up to
+  /// 0.12.1 does not say.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub stamp: Option<FileStamp>,
   /// Non-fatal config problems, surfaced to clients (status, start).
   #[serde(default)]
   pub warnings: Vec<String>,
@@ -46,6 +51,17 @@ impl RunnerRecord {
       kind: self.kind.clone(),
       root: self.root.clone().into(),
     }
+  }
+
+  /// Whether `build` is what the runner runs, if it is of the runner's
+  /// `binary`.
+  pub fn runs(&self, build: &Build) -> bool {
+    self.version == build.version
+      && match self.stamp {
+        Some(stamp) => stamp == build.stamp,
+        // It does not say, so a file no newer than it is taken for its.
+        None => build.stamp.modified_ms <= self.started_at * 1000,
+      }
   }
 }
 
@@ -94,10 +110,9 @@ pub fn record(
   started_at: u64,
   warnings: &[String],
 ) -> anyhow::Result<Vec<u8>> {
-  // Canonical, so comparisons against the (canonical) selected kernel
-  // don't report a restart over a symlinked install path.
-  let binary = dunce::canonicalize(std::env::current_exe()?)?;
-  let binary = binary
+  let this = binary::this()?;
+  let binary = this
+    .path
     .to_str()
     .ok_or_else(|| anyhow::anyhow!("dekit binary path is not valid UTF-8"))?;
   let contents = RunnerRecord {
@@ -112,8 +127,9 @@ pub fn record(
       .expect("validated runner root")
       .to_string(),
     started_at,
-    version: env!("CARGO_PKG_VERSION").to_string(),
+    version: this.build.version.clone(),
     binary: binary.to_string(),
+    stamp: Some(this.build.stamp),
     warnings: warnings.to_vec(),
   };
   Ok(serde_json::to_vec_pretty(&contents)?)
@@ -272,12 +288,34 @@ pub fn get_runtime_dir() -> anyhow::Result<PathBuf> {
       return Ok(PathBuf::from(dir).join("dekit"));
     }
     let uid = rustix::process::getuid().as_raw();
-    Ok(std::env::temp_dir().join(format!("dekit-{uid}")))
+    let dir = std::env::temp_dir().join(format!("dekit-{uid}"));
+    claim_dir(&dir, uid)?;
+    Ok(dir)
   }
   // `run` in the data dir, so `DEKIT_DATA_DIR` moves the runners too.
   #[cfg(windows)]
   {
     Ok(crate::runner::user_data_dir()?.join("run"))
+  }
+}
+
+/// Makes sure that `dir`, in a directory anyone can write to, is the
+/// user's: the records in it name programs that dekit runs.
+#[cfg(unix)]
+fn claim_dir(dir: &Path, uid: u32) -> anyhow::Result<()> {
+  use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+  // Made here, or another user could make it between this and its use.
+  let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+  // Of a link itself: its target can be the user's, and not meant for this.
+  match std::fs::symlink_metadata(dir) {
+    Ok(metadata) if metadata.uid() != uid => anyhow::bail!(
+      "{} belongs to another user; set XDG_RUNTIME_DIR to a directory of \
+       your own",
+      dir.display()
+    ),
+    Ok(_) => Ok(()),
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(err) => Err(err.into()),
   }
 }
 
@@ -709,6 +747,40 @@ fn try_acquire_flock(file: &std::fs::File) -> bool {
 mod tests {
   use super::*;
 
+  /// A runner is behind once its file holds another version, or another
+  /// build of the same one. One too old to say what it was started from
+  /// is, once the file is newer than it.
+  #[test]
+  fn a_runner_is_behind_another_build_of_its_version() {
+    let stamp = |modified_ms| FileStamp {
+      size: 10,
+      modified_ms,
+    };
+    let held = |version: &str, modified_ms| Build {
+      version: version.to_string(),
+      stamp: stamp(modified_ms),
+    };
+    let record = |started: Option<FileStamp>| -> RunnerRecord {
+      let mut record = serde_json::json!({
+        "schema": 1, "protocol": 1, "kind": "project", "pid": 1,
+        "start_time": 0, "sid": 1, "socket": "", "root": "/", "started_at": 5,
+        "version": "0.12.1", "binary": "/bin/dekit",
+      });
+      if let Some(stamp) = started {
+        record["stamp"] = serde_json::to_value(stamp).unwrap();
+      }
+      serde_json::from_value(record).unwrap()
+    };
+    let says = record(Some(stamp(1000)));
+    assert!(says.runs(&held("0.12.1", 1000)));
+    assert!(!says.runs(&held("0.12.1", 1001)));
+    assert!(!says.runs(&held("0.13.0", 1000)));
+    let silent = record(None);
+    assert!(silent.runs(&held("0.12.1", 5000)));
+    assert!(!silent.runs(&held("0.12.1", 5001)));
+    assert!(!silent.runs(&held("0.13.0", 1000)));
+  }
+
   fn temp_paths(name: &str) -> (PathBuf, RunnerPaths) {
     let runtime = std::env::temp_dir()
       .join(format!("dekit-lock-{name}-{}", std::process::id()));
@@ -716,6 +788,29 @@ mod tests {
     std::fs::create_dir_all(&runtime).unwrap();
     let paths = RunnerPaths::from_stem(&runtime, "t");
     (runtime, paths)
+  }
+
+  /// Another user can make the directory first, or a link to one.
+  #[cfg(unix)]
+  #[test]
+  fn a_runtime_dir_of_another_user_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let uid = rustix::process::getuid().as_raw();
+    let (holder, _) = temp_paths("claim");
+    let dir = holder.join("run");
+    claim_dir(&dir, uid).unwrap();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    claim_dir(&dir, uid).unwrap();
+    let err = claim_dir(&dir, uid + 1).unwrap_err().to_string();
+    assert!(err.contains("belongs to another user"), "{err}");
+
+    // Whose the link is counts, not whose the directory it leads to is.
+    let link = holder.join("link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    claim_dir(&link, uid).unwrap();
+    assert!(claim_dir(&link, uid + 1).is_err());
+    let _ = std::fs::remove_dir_all(holder);
   }
 
   #[test]

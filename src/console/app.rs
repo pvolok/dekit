@@ -17,6 +17,7 @@ use crate::{
   console::{
     action::{Action, CopyMove, RunnerTab, ScrollUnit, TaskRef},
     app_layout::AppLayout,
+    host::Ended,
     keymap::{Keymap, KeymapGroup, Lookup, Pending, Ran},
     link::{Link, RunnerEvent},
     modal::{
@@ -27,6 +28,7 @@ use crate::{
       runner_select::RunnerSelectModal,
     },
     pane::{Pane, PaneCtl, PaneEvent},
+    reopen::View,
     state::{ConfigStatus, Copied, Scope, State},
     task_tree::{Node, TaskTree},
     task_view::TaskView,
@@ -64,6 +66,8 @@ use crate::{
 mod edit;
 #[path = "app_runners.rs"]
 mod runners;
+#[path = "app_update.rs"]
+mod update;
 use edit::{ConsoleMsg, Purpose};
 pub(crate) use runners::{Runner, RunnerId};
 
@@ -125,8 +129,8 @@ pub enum HostMsg {
   },
   /// Text to put on the user's clipboard.
   Copy(String),
-  /// The console is done: the user left it, or else why.
-  Exit(Option<String>),
+  /// The console is done.
+  Exit(Ended),
 }
 
 /// How a console starts.
@@ -141,6 +145,8 @@ pub struct Setup {
   pub links: Vec<Link>,
   /// Draw again as the user config changes.
   pub follow_user_config: bool,
+  /// What of them it shows.
+  pub view: View,
 }
 
 /// A console started: where to tell it things, what it tells its host,
@@ -176,7 +182,7 @@ pub fn start(setup: Setup) -> Started {
       drag: None,
       copy: false,
       copied: None,
-      all_projects: false,
+      all_projects: setup.view.all_projects,
     },
     config: setup.config,
     caps: setup.caps,
@@ -198,11 +204,19 @@ pub fn start(setup: Setup) -> Started {
     pane: None,
     panes: 0,
     pane_failed: None,
+    updating: 0,
+    update_modal: 0,
     stop: false,
     dirty: true,
   };
   for link in setup.links {
-    app.open_runner(link);
+    app.open_runner(link, setup.view.select.clone());
+  }
+  if setup.view.all_projects {
+    app.discovery = Some(runners::discover(tx.clone()));
+  }
+  if let Some(toast) = setup.view.toast {
+    app.toast(toast, false);
   }
   tokio::spawn(app.run());
   Started {
@@ -259,6 +273,11 @@ pub struct App {
   /// another is selected.
   pane_failed: Option<TaskId>,
 
+  /// How many runners are being switched, restarted or stopped.
+  updating: usize,
+  /// The number of the update dialog last opened.
+  update_modal: u64,
+
   stop: bool,
   /// Something the picture depends on changed since the last render.
   dirty: bool,
@@ -286,6 +305,7 @@ impl App {
           for msg in msgs.drain(..) {
             self.handle_msg(msg);
           }
+          self.let_go();
         }
         () = sleep_until(self.state.toast.as_ref().map(|toast| toast.until)) => {
           self.state.toast = None;
@@ -336,18 +356,16 @@ impl App {
     }
   }
 
-  /// Leaves, telling the host why unless the user left.
-  pub(super) fn exit(&mut self, why: Option<String>) {
+  pub(super) fn exit(&mut self, ended: Ended) {
     self.stop = true;
-    let _ = self.host.send(HostMsg::Exit(why));
+    let _ = self.host.send(HostMsg::Exit(ended));
   }
 
   fn render(&mut self) {
     let layout = self.layout();
     let focused = self.focused();
     let runner = focused.and_then(|runner| runner.link.runner().cloned());
-    let runner_version =
-      focused.map(|runner| runner.link.hello().version.clone());
+    let runner_version = focused.map(|runner| runner.version.clone());
     let shown = self.shown_frame();
     let theme = &self.theme;
     let vt = &mut self.screen;
@@ -368,7 +386,7 @@ impl App {
         runner: runner.as_ref(),
         projects: self.state.all_projects.then_some(self.runners.len()),
         version: runner_version.as_deref().unwrap_or(own),
-        client_versions: vec![own],
+        client_version: own,
         hover: self.state.hover,
         held: self.modal.as_ref().and_then(|modal| modal.unshaded()),
         config_changes: self.state.config.changes,
@@ -527,6 +545,8 @@ impl App {
           self.handle_action(Action::ShowRunnerSelect {
             tab: RunnerTab::Switch,
           });
+        } else if hits.version.is_some_and(|hit| hit.contains(x, y)) {
+          self.handle_action(Action::ShowUpdate);
         }
       }
       return;
@@ -614,19 +634,19 @@ impl App {
       }
 
       Action::ShowQuit => self.open(Box::new(QuitModal::default())),
-      Action::Detach => self.exit(None),
+      Action::Detach => self.exit(Ended::Left),
       Action::Down | Action::Quit => {
         let command = match action {
           Action::Down => Command::Down,
           _ => Command::Quit,
         };
         let Some(runner) = self.focused().map(|runner| runner.id) else {
-          return self.exit(None);
+          return self.exit(Ended::Left);
         };
         self.state.quitting = true;
         // The runner goes, and the console with it.
         self.issue_then(runner, command, |app, result| match result {
-          Ok(()) => app.exit(None),
+          Ok(()) => app.exit(Ended::Left),
           Err(err) => {
             app.state.quitting = false;
             app.toast(err, true);
@@ -641,7 +661,7 @@ impl App {
       Action::Zoom => self.state.scope = Scope::TermZoom,
 
       Action::ShowCommandsMenu => {
-        self.open(Box::new(CommandsMenuModal::new()));
+        self.open(Box::new(CommandsMenuModal::new(self.has_project())));
       }
       Action::ShowMainMenu => {
         let anchor = self.state.header.logo.unwrap_or_default();
@@ -669,6 +689,7 @@ impl App {
           items.extend([
             item(edit::CONFIG_ITEM, Action::ShowReload).separated(),
             item(edit::SAVE_ITEM, Action::ShowSave),
+            item("Update dekit…", Action::ShowUpdate).separated(),
           ]);
         }
         items.push(item("Quit", Action::ShowQuit).separated());
@@ -758,6 +779,7 @@ impl App {
           self.show_save(runner);
         }
       }
+      Action::ShowUpdate => self.show_update(),
       Action::AddTask { cmd, name } => {
         let Some(runner) = self.focused().map(|runner| runner.id) else {
           return;
@@ -1098,7 +1120,9 @@ impl App {
       return;
     }
     let (id, remote) = (task.id, task.remote);
-    let Some(link) = self.runner(task.runner).map(|r| r.link.clone()) else {
+    // One that is gone, or its next one, has no such task.
+    let runner = self.runner(task.runner).filter(|r| r.lost.is_none());
+    let Some(link) = runner.map(|r| r.link.clone()) else {
       return;
     };
     self.panes += 1;

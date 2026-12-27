@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub mod exec;
 pub mod input;
 #[allow(clippy::module_inception)]
 pub mod process;

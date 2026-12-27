@@ -182,8 +182,9 @@ pub fn process_spec(
       // Runner identity travels in env, not argv, so the script sees
       // the same `[exe, script]` argv as `dekit script.js` on the CLI.
       let mut process = ProcessSpec::from_argv(vec![
-        std::env::current_exe()
+        crate::binary::this()
           .expect("current executable is available")
+          .path
           .to_string_lossy()
           .into_owned(),
         script.to_string_lossy().into_owned(),

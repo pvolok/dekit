@@ -4,19 +4,15 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::process::Output;
 
 mod common;
-use common::{DEKIT, TestRunner, stderr_of as stderr, wait_until};
+use common::{
+  DEKIT, INSTALLER, TestRunner, stderr_of as stderr, wait_until, write_release,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const INSTALLER: &str = concat!(
-  env!("CARGO_MANIFEST_DIR"),
-  "/../packaging/install/install.sh"
-);
 
 /// A dekit installed by the script, with its own runner and a release to
 /// update from.
@@ -28,13 +24,10 @@ struct Installed {
 impl Installed {
   fn new(name: &str) -> Self {
     let runner = TestRunner::new(name);
-    let bin = runner.work.path.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(DEKIT, bin.join("dekit")).unwrap();
-    let exe = std::fs::canonicalize(bin.join("dekit")).unwrap();
+    let exe = runner.own_dekit();
     let dekit = Installed { runner, exe };
     // As the script leaves it, but by a path that is not canonical.
-    let receipt = bin.join("../bin/dekit");
+    let receipt = dekit.runner.work.path.join("bin/../bin/dekit");
     std::fs::create_dir_all(dekit.receipt().parent().unwrap()).unwrap();
     std::fs::write(dekit.receipt(), format!("{}\n", receipt.display()))
       .unwrap();
@@ -46,14 +39,11 @@ impl Installed {
   }
 
   fn run(&self, args: &[&str]) -> Output {
-    let mut cmd = Command::new(&self.exe);
+    let mut cmd = self.runner.raw_cmd_of(&self.exe);
     cmd
       .arg("-C")
       .arg(&self.runner.work.path)
       .args(args)
-      .env("XDG_RUNTIME_DIR", self.runner.runtime.path.join("run"))
-      .env("XDG_CONFIG_HOME", self.runner.runtime.path.join("config"))
-      .env("XDG_DATA_HOME", self.runner.runtime.path.join("data"))
       .env("DEKIT_INSTALL_URL", format!("file://{INSTALLER}"))
       .env(
         "DEKIT_RELEASES_URL",
@@ -69,32 +59,7 @@ impl Installed {
   /// Publishes this build as the latest release. `sums` replaces the real
   /// checksum.
   fn publish(&self, sums: Option<&str>) {
-    let (cpu, os) = match (std::env::consts::OS, std::env::consts::ARCH) {
-      ("linux", "arm") => ("armv7", "unknown-linux-musleabihf"),
-      ("macos", cpu) => (cpu, "apple-darwin"),
-      (_, cpu) => (cpu, "unknown-linux-musl"),
-    };
-    let asset = format!("dekit-{cpu}-{os}.tar.gz");
-    let dir = self.release().join("latest/download");
-    std::fs::create_dir_all(&dir).unwrap();
-    let tar = Command::new("tar")
-      .arg("-czf")
-      .arg(dir.join(&asset))
-      .arg("-C")
-      .arg(Path::new(DEKIT).parent().unwrap())
-      .arg("dekit")
-      .status()
-      .unwrap();
-    assert!(tar.success());
-    let sum = match sums {
-      Some(sum) => sum.to_string(),
-      None => Sha256::digest(std::fs::read(dir.join(&asset)).unwrap())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect(),
-    };
-    std::fs::write(dir.join("SHA256SUMS"), format!("{sum}  {asset}\n"))
-      .unwrap();
+    write_release(&self.release().join("latest/download"), sums);
   }
 
   /// `runner status` as the installed dekit sees it.
@@ -128,10 +93,7 @@ impl Installed {
     ]);
     let mut pid = None;
     wait_until("the sleeper's pid", || {
-      let screen = self.runner.ok(&["screen", "sleeper"]);
-      pid = screen
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("pid ")?.trim().parse().ok());
+      pid = self.runner.printed_pid("sleeper");
       pid.is_some()
     });
     pid.unwrap()
@@ -231,18 +193,55 @@ fn update_without_a_receipt_changes_nothing() {
   assert_eq!(dekit.inode(), inode);
 }
 
+/// A runner is not moved to another dekit while its own file is missing,
+/// as in a build from scratch, and that is no failure of the update.
 #[test]
-fn upgrade_all_keeps_runners_on_other_binaries() {
-  let dekit = Installed::new("upk");
+fn a_runner_waits_for_its_own_binary() {
+  let dekit = Installed::new("upp");
+  let pinned = dekit.runner.work.path.join("pinned");
+  let pin = format!("kernel: {{path: '{}'}}\ntasks: {{}}\n", pinned.display());
+  dekit.runner.yaml(&pin);
+  std::fs::copy(DEKIT, &pinned).unwrap();
   dekit.runner.start_runner();
   let before = dekit.record();
-  assert_eq!(before["binary"], DEKIT);
-  dekit.record_old_version();
+  let binary = std::fs::canonicalize(&pinned).unwrap();
+  assert_eq!(before["binary"], binary.to_str().unwrap());
 
+  let aside = pinned.with_extension("aside");
+  std::fs::rename(&pinned, &aside).unwrap();
   let out = dekit.run(&["--json", "runner", "upgrade", "--all"]);
   assert!(out.status.success(), "{}", stderr(&out));
   let results: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
   assert_eq!(results[0]["result"], "kept", "{results}");
-  assert_eq!(results[0]["version"], "0.0.1");
-  assert_eq!(dekit.record()["version"], "0.0.1");
+  assert_eq!(dekit.record()["binary"], before["binary"]);
+  assert_eq!(dekit.record()["pid"], before["pid"]);
+
+  std::fs::rename(&aside, &pinned).unwrap();
+  dekit.runner.ok(&["runner", "upgrade", "--all"]);
+  assert_eq!(dekit.record()["binary"], before["binary"]);
+}
+
+/// `--all`, from any dekit: each runner goes to what is at its own path,
+/// and one that runs that already stays.
+#[test]
+fn upgrade_all_has_each_runner_follow_its_own_file() {
+  let dekit = Installed::new("upk");
+  dekit.runner.start_runner();
+  let before = dekit.record();
+  assert_eq!(before["binary"], DEKIT);
+  let upgrade = || -> serde_json::Value {
+    let out = dekit.run(&["--json", "runner", "upgrade", "--all"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    serde_json::from_str(&stdout(&out)).unwrap()
+  };
+  let results = upgrade();
+  assert_eq!(results[0]["result"], "current", "{results}");
+
+  dekit.record_old_version();
+  let results = upgrade();
+  assert_eq!(results[0]["result"], "upgraded", "{results}");
+  let after = dekit.record();
+  assert_eq!(after["version"], VERSION);
+  assert_eq!(after["binary"], DEKIT);
+  assert_eq!(after["pid"], before["pid"]);
 }

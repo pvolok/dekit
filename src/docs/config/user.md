@@ -252,6 +252,8 @@ Default bindings in `tasks`:
   desc: show-commands-menu
 - cmd: P
   desc: show-runner-select
+- cmd: U
+  desc: show-update, also by clicking the version in the header
 - cmd: z
   desc: zoom
 - cmd: v

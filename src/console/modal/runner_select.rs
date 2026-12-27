@@ -183,7 +183,7 @@ fn recent_items(
 }
 
 /// "just now", "5m ago", "3h ago", "2d ago", "4mo ago".
-fn age(now: u64, then: u64) -> String {
+pub(super) fn age(now: u64, then: u64) -> String {
   let secs = now.saturating_sub(then);
   const MINUTE: u64 = 60;
   const HOUR: u64 = 60 * MINUTE;
@@ -990,6 +990,7 @@ mod tests {
         started_at: 0,
         version: version.to_string(),
         binary: String::new(),
+        stamp: None,
         warnings: Vec::new(),
       },
       is_running: true,
