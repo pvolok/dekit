@@ -9,13 +9,42 @@ Attaches your terminal to a task's screen. With no target it opens the
 console: the task list next to the selected task's terminal. With a task
 path you get that task's screen alone.
 
-The console shows one project's tasks at a time. `<P>`, or a click on
-the project's name in the header, switches it to another project in
-place, starting that project's runner if it is not running; the one
-you leave keeps running. The console closes when the runner it shows
-stops.
+## Tabs
 
-`toggle-all-projects`, in the commands menu (`<p>`), shows every
+The console opens with one tab. Press `<C-a>bc` to copy it immediately
+to its right, or `<C-a>bC` to start at the first row of the current
+project in a new tab at the end. Both put focus on the task list.
+Each tab remembers its project view, selection, folds, list scroll,
+focus and zoom. Tasks keep running on the same runner. Restarting a
+task in one tab restarts it everywhere.
+
+With multiple tabs, the header shows their numbers, projects and
+selections. Click a tab to select it or `+` to open a clean tab for
+the current project at the end.
+These shortcuts work from the task list and the terminal.
+
+- `<C-a>1` through `<C-a>9` select a tab by position.
+- `<C-a>t1` through `<C-a>t9` select a task.
+- `<C-a>bn` and `<C-a>bp` cycle forward and back.
+- `<C-a>bb` returns to the previously focused tab.
+- `<C-a>bx` closes the active tab.
+- `<C-a>bu` restores the last closed tab in its original position.
+
+Press `<C-a>bm` to enter move mode. Use `h` and `l` to move the active
+tab left and right, and `j` and `k` to select the next and previous
+tabs. Moves take effect immediately. Enter or Esc leaves move mode.
+
+Tabs belong to this console session. Closing the last tab detaches
+the console and leaves the runners running.
+
+## Projects and tasks
+
+Press `<P>` in the task list or `<C-a>s` anywhere to switch projects in
+the active tab. With one tab you can also click the project name in the
+header. The new project's runner starts if needed. The project you
+leave keeps running.
+
+`<A>` in the task list or `<C-a>op` anywhere shows every
 running project at once. The list title shows the count, as in
 `Projects (3)`. Each project's tasks sit under a row like `web ───── 2/3`,
 its name in color and in bold while the project is open. The projects
@@ -38,11 +67,11 @@ does a click, and starting, stopping, or restarting it acts on every
 task in it.
 
 The runner is started if it is not running, with no tasks (|cli/up|
-starts them); `--no-start` fails instead. In the console, `q` asks how
-to quit: `q` again stops the runner like |cli/down|,
-`x` stops it without saving like |cli/runner/stop|, and `d` leaves
-everything running; each closes the console. `Q` stops the runner
-without asking. The other keys are in |config/user|.
+starts them); `--no-start` fails instead. In the console, `q` opens the quit
+dialog. Press `s` to save and stop the focused runner, `x` to stop it
+without saving, or `d` to detach the whole console. `Q` stops the
+focused runner without asking. Stopping a runner affects all tabs
+using it. The other keys are in |config/user|.
 
 The console runs in `dekit`, not in the runner: it talks to the runner
 as any client does. A runner older than the console can't be shown:

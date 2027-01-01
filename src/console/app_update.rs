@@ -131,7 +131,7 @@ impl App {
           return;
         };
         let view = View {
-          all_projects: app.state.all_projects,
+          all_projects: app.state.tab().project.is_none(),
           select,
           toast: Some(toast),
         };

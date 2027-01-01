@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::console::{
   app::RunnerId,
   keymap::{KeymapGroup, Pending},
-  task_tree::TaskTree,
+  tabs::{Tab, Tabs},
   task_view::TaskView,
   ui_header::HeaderHits,
 };
@@ -45,8 +45,7 @@ impl Scope {
 }
 
 pub struct State {
-  pub scope: Scope,
-  pub tasks: TaskTree,
+  pub tabs: Tabs,
   pub hide_keymap_window: bool,
   /// How far typing is into a binding.
   pub pending: Pending,
@@ -66,9 +65,6 @@ pub struct State {
   /// The last copy from the shown screen, noted for a moment where the
   /// COPY badge was.
   pub copied: Option<Copied>,
-  /// Each running project's tasks under a row of its own, at the top of
-  /// the list; otherwise one project's tasks at the top.
-  pub all_projects: bool,
 }
 
 pub struct Toast {
@@ -104,12 +100,20 @@ pub struct Drop {
 }
 
 impl State {
+  pub fn tab(&self) -> &Tab {
+    self.tabs.current()
+  }
+
+  pub fn tab_mut(&mut self) -> &mut Tab {
+    self.tabs.current_mut()
+  }
+
   pub fn current_task(&self) -> Option<&TaskView> {
-    self.tasks.current()
+    self.tab().tasks.current()
   }
 
   pub fn keymap_group(&self) -> KeymapGroup {
-    match self.scope {
+    match self.tab().scope {
       Scope::Tasks => KeymapGroup::Tasks,
       Scope::Term | Scope::TermZoom => match self.copy {
         true => KeymapGroup::Copy,

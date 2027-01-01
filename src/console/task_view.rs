@@ -7,6 +7,7 @@ use crate::kernel::{
 };
 use crate::spec::{Source, TaskEntryYaml};
 
+#[derive(Clone)]
 pub struct TaskView {
   /// Its id in the list.
   pub id: TaskId,
@@ -25,11 +26,11 @@ pub struct TaskView {
   /// deps will get ready by themselves.
   pub live: bool,
   /// Its definition, when the runner says; an older one does not.
-  pub spec: Option<TaskEntryYaml>,
+  pub spec: Option<Arc<TaskEntryYaml>>,
   /// What was changed here, over what it has without that; neither when
   /// nothing was.
-  pub changes: Option<TaskEntryYaml>,
-  pub base: Option<TaskEntryYaml>,
+  pub changes: Option<Arc<TaskEntryYaml>>,
+  pub base: Option<Arc<TaskEntryYaml>>,
   /// The config entry it is written in; none for the runner's own.
   pub origin: Option<Source>,
   /// It is at another path than its entry.

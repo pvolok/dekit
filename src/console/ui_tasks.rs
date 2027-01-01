@@ -31,6 +31,7 @@ pub fn render_tasks(
   keymap: &Keymap,
   theme: &Theme,
 ) {
+  let tab = state.tabs.current_mut();
   state.config_hits.clear();
   let mark = |runner: &Runner| {
     let (symbol, color) = match runner.status {
@@ -51,14 +52,18 @@ pub fn render_tasks(
       grid.draw_text(hit, symbol, style);
       state.config_hits.push((hit, id));
     };
-  let style = theme.block.panel(state.scope == Scope::Tasks);
+  let style = theme.block.panel(tab.scope == Scope::Tasks);
   let mut block = style.draw(grid, area);
   let mut title_mark = None;
-  if state.all_projects {
+  if tab.project.is_none() {
     block.title(&format!(" Projects ({}) ", runners.len()), style.title);
   } else {
     let title = &config.tui.sidebar.title;
-    if let Some(mark) = runners.first().and_then(mark) {
+    if let Some(mark) = runners
+      .iter()
+      .find(|r| Some(r.id) == tab.project)
+      .and_then(mark)
+    {
       // Keep the mark visible even with a long custom title.
       let mut line = area.inner((0, 1)).take_top(1);
       let width = str_width(title).saturating_add(2);
@@ -98,8 +103,8 @@ pub fn render_tasks(
     line.take_left(title_width + 1);
     grid.fill_area(line, '━', accent);
   }
-  let all_projects = state.all_projects;
-  let tasks = &mut state.tasks;
+  let all_projects = tab.project.is_none();
+  let tasks = &mut tab.tasks;
   for list_row in tasks.rows(inner) {
     let Some((path, node)) = tasks.row(list_row.index) else {
       continue;
@@ -543,8 +548,12 @@ mod tests {
     let keymap = Keymap::default();
     let theme = Theme::dark();
     let mut state = State {
-      scope: Scope::Tasks,
-      tasks: tree,
+      tabs: {
+        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        tabs.current_mut().tasks = tree;
+        tabs.current_mut().scope = Scope::Tasks;
+        tabs
+      },
       hide_keymap_window: true,
       pending: Default::default(),
       quitting: false,
@@ -555,7 +564,6 @@ mod tests {
       drag: None,
       copy: false,
       copied: None,
-      all_projects: false,
     };
 
     let render = |state: &mut State| {
@@ -589,13 +597,17 @@ mod tests {
 
     // Collapsed: parent group rolls up `!`.
     state
+      .tab_mut()
       .tasks
       .fold(crate::console::action::FoldOp::Close, Some("web"));
     let collapsed = render(&mut state);
     assert!(collapsed.contains("web/… !"), "{collapsed}");
 
     // Clearing attention removes the indicator from the group too.
-    state.tasks.update(TaskId(1), |task| task.attention = false);
+    state
+      .tab_mut()
+      .tasks
+      .update(TaskId(1), |task| task.attention = false);
     let cleared = render(&mut state);
     assert!(!cleared.contains('!'), "{cleared}");
   }
@@ -637,8 +649,12 @@ mod tests {
     let keymap = Keymap::default();
     let theme = Theme::dark();
     let mut state = State {
-      scope: Scope::Tasks,
-      tasks: tree,
+      tabs: {
+        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        tabs.current_mut().tasks = tree;
+        tabs.current_mut().scope = Scope::Tasks;
+        tabs
+      },
       hide_keymap_window: true,
       pending: Default::default(),
       quitting: false,
@@ -649,7 +665,6 @@ mod tests {
       drag: None,
       copy: false,
       copied: None,
-      all_projects: false,
     };
 
     let mut grid = Grid::new(
@@ -674,7 +689,7 @@ mod tests {
     assert!(!grid.style_at(Pos { row: 1, col }).unwrap().blink());
 
     // Indeterminate renders `0%` left of `UP` without blinking.
-    state.tasks.update(TaskId(1), |task| {
+    state.tab_mut().tasks.update(TaskId(1), |task| {
       task.progress = Some(Progress::Indeterminate)
     });
     let mut grid = Grid::new(

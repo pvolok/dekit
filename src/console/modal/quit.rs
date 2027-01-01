@@ -29,13 +29,13 @@ const ITEMS: [Item; 4] = [
   Item {
     key: 'x',
     label: "Quit",
-    note: "stop everything, don't save",
+    note: "stop this runner without saving",
     action: Action::Quit,
   },
   Item {
     key: 's',
     label: "Save and quit",
-    note: "stop everything, back on the next start",
+    note: "save and stop this runner",
     action: Action::Down,
   },
   Item {

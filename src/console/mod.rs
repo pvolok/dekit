@@ -9,6 +9,7 @@ pub mod modal;
 pub mod pane;
 pub mod reopen;
 pub mod state;
+pub mod tabs;
 pub mod task_tree;
 pub mod task_view;
 pub mod theme;

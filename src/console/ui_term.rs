@@ -30,10 +30,10 @@ pub fn render_term(
     return;
   }
 
-  let active = state.scope.is_term();
+  let active = state.tab().scope.is_term();
   let style = theme.block.panel(active);
 
-  match state.tasks.selected() {
+  match state.tab().tasks.selected() {
     Some((_, Node::Task(_))) => (),
     Some((path, Node::Group(group))) => {
       return render_group(area, grid, &style, theme, path, group);
@@ -302,8 +302,12 @@ mod tests {
       None,
     );
     let state = State {
-      scope: Scope::Term,
-      tasks: tree,
+      tabs: {
+        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        tabs.current_mut().tasks = tree;
+        tabs.current_mut().scope = Scope::Term;
+        tabs
+      },
       hide_keymap_window: true,
       pending: Default::default(),
       quitting: false,
@@ -314,7 +318,6 @@ mod tests {
       drag: None,
       copy: false,
       copied: None,
-      all_projects: false,
     };
     let theme = Theme::dark();
 

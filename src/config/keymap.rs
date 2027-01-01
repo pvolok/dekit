@@ -91,6 +91,7 @@ impl Default for KeymapConfig {
     };
     keymap.bind(KeymapGroup::Global.table(), "<C-a>", open);
     keymap.bind(KeymapGroup::Tasks.table(), "U", Action::ShowUpdate);
+    keymap.bind(KeymapGroup::Tasks.table(), "A", Action::ToggleAllProjects);
     keymap.add_leader_defaults();
     keymap
   }
@@ -278,6 +279,16 @@ impl KeymapConfig {
       ("?", Action::ToggleKeymapWindow),
       ("d", Action::Detach),
       ("q", Action::ShowQuit),
+      ("bc", Action::CopyTab),
+      ("bC", Action::NewTab),
+      ("bx", Action::CloseTab),
+      ("bu", Action::RestoreTab),
+      ("bn", Action::NextTab),
+      ("bp", Action::PrevTab),
+      ("bb", Action::LastTab),
+      ("bm", Action::MoveTab),
+      ("op", Action::ToggleAllProjects),
+      ("oh", Action::ToggleKeymapWindow),
       ("ts", Action::StartTask { task: None }),
       ("tx", Action::StopTask { task: None }),
       ("tX", Action::KillTask { task: None }),
@@ -295,7 +306,8 @@ impl KeymapConfig {
     }
     for index in 0..9 {
       let keys = (index + 1).to_string();
-      self.bind(LEADER, &keys, Action::SelectTask { index });
+      self.bind(LEADER, &keys, Action::SelectTab { index });
+      self.bind(LEADER, &format!("t{keys}"), Action::SelectTask { index });
     }
   }
 
@@ -583,6 +595,36 @@ keymap:
     assert_eq!(keys_label(&toggle.unwrap()), "C-a Tab");
     let sent = keymap.keys(KeymapGroup::Term, &Action::SendOpener);
     assert_eq!(keys_label(&sent.unwrap()), "C-a C-a");
+  }
+
+  #[test]
+  fn tabs_and_tasks_have_distinct_leader_keys_in_every_focus() {
+    let map = KeymapConfig::default().build();
+    for group in [KeymapGroup::Tasks, KeymapGroup::Term, KeymapGroup::Copy] {
+      for (keys, want) in [
+        ("bc", Action::CopyTab),
+        ("bC", Action::NewTab),
+        ("bx", Action::CloseTab),
+        ("bu", Action::RestoreTab),
+        ("bm", Action::MoveTab),
+        ("bb", Action::LastTab),
+        ("bn", Action::NextTab),
+        ("bp", Action::PrevTab),
+        ("op", Action::ToggleAllProjects),
+        ("oh", Action::ToggleKeymapWindow),
+        ("1", Action::SelectTab { index: 0 }),
+        ("9", Action::SelectTab { index: 8 }),
+        ("t1", Action::SelectTask { index: 0 }),
+        ("t9", Action::SelectTask { index: 8 }),
+      ] {
+        assert_eq!(action(&map, group, &format!("<C-a>{keys}")), Some(want));
+      }
+    }
+    assert_eq!(
+      action(&map, KeymapGroup::Tasks, "A"),
+      Some(Action::ToggleAllProjects)
+    );
+    assert_eq!(action(&map, KeymapGroup::Term, "A"), None);
   }
 
   #[test]

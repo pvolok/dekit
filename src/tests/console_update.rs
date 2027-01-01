@@ -286,6 +286,171 @@ fn config_marks_follow_their_projects() {
   console.shows("Config error");
 }
 
+#[test]
+fn losing_the_active_runner_dismisses_its_quit_dialog() {
+  let dekit = Dekit::new("ctq");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  dekit.start_other(&dekit.exe);
+  console.press("\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("2 other zulu");
+  console.press("q");
+  console.shows("stop this runner without saving");
+  let stop = dekit
+    .command()
+    .args(["-C", "other", "runner", "stop"])
+    .output()
+    .unwrap();
+  assert!(stop.status.success(), "{stop:?}");
+  console.shows("bravo");
+  assert!(
+    !console.text().contains("stop this runner without saving"),
+    "quit dialog still visible after switch to first tab\n{}",
+    console.text()
+  );
+}
+
+#[test]
+fn clicking_a_tab_keeps_the_release_out_of_its_terminal() {
+  let dekit = Dekit::new("ctm");
+  dekit.runner.yaml(
+    r#"tasks:
+  mouse:
+    cmd:
+      - sh
+      - -c
+      - |
+        stty raw -echo
+        printf '\033[?1000h\033[?1006hREADY'
+        first=$(dd bs=1 count=1 2>/dev/null)
+        if [ "$first" = t ]; then echo FIRST_KEY; else echo EXTRA_INPUT; fi
+        sleep 600
+    autostart: true
+"#,
+  );
+  let mut console = Console::open(&dekit);
+  console.shows("READY");
+  console.press("\x01l\x01bc");
+  console.shows("mouse │ 2 ");
+  console.click(11, 1);
+  // A key after the click must be the first byte the program sees.
+  console.press("t");
+  wait_until("the first byte of input", || {
+    let text = console.text();
+    assert!(!text.contains("EXTRA_INPUT"), "{text}");
+    text.contains("FIRST_KEY")
+  });
+}
+
+/// Exercise the real key decoder, screen attachment, header clicks and
+/// last-tab detach against the same running task throughout.
+#[test]
+fn tabs_share_tasks_and_keep_their_own_views() {
+  let dekit = Dekit::new("ctb");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let pid = dekit.new_task_pid(None);
+  let output = format!("pid {pid}");
+  let name = dekit
+    .runner
+    .work
+    .path
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap();
+  console.press("\x01t2");
+  console.shows(&output);
+  console.press("\x01bc");
+  console.shows(&format!("1 {name} bravo │ 2 {name} bravo"));
+  console.press("k");
+  console.shows(&format!("2 {name} alpha"));
+  console.press("\x011");
+  console.shows(&output);
+  console.press("\x01op");
+  console.shows("Projects (1)");
+  let header = console.text();
+  let line = header.lines().next().unwrap();
+  let plus = line[..line.rfind('+').unwrap()].chars().count();
+  console.click(plus as u16 + 1, 1);
+  console.shows(&format!("3 {name} alpha"));
+  console.shows(" Tasks ");
+  console.press("j");
+  console.shows(&format!("3 {name} bravo"));
+  console.press("\x01bx");
+  console.shows("Projects (1)");
+  console.press("\x01bC");
+  console.shows(&format!("3 {name} alpha"));
+  console.shows(" Tasks ");
+  console.press("\x01bb");
+  console.shows("Projects (1)");
+  console.shows(&output);
+  console.press("\x01bml");
+  console.shows(" MOVE ");
+  console.shows(&format!("2 {name} bravo"));
+  console.press("j\r");
+  console.shows(" Tasks ");
+  console.press("\x01bx");
+  console.shows("Projects (1)");
+  console.press("\x01bu");
+  console.shows(&format!("3 {name} alpha"));
+  console.shows(" Tasks ");
+  let header = console.text();
+  let label = format!("2 {name} bravo");
+  let line = header.lines().next().unwrap();
+  let col = line[..line.find(&label).unwrap()].chars().count();
+  console.click(col as u16 + 1, 1);
+  console.shows("Projects (1)");
+  console.shows(&output);
+  console.press("\x01bx\x01bx\x01bx");
+  wait_until("last tab to detach", || {
+    console.child.try_wait().unwrap().is_some()
+  });
+  assert_eq!(dekit.task_pid(), Some(pid));
+}
+
+/// Switching a copy to another project leaves the first tab subscribed.
+/// Undo restores the project and screen even when it was the only tab
+/// showing that project.
+#[test]
+fn projects_are_independent_across_tabs() {
+  let dekit = Dekit::new("ctp");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let pid = dekit.new_task_pid(None);
+  let output = format!("pid {pid}");
+  console.press("j");
+  console.shows(&output);
+  dekit.start_other(&dekit.exe);
+  console.press("\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("2 other zulu");
+  assert!(!console.text().contains("alpha"));
+  dekit.runner.ok(&["spawn", "background", "--", "true"]);
+  console.press("\x01bx");
+  console.shows("background");
+  console.shows(&output);
+  console.press("\x01bu");
+  console.shows("2 other zulu");
+  console.press("A");
+  console.shows("Projects (2)");
+  // Closing this view drops the only watch on "other". Undo should
+  // find it again and restore the task beneath its project row.
+  console.press("\x01bx");
+  console.shows(" Tasks ");
+  console.shows(&output);
+  console.press("\x01bu");
+  console.shows("Projects (2)");
+  console.shows("2 other zulu");
+  console.press("\x01bb");
+  console.shows(" Tasks ");
+  console.shows(&output);
+  assert_eq!(dekit.task_pid(), Some(pid));
+}
+
 /// The development loop: a build with the version it had, then `U` and
 /// Enter. The task and the console's process go on, and the console comes
 /// back on the task it had selected.

@@ -51,6 +51,17 @@ pub enum Action {
   /// Show every running project's tasks, each under a row of its own,
   /// or go back to the selected one's alone.
   ToggleAllProjects,
+  CopyTab,
+  NewTab,
+  CloseTab,
+  RestoreTab,
+  NextTab,
+  PrevTab,
+  LastTab,
+  MoveTab,
+  SelectTab {
+    index: usize,
+  },
   NextTask,
   PrevTask,
   /// Open the selected group, or step into it when it is open.
@@ -233,6 +244,15 @@ impl Action {
       },
       Action::SwitchRunner { root, .. } => format!("Switch to runner {root}"),
       Action::ToggleAllProjects => "Show all projects, or one".to_string(),
+      Action::CopyTab => "Copy tab".to_string(),
+      Action::NewTab => "New clean tab".to_string(),
+      Action::CloseTab => "Close tab".to_string(),
+      Action::RestoreTab => "Restore closed tab".to_string(),
+      Action::NextTab => "Next tab".to_string(),
+      Action::PrevTab => "Previous tab".to_string(),
+      Action::LastTab => "Last focused tab".to_string(),
+      Action::MoveTab => "Move tab".to_string(),
+      Action::SelectTab { index } => format!("Select tab #{}", index + 1),
       Action::NextTask => "Next".to_string(),
       Action::PrevTask => "Prev".to_string(),
       Action::Expand => "Expand group".to_string(),
@@ -249,7 +269,7 @@ impl Action {
           Some(target) => format!("{verb} {target}"),
         }
       }
-      Action::SelectTask { index } => format!("Select task #{}", index),
+      Action::SelectTask { index } => format!("Select task #{}", index + 1),
       Action::StartTask { .. } => "Start".to_string(),
       Action::StopTask { .. } => "Stop".to_string(),
       Action::KillTask { .. } => "Kill".to_string(),

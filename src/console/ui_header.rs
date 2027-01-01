@@ -11,10 +11,65 @@ const LOGO: &str = " ≡ dekit ";
 /// How far a hovered cell's background moves toward the text color.
 const HOVER: u8 = 24;
 
+pub struct TabLabel<'a> {
+  pub number: String,
+  pub project: &'a str,
+  pub title: String,
+}
+
+impl TabLabel<'_> {
+  fn width(&self) -> usize {
+    // Outer padding, number, project and optional title.
+    2 + self.number.len()
+      + 1
+      + self.project.width()
+      + usize::from(!self.title.is_empty())
+      + self.title.width()
+  }
+
+  fn draw(&self, grid: &mut Grid, hit: Rect, style: Style, theme: &Theme) {
+    let mut cells = if hit.width >= 4 {
+      hit.inner((0, 1))
+    } else {
+      hit
+    };
+    let number = style.fg(theme.block.dim.into()).set_bold(false);
+    grid.draw_text(
+      cells.take_left(self.number.len() as u16),
+      &self.number,
+      number,
+    );
+    cells.take_left(1);
+
+    // Leave room for the task even when the project name is long.
+    let project = style.fg(theme.block.header_project.into());
+    if self.title.is_empty() || cells.width < 3 {
+      draw_name(grid, cells, self.project, project);
+      return;
+    }
+    let available = cells.width as usize - 1;
+    let reserved = self.title.width().min(available.div_ceil(2));
+    let width = self.project.width().min(available - reserved);
+    draw_name(grid, cells.take_left(width as u16), self.project, project);
+    cells.take_left(1);
+    draw_name(grid, cells, &self.title, style);
+  }
+}
+
+fn draw_name(grid: &mut Grid, mut cells: Rect, name: &str, style: Style) {
+  if name.width() > cells.width as usize {
+    grid.draw_text(cells.take_right(1), "…", style);
+  }
+  grid.draw_text(cells, name, style);
+}
+
 /// What the header bar shows: the runner in focus, and the dekit versions
 /// of it and of the console.
 pub struct HeaderInfo<'a> {
   pub runner: Option<&'a RunnerSpec>,
+  pub tabs: &'a [TabLabel<'a>],
+  pub active: usize,
+  pub moving: bool,
   /// The runner's own dekit version.
   pub version: &'a str,
   /// The console's.
@@ -27,7 +82,7 @@ pub struct HeaderInfo<'a> {
 }
 
 /// The clickable cells of the bar as last drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeaderHits {
   /// The `dekit` badge; a click opens the main menu.
   pub logo: Option<Rect>,
@@ -35,6 +90,8 @@ pub struct HeaderHits {
   pub runner: Option<Rect>,
   /// The versions; a click opens what there is to update.
   pub version: Option<Rect>,
+  pub tabs: Vec<(Rect, usize)>,
+  pub add: Option<Rect>,
 }
 
 /// The name a runner goes by in the bar: its root's last component, or
@@ -81,9 +138,20 @@ pub fn render_header(
   }
   right.push((format!("v{} ", info.version), dim));
   let right_w: usize = right.iter().map(|(s, _)| s.width()).sum();
-  let mut right_area = line.take_right(right_w.min(line.width as usize) as u16);
+  // Let the tabs use the whole row before shortening their labels.
+  let tabbed = info.tabs.len() > 1;
+  let tabs_w = info.tabs.iter().map(TabLabel::width).sum::<usize>()
+    + info.tabs.len().saturating_sub(1);
+  let version_fits = !tabbed
+    || LOGO.width() + tabs_w + 3 + right_w + if info.moving { 6 } else { 0 }
+      <= line.width as usize;
+  let mut right_area = line.take_right(if version_fits {
+    right_w.min(line.width as usize) as u16
+  } else {
+    0
+  });
   // `dekit mprocs` is no dekit to update.
-  hits.version = info.runner.is_some().then_some(right_area);
+  hits.version = (version_fits && info.runner.is_some()).then_some(right_area);
   let lit = hits.version.is_some_and(hovered);
   for (s, style) in &right {
     let mut style = *style;
@@ -93,7 +161,15 @@ pub fn render_header(
     grid.draw_text(right_area.take_left(s.width() as u16), s, style);
   }
 
-  let logo = line.take_left(LOGO.width() as u16);
+  let logo_width = if tabbed {
+    line
+      .width
+      .saturating_sub(if info.moving { 10 } else { 4 })
+      .min(LOGO.width() as u16)
+  } else {
+    LOGO.width() as u16
+  };
+  let logo = line.take_left(logo_width);
   let mut logo_bg = block.logo_bg;
   if hovered(logo) {
     logo_bg = logo_bg.blend(block.logo_fg, HOVER);
@@ -107,6 +183,61 @@ pub fn render_header(
       .set_bold(true),
   );
   hits.logo = Some(logo);
+
+  if tabbed {
+    if info.moving {
+      let badge = line.take_left(6.min(line.width.saturating_sub(3)));
+      grid.draw_text(badge, " MOVE ", block.panel(true).alert);
+    }
+    // Draw a contiguous range that includes the active tab. When the
+    // full labels fit they take only their own width.
+    let plus = if line.width >= 8 { 3 } else { 0 };
+    let available = (line.width - plus) as usize;
+    let count = info.tabs.len().min((available / 12).max(1));
+    let count = if tabs_w <= available {
+      info.tabs.len()
+    } else {
+      count
+    };
+    let first = (info.active + 1).saturating_sub(count);
+    let mut remaining = available - (count - 1);
+    for index in first..first + count {
+      if index > first {
+        grid.draw_text(line.take_left(1), "│", dim);
+      }
+      let label = &info.tabs[index];
+      let active = index == info.active;
+      let budget = if tabs_w <= available {
+        remaining
+      } else {
+        remaining / (first + count - index)
+      };
+      let width = budget.min(label.width());
+      let hit = line.take_left(width as u16);
+      remaining -= width;
+      let bg = if active {
+        block.bg
+      } else if hovered(hit) {
+        block.header_bg.blend(block.text, HOVER)
+      } else {
+        block.header_bg
+      };
+      let style = text.bg(bg.into()).set_bold(active);
+      grid.fill_area(hit, ' ', style);
+      label.draw(grid, hit, style, theme);
+      hits.tabs.push((hit, index));
+    }
+    if plus > 0 {
+      let hit = line.take_left(plus);
+      grid.draw_text(
+        hit,
+        " + ",
+        if hovered(hit) { on_bg(block.key) } else { dim },
+      );
+      hits.add = Some(hit);
+    }
+    return hits;
+  }
 
   let Some(runner) = info.runner else {
     return hits;
@@ -169,6 +300,9 @@ mod tests {
   ) -> HeaderInfo<'a> {
     HeaderInfo {
       runner,
+      tabs: &[],
+      active: 0,
+      moving: false,
       version: "0.10.1",
       client_version: "0.10.1",
       hover,
@@ -189,6 +323,104 @@ mod tests {
     assert_eq!(row_text(&grid), " ≡ dekit  app                   v0.10.1 ");
     assert_eq!(hits.logo, Some(Rect::new(0, 0, 9, 1)));
     assert_eq!(hits.runner, Some(Rect::new(9, 0, 5, 1)));
+  }
+
+  #[test]
+  fn tabs_replace_the_selector_and_keep_the_active_number_visible() {
+    let runner = spec(RunnerKind::Project, "/home/me/app");
+    let tabs = [
+      TabLabel {
+        number: "1".into(),
+        project: "app",
+        title: "server".into(),
+      },
+      TabLabel {
+        number: "2".into(),
+        project: "app",
+        title: "日誌".into(),
+      },
+      TabLabel {
+        number: "3".into(),
+        project: "db",
+        title: "sql".into(),
+      },
+    ];
+    let info = HeaderInfo {
+      tabs: &tabs,
+      active: 2,
+      ..app_info(Some(&runner), None)
+    };
+    for theme in [Theme::dark(), Theme::light()] {
+      let mut wide = grid(90);
+      let hits = render_header(wide.area(), &mut wide, &info, &theme);
+      assert!(hits.runner.is_none() && hits.version.is_some());
+      assert_eq!(hits.tabs.len(), 3);
+      assert!(
+        row_text(&wide).contains(" 1 app server │ 2 app 日誌 │ 3 db sql  + ")
+      );
+      for (rect, index) in hits.tabs {
+        let active = index == info.active;
+        let block = &theme.block;
+        let at = |offset| {
+          wide
+            .style_at(Pos {
+              col: rect.x + offset,
+              row: 0,
+            })
+            .unwrap()
+        };
+        assert_eq!(at(1).fg, block.dim.into());
+        assert!(!at(1).bold());
+        assert_eq!(at(3).fg, block.header_project.into());
+        assert_eq!(at(3).bold(), active);
+        let title = at(4 + tabs[index].project.width() as u16);
+        assert_eq!(title.fg, block.text.into());
+        assert_eq!(title.bold(), active);
+        assert_eq!(
+          title.bg,
+          if active { block.bg } else { block.header_bg }.into()
+        );
+      }
+      assert!(hits.add.is_some());
+    }
+    let theme = Theme::dark();
+    for width in 1..50 {
+      let mut small = grid(width);
+      let hits = render_header(small.area(), &mut small, &info, &theme);
+      assert!(hits.version.is_none());
+      assert!(hits.tabs.iter().any(|(rect, i)| *i == 2 && rect.width > 0));
+      assert!(row_text(&small).contains('3'));
+    }
+  }
+
+  #[test]
+  fn short_names_fit_at_their_exact_width() {
+    let label = TabLabel {
+      number: "1".into(),
+      project: "a",
+      title: "b".into(),
+    };
+    let mut row = grid(label.width() as u16);
+    label.draw(
+      &mut row,
+      Rect::new(0, 0, 7, 1),
+      Style::default(),
+      &Theme::light(),
+    );
+    assert_eq!(row_text(&row), " 1 a b ");
+  }
+
+  #[test]
+  fn a_long_project_leaves_the_task_visible() {
+    let label = TabLabel {
+      number: "2".into(),
+      project: "development",
+      title: "logs".into(),
+    };
+    let mut narrow = grid(14);
+    let hit = narrow.area();
+    label.draw(&mut narrow, hit, Style::default(), &Theme::dark());
+    assert_eq!(row_text(&narrow), " 2 deve… logs ");
   }
 
   #[test]
@@ -248,6 +480,9 @@ mod tests {
       &mut grid,
       &HeaderInfo {
         runner: Some(&runner),
+        tabs: &[],
+        active: 0,
+        moving: false,
         version: "0.10.1",
         client_version: "0.9.6",
         hover: None,

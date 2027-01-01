@@ -182,6 +182,18 @@ task's terminal too, where every other key goes to the task:
 - cmd: <C-a>h, <C-a>l
   desc: focus-tasks, focus-term, as the two sit on screen
 - cmd: <C-a>1 ... <C-a>9
+  desc: "select-tab {index: 0} ... 8"
+- cmd: <C-a>bc, <C-a>bC
+  desc: copy-tab after this tab, new-tab at the end
+- cmd: <C-a>bn, <C-a>bp, <C-a>bb
+  desc: next-tab, prev-tab, last-tab (previously focused)
+- cmd: <C-a>bx, <C-a>bu
+  desc: close-tab, restore-tab
+- cmd: <C-a>bm
+  desc: move-tab, then h/l to move, j/k to select, Enter or Esc to finish
+- cmd: <C-a>op, <C-a>oh
+  desc: toggle-all-projects, toggle-keymap-window
+- cmd: <C-a>t1 ... <C-a>t9
   desc: "select-task {index: 0} ... 8"
 - cmd: <C-a>z
   desc: zoom
@@ -252,6 +264,8 @@ Default bindings in `tasks`:
   desc: show-commands-menu
 - cmd: P
   desc: show-runner-select
+- cmd: A
+  desc: toggle-all-projects
 - cmd: U
   desc: show-update, also by clicking the version in the header
 - cmd: z

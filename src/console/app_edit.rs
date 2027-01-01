@@ -128,7 +128,7 @@ impl App {
   }
 
   /// `open`, for a modal whose commands go to `runner`.
-  fn open_for(&mut self, runner: RunnerId, modal: Box<dyn Modal>) {
+  pub(super) fn open_for(&mut self, runner: RunnerId, modal: Box<dyn Modal>) {
     self.open(modal);
     self.modal_runner = Some(runner);
   }
@@ -163,8 +163,10 @@ impl App {
     result: Result<(), IssueError>,
     added: Vec<String>,
   ) {
-    for path in added {
-      self.state.tasks.select_path(&path);
+    if self.modal_seq == issuer {
+      for path in added {
+        self.state.tab_mut().tasks.select_path(&path);
+      }
     }
     match self.modal_at(issuer) {
       Some(modal) => {
@@ -194,6 +196,12 @@ impl App {
       ModalResult::Update(step) => self.update_step(step),
       ModalResult::Run(action) => {
         self.modal = None;
+        // A pending project switch can finish while Quit is open.
+        if matches!(action, Action::Quit | Action::Down)
+          && runner != self.focused().map(|r| r.id)
+        {
+          return;
+        }
         self.handle_action(action);
       }
       ModalResult::Issue(commands) => {
@@ -270,6 +278,7 @@ impl App {
     };
     let name = self
       .runner(runner)
+      .filter(|_| self.state.tab().project.is_none())
       .map(|r| r.name.clone())
       .unwrap_or_default();
     let issuer = self.modal_seq;
@@ -347,7 +356,7 @@ impl App {
     let Some(runner) = self.focused().map(|runner| runner.id) else {
       return;
     };
-    let (group, after) = match self.state.tasks.selected() {
+    let (group, after) = match self.state.tab().tasks.selected() {
       Some((path, Node::Group(_))) => {
         match self.runner_at(path.as_str()).and_then(|(_, rest)| rest) {
           Some(rest) => (format!("{rest}/"), None),
@@ -462,7 +471,7 @@ impl App {
   }
 
   pub(super) fn show_remove(&mut self) {
-    let (runner, modal) = match self.state.tasks.selected() {
+    let (runner, modal) = match self.state.tab().tasks.selected() {
       Some((_, Node::Task(task))) => (
         task.runner,
         RemoveTaskModal {
@@ -483,7 +492,7 @@ impl App {
               0 => format!("{} {rest}/", group_noun(group)),
               n => format!("{} {rest}/ and its {n} tasks", group_noun(group)),
             },
-            running: self.state.tasks.any_active(path),
+            running: self.state.tab().tasks.any_active(path),
           },
         )
       }
@@ -500,12 +509,12 @@ impl App {
     let selected_area = if none {
       None
     } else {
-      self.state.tasks.selected_area()
+      self.state.tab().tasks.selected_area()
     };
     let selected = if none {
       None
     } else {
-      self.state.tasks.selected()
+      self.state.tab().tasks.selected()
     };
     let (title, items) = match selected {
       Some((path, Node::Task(task))) => {
@@ -535,7 +544,7 @@ impl App {
         let mut items = vec![
           item("Start all", Action::StartTask { task: None }),
           item("Stop all", Action::StopTask { task: None })
-            .enabled(self.state.tasks.any_active(path)),
+            .enabled(self.state.tab().tasks.any_active(path)),
           item("Restart all", Action::RestartTask { task: None }),
           item("Add a task here…", Action::ShowAddTask).separated(),
           if group.collapsed {
@@ -576,7 +585,7 @@ impl App {
         x: area.x + PAD + 2,
         ..area
       }))
-      .unwrap_or_else(|| self.state.tasks.area());
+      .unwrap_or_else(|| self.state.tab().tasks.area());
     self.open(Box::new(
       MenuModal::new(anchor, items)
         .title(title)
@@ -586,14 +595,14 @@ impl App {
 
   /// Swaps the selected task or group with the one beside it.
   pub(super) fn move_selected(&mut self, down: bool) {
-    let Some((path, _)) = self.state.tasks.selected() else {
+    let Some((path, _)) = self.state.tab().tasks.selected() else {
       return;
     };
     let path = path.clone();
     let Some((runner, Some(from))) = self.runner_at(path.as_str()) else {
       return;
     };
-    let siblings = self.state.tasks.siblings(&path);
+    let siblings = self.state.tab().tasks.siblings(&path);
     let Some(at) = siblings.iter().position(|s| *s == path) else {
       return;
     };
@@ -686,7 +695,7 @@ impl App {
     let Some(runner) = self.runner(runner) else {
       return;
     };
-    let project = runner.name.clone();
+    let project = runner.prefix(self.state.tab()).to_owned();
     if runner.link.runner().is_none() {
       return;
     }
@@ -739,9 +748,9 @@ impl App {
         {
           return self.show_reload(id);
         }
-        let row = self.state.tasks.row_at(x, y);
+        let row = self.state.tab().tasks.row_at(x, y);
         self.state.drag = row.and_then(|row| {
-          let (path, _) = self.state.tasks.row(row.index)?;
+          let (path, _) = self.state.tab().tasks.row(row.index)?;
           Some(Drag {
             from: Arc::new(path.clone()),
             active: false,
@@ -756,16 +765,16 @@ impl App {
           return;
         };
         // Gone from the list meanwhile: nothing is dragged.
-        let Some(from_row) = self.state.tasks.row_of(&from) else {
+        let Some(from_row) = self.state.tab().tasks.row_of(&from) else {
           self.state.drag = None;
           return;
         };
-        let area = self.state.tasks.area();
+        let area = self.state.tab().tasks.area();
         // At the top or bottom row the list scrolls under the pointer.
         if y <= area.y {
-          self.state.tasks.scroll_by(-1);
+          self.state.tab_mut().tasks.scroll_by(-1);
         } else if y + 1 >= area.bottom() {
-          self.state.tasks.scroll_by(1);
+          self.state.tab_mut().tasks.scroll_by(1);
         }
         let row = self.row_near(y);
         let active = was_active || row != Some(from_row);
@@ -786,8 +795,8 @@ impl App {
         };
         if !drag.active {
           // The row it is on now: the list can have changed since the press.
-          if let Some(row) = self.state.tasks.row_of(&drag.from) {
-            self.state.tasks.click(row);
+          if let Some(row) = self.state.tab().tasks.row_of(&drag.from) {
+            self.state.tab_mut().tasks.click(row);
           }
           return;
         }
@@ -796,14 +805,14 @@ impl App {
         }
       }
       MouseEventKind::Down(MouseButton::Right) => {
-        let row = self.state.tasks.row_at(x, y);
+        let row = self.state.tab().tasks.row_at(x, y);
         if let Some(row) = row {
-          self.state.tasks.select_row(row.index);
+          self.state.tab_mut().tasks.select_row(row.index);
         }
         self.show_task_menu(Some(Rect::new(x, y, 1, 1)), row.is_none());
       }
-      MouseEventKind::ScrollDown => self.state.tasks.scroll_by(3),
-      MouseEventKind::ScrollUp => self.state.tasks.scroll_by(-3),
+      MouseEventKind::ScrollDown => self.state.tab_mut().tasks.scroll_by(3),
+      MouseEventKind::ScrollUp => self.state.tab_mut().tasks.scroll_by(-3),
       MouseEventKind::Down(MouseButton::Middle)
       | MouseEventKind::Up(_)
       | MouseEventKind::Drag(_)
@@ -815,14 +824,15 @@ impl App {
 
   /// The row at a height, the first or last one past the ends.
   fn row_near(&mut self, y: u16) -> Option<usize> {
-    let area = self.state.tasks.area();
-    let count = self.state.tasks.row_count();
+    let area = self.state.tab().tasks.area();
+    let count = self.state.tab().tasks.row_count();
     if count == 0 || area.height == 0 {
       return None;
     }
     let x = area.x;
     match self
       .state
+      .tab()
       .tasks
       .row_at(x, y.clamp(area.y, area.bottom() - 1))
     {
@@ -842,14 +852,14 @@ impl App {
     from: &TaskPath,
   ) -> Option<Drop> {
     let row = row?;
-    let from_row = self.state.tasks.row_of(from)?;
+    let from_row = self.state.tab().tasks.row_of(from)?;
     let after_row = match row.cmp(&from_row) {
       std::cmp::Ordering::Greater => Some(row),
       std::cmp::Ordering::Less => row.checked_sub(1),
       std::cmp::Ordering::Equal => return None,
     };
     // The shallowest a drop goes: into its runner's group.
-    let floor = usize::from(self.state.all_projects);
+    let floor = usize::from(self.state.tab().project.is_none());
     let drop = match after_row {
       None => Drop {
         parent: TaskPath::root(),
@@ -857,7 +867,7 @@ impl App {
         row: None,
       },
       Some(after_row) => {
-        let (path, node) = self.state.tasks.row(after_row)?;
+        let (path, node) = self.state.tab().tasks.row(after_row)?;
         match node {
           Node::Group(group) if !group.collapsed => Drop {
             parent: path.clone(),
@@ -865,7 +875,7 @@ impl App {
             row: Some(after_row),
           },
           Node::Group(_) | Node::Task(_) => {
-            let left = self.state.tasks.area().x + PAD;
+            let left = self.state.tab().tasks.area().x + PAD;
             let wanted = (x.saturating_sub(left) / INDENT) as usize;
             let depth = wanted.max(floor).min(path.depth().saturating_sub(1));
             Drop {

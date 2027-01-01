@@ -14,6 +14,7 @@ use crate::kernel::{
 use crate::term::grid::Rect;
 
 /// The tasks under a path: a group, or a folder.
+#[derive(Clone)]
 pub struct Group {
   path: Arc<TaskPath>,
   /// The paths right under this one, in list order.
@@ -101,6 +102,7 @@ impl Counts {
 }
 
 /// A path holds a task, or is a group or folder, never both.
+#[derive(Clone)]
 pub enum Node {
   Task(Box<TaskView>),
   Group(Group),
@@ -111,6 +113,7 @@ pub enum Node {
 ///
 /// The rows are in the kernel's list order: each `add` says which task
 /// or folder the new one is listed after.
+#[derive(Clone)]
 pub struct TaskTree {
   /// By path. The group at "" is the root, with every task under it.
   nodes: HashMap<String, Node>,

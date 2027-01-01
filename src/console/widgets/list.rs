@@ -10,6 +10,7 @@ use crate::term::{
 
 /// Cursor and scroll over `len` rows owned by the caller. The view follows
 /// the cursor, keeping `margin` rows around it, until `scroll_by`.
+#[derive(Clone)]
 pub struct ListState {
   len: usize,
   selected: usize,

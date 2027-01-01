@@ -18,7 +18,8 @@ use crate::console::{
   keymap::Ran,
   link::{Link, RunnerEvent, is_code, socket_connector},
   modal::reload::change_counts,
-  task_tree::Node,
+  tabs::{Tab, TabId},
+  task_tree::{Node, TaskTree},
   task_view::TaskView,
   ui_header::runner_name,
 };
@@ -62,63 +63,203 @@ pub struct Runner {
   pub version: String,
   /// Set once it is gone, until it is let go.
   pub lost: Option<Lost>,
-  /// The group its tasks are under; empty when its tasks are at the top.
+  /// Unique group name for all-projects views.
   pub name: String,
-  /// The folder in the list that its group is, while it has one.
-  pub folder: Option<TaskId>,
-  /// The list's id of each of its tasks and folders, by its own.
-  local: HashMap<TaskId, TaskId>,
+  pub folder: TaskId,
   /// Its list order, kept as the runner says it changes.
-  order: Order,
+  entries: Entries,
   /// Whether its tasks and config agree.
   pub status: ConfigStatus,
   status_dirty: bool,
   status_running: bool,
   /// Its list being followed; aborted when it stops being shown.
   watch: tokio::task::AbortHandle,
-  /// Its path to select once its list comes in.
-  select: Option<String>,
+  loaded: bool,
 }
 
 /// Why a runner is gone, unless it quit.
 pub struct Lost(pub Option<String>);
 
-/// A runner's list order, by its own ids: what each task and folder is
-/// listed right after, none for the first.
-#[derive(Default)]
-struct Order(HashMap<TaskId, Option<TaskId>>);
+/// The runner's records in list order, keyed by remote ID. A tab adds
+/// only the project prefix and its own folds, scroll and selection.
+type Entries = indexmap::IndexMap<TaskId, Entry>;
 
-impl Order {
-  fn after(&self, id: TaskId) -> Option<Option<TaskId>> {
-    self.0.get(&id).copied()
-  }
+enum Entry {
+  Task(Box<TaskView>),
+  Folder {
+    id: TaskId,
+    path: TaskPath,
+    collapsed: bool,
+  },
+}
 
-  /// Lists `id` right after `after`, as the runner does: what was listed
-  /// right after `after` is listed after `id` now.
-  fn place(&mut self, id: TaskId, after: Option<TaskId>) {
-    self.unplace(id);
-    if let Some(next) = self.next_of(after) {
-      self.0.insert(next, Some(id));
+impl Entry {
+  fn id(&self) -> TaskId {
+    match self {
+      Self::Task(task) => task.id,
+      Self::Folder { id, .. } => *id,
     }
-    self.0.insert(id, after);
   }
 
-  /// Takes `id` out: what was listed right after it is listed after what
-  /// it was.
-  fn unplace(&mut self, id: TaskId) {
-    let Some(was) = self.0.remove(&id) else {
+  fn path(&self) -> &TaskPath {
+    match self {
+      Self::Task(task) => &task.path,
+      Self::Folder { path, .. } => path,
+    }
+  }
+
+  fn task(&self) -> Option<&TaskView> {
+    match self {
+      Self::Task(task) => Some(task),
+      _ => None,
+    }
+  }
+
+  fn show(
+    &self,
+    tab: &mut Tab,
+    runner: &Runner,
+    after: Option<TaskId>,
+    new: bool,
+    moved: bool,
+  ) {
+    let prefix = runner.prefix(tab);
+    let Some(path) = list_path(prefix, self.path().as_str()) else {
       return;
     };
-    if let Some(next) = self.next_of(Some(id)) {
-      self.0.insert(next, was);
+    let after =
+      after.or_else(|| tab.project.is_none().then_some(runner.folder));
+    if moved {
+      tab.tasks.move_task(self.id(), path.clone(), after);
+    }
+    match self {
+      Self::Task(task) => {
+        let mut view = (**task).clone();
+        view.path = Arc::new(path);
+        if new {
+          tab.tasks.add(view, after);
+        } else {
+          tab.tasks.update(view.id, |old| *old = view);
+        }
+      }
+      Self::Folder { id, collapsed, .. } if new => {
+        tab.tasks.add_folder(*id, path, after, *collapsed);
+      }
+      _ => (),
+    }
+  }
+}
+
+fn predecessor(entries: &Entries, id: TaskId) -> Option<TaskId> {
+  let index = entries.get_index_of(&id)?.checked_sub(1)?;
+  entries.get_index(index).map(|(&id, _)| id)
+}
+
+fn place(
+  entries: &mut Entries,
+  id: TaskId,
+  after: Option<TaskId>,
+  entry: Entry,
+) {
+  entries.shift_remove(&id);
+  let at = after
+    .and_then(|id| entries.get_index_of(&id))
+    .map_or(0, |i| i + 1);
+  entries.insert(id, entry);
+  entries.move_index(entries.len() - 1, at);
+}
+
+impl Drop for Runner {
+  fn drop(&mut self) {
+    self.watch.abort();
+  }
+}
+
+impl Runner {
+  pub fn prefix(&self, tab: &Tab) -> &str {
+    if tab.project.is_none() {
+      &self.name
+    } else {
+      ""
     }
   }
 
-  /// What is listed right after `after`, or first for none.
-  fn next_of(&self, after: Option<TaskId>) -> Option<TaskId> {
-    (self.0.iter())
-      .find(|(_, listed)| **listed == after)
-      .map(|(id, _)| *id)
+  fn list(&self, tab: &mut Tab) {
+    let mut after = None;
+    for entry in self.entries.values() {
+      entry.show(tab, self, after, true, false);
+      after = Some(entry.id());
+    }
+  }
+
+  fn seed(&self, tab: &mut Tab) {
+    if tab.project.is_some() {
+      tab.tasks.seed("");
+    } else {
+      tab.tasks.seed(&format!("{}/", self.name));
+    }
+  }
+
+  fn unlist(&self, tab: &mut Tab) {
+    for entry in self.entries.values() {
+      tab.tasks.remove(entry.id());
+    }
+  }
+}
+
+impl Tab {
+  pub fn focused<'a>(&self, runners: &'a [Runner]) -> Option<&'a Runner> {
+    if let Some(id) = self.project {
+      return runners.iter().find(|r| r.id == id);
+    }
+    let name = self
+      .tasks
+      .selected()
+      .map(|(path, _)| path.as_str().split('/').next().unwrap());
+    runners
+      .iter()
+      .find(|r| Some(r.name.as_str()) == name)
+      .or(runners.first())
+  }
+
+  pub fn populate(
+    &mut self,
+    runners: &[Runner],
+    focus: RunnerId,
+    selected: Option<String>,
+  ) {
+    self.tasks = TaskTree::new();
+    self.rediscover = None;
+    self.select = selected.map(|path| (focus, path));
+    let mut after = None;
+    for runner in runners {
+      if !self.shows(runner.id) {
+        continue;
+      }
+      let focused = runner.id == focus;
+      if self.project.is_none()
+        && let Ok(path) = TaskPath::new(runner.name.as_str())
+      {
+        self.tasks.add_folder(runner.folder, path, after, !focused);
+        after = Some(runner.folder);
+        if focused {
+          self.tasks.select_path(&runner.name);
+        }
+      }
+      runner.list(self);
+      if focused && runner.loaded {
+        self.apply_selection(runner);
+      }
+    }
+  }
+
+  fn apply_selection(&mut self, runner: &Runner) {
+    if self.select.as_ref().is_some_and(|(id, _)| *id == runner.id)
+      && let Some((_, remote)) = self.select.take()
+      && let Some(path) = list_path(runner.prefix(self), &remote)
+    {
+      self.tasks.select_path(path.as_str());
+    }
   }
 }
 
@@ -136,122 +277,192 @@ impl App {
     TaskId(self.next_id)
   }
 
-  /// Shows a runner: in the list by name, whatever order the runners
-  /// answer in, its group collapsed unless it is the first shown.
-  /// `select` is its path to select.
-  pub(super) fn add_runner(
-    &mut self,
-    link: Link,
-    select: Option<String>,
-  ) -> RunnerId {
+  /// One watch per runner. Every all-projects view receives the same
+  /// folder, even when the new runner was opened in another tab.
+  pub(super) fn add_runner(&mut self, link: Link) -> RunnerId {
     self.next_runner += 1;
     let id = RunnerId(self.next_runner);
     let key = list_key(&link);
-    let at = (self.runners).partition_point(|r| list_key(&r.link) <= key);
-    let (name, folder) = match self.state.all_projects {
-      true => {
-        let base = base_name(&link);
-        let names: Vec<&str> =
-          self.runners.iter().map(|r| r.name.as_str()).collect();
-        let name = unique(&base, |name| names.contains(&name));
-        (name, Some(self.alloc()))
+    let at = self.runners.partition_point(|r| list_key(&r.link) <= key);
+    let name = unique(&base_name(&link), |name| {
+      self.runners.iter().any(|r| r.name == name)
+    });
+    let folder = self.alloc();
+    let after = at.checked_sub(1).map(|i| self.runners[i].folder);
+    for tab in self.state.tabs.views_mut().filter(|t| t.project.is_none()) {
+      if let Ok(path) = TaskPath::new(name.as_str()) {
+        tab
+          .tasks
+          .add_folder(folder, path, after, !self.runners.is_empty());
+        if tab
+          .rediscover
+          .as_ref()
+          .is_some_and(|(spec, _)| Some(spec) == link.runner())
+          && let Some((_, remote)) = tab.rediscover.take()
+        {
+          tab.tasks.select_path(&name);
+          tab.select = remote.map(|path| (id, path));
+        }
       }
-      false => (String::new(), None),
-    };
-    if let (Some(folder), Ok(path)) = (folder, TaskPath::new(name.as_str())) {
-      let after = at.checked_sub(1).and_then(|at| self.runners[at].folder);
-      let collapsed = !self.runners.is_empty();
-      self.state.tasks.add_folder(folder, path, after, collapsed);
     }
+    let runner = self.watch_runner(id, link, name, folder);
+    self.runners.insert(at, runner);
+    id
+  }
+
+  fn watch_runner(
+    &self,
+    id: RunnerId,
+    link: Link,
+    name: String,
+    folder: TaskId,
+  ) -> Runner {
     let tx = self.tx.clone();
     let watch = link.watch(move |event| {
       let _ = tx.send(AppMsg::Runner(id, event));
     });
-    let runner = Runner {
+    Runner {
       id,
       version: link.hello().version.clone(),
       link,
       lost: None,
       name,
       folder,
-      local: HashMap::new(),
-      order: Order::default(),
+      entries: Entries::default(),
       status: ConfigStatus::Clean,
       status_dirty: true,
       status_running: false,
       watch,
-      select,
-    };
-    self.runners.insert(at, runner);
-    id
+      loaded: false,
+    }
   }
 
-  /// Shows a runner opened by hand: one the console opened on, or picked
-  /// to be shown. It is a project used recently, as one shown because it
-  /// runs is not.
-  pub(super) fn open_runner(
-    &mut self,
-    link: Link,
-    select: Option<String>,
-  ) -> RunnerId {
+  pub(super) fn open_runner(&mut self, link: Link) -> RunnerId {
     if let Some(spec) = link.runner().cloned() {
       tokio::task::spawn_blocking(move || crate::runner::recent::touch(&spec));
     }
-    self.add_runner(link, select)
+    self.add_runner(link)
   }
 
-  /// Shows a runner picked to be shown, selecting it: in place of the one
-  /// shown unless the list shows every runner.
+  #[cfg(test)]
   fn show_runner(&mut self, link: Link) {
-    if !self.state.all_projects {
-      for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
-        self.drop_runner(id);
-      }
-      self.open_runner(link, None);
+    let id = self.open_runner(link);
+    self.select_runner(self.state.tab().id, id);
+  }
+
+  fn select_runner(&mut self, tab_id: TabId, id: RunnerId) {
+    let Some(index) = self.state.tabs.index(tab_id) else {
       return;
+    };
+    let tab = &mut self.state.tabs.open[index];
+    if tab.project.is_none() {
+      if let Some(runner) = self.runners.iter().find(|r| r.id == id) {
+        tab.rediscover = None;
+        tab.select = None;
+        tab.tasks.select_path(&runner.name);
+        tab.tasks.expand();
+      }
+    } else if tab.project != Some(id) {
+      tab.project = Some(id);
+      tab.populate(&self.runners, id, None);
     }
-    let id = self.open_runner(link, None);
-    self.select_runner(id);
+    self.sync_runners();
   }
 
-  /// Selects a runner's group, open, when the list shows every runner.
-  fn select_runner(&mut self, id: RunnerId) {
-    if self.state.all_projects
-      && let Some(runner) = self.runner(id)
-    {
-      let name = runner.name.clone();
-      self.state.tasks.select_path(&name);
-      self.state.tasks.expand();
-    }
-  }
-
-  /// Shows a runner started again, by a link to it, as what it was shown
-  /// as before.
+  /// Replace one connection, retaining each tab's own selection.
   pub(super) fn relink(&mut self, id: RunnerId, link: Link) {
-    let focused = self.focused().is_some_and(|runner| runner.id == id);
-    let select = self.selected_remote().filter(|_| focused);
-    self.drop_runner(id);
-    let id = self.add_runner(link, select);
-    if focused {
-      self.select_runner(id);
+    let Some(at) = self.runners.iter().position(|r| r.id == id) else {
+      return;
+    };
+    self.next_runner += 1;
+    let new = RunnerId(self.next_runner);
+    let old = &self.runners[at];
+    for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
+      if let Some((path, _)) = tab.tasks.selected() {
+        let remote = if tab.project.is_some() {
+          Some(path.as_str())
+        } else {
+          path.as_str().strip_prefix(&format!("{}/", old.name))
+        };
+        if let Some(path) = remote {
+          tab.select = Some((id, path.to_string()));
+        }
+      }
+      old.seed(tab);
+      old.unlist(tab);
+      if tab.project == Some(id) {
+        tab.project = Some(new);
+      }
+      if let Some((runner, _)) = &mut tab.select
+        && *runner == id
+      {
+        *runner = new;
+      }
     }
+    self.runners[at] =
+      self.watch_runner(new, link, old.name.clone(), old.folder);
   }
 
-  /// Stops showing a runner.
   pub(super) fn drop_runner(&mut self, id: RunnerId) {
     let Some(at) = self.runners.iter().position(|runner| runner.id == id)
     else {
       return;
     };
     let runner = self.runners.remove(at);
-    runner.watch.abort();
-    for local in runner.local.values() {
-      self.state.tasks.remove(*local);
+    if self.modal_runner == Some(id) {
+      self.modal = None;
+      self.modal_runner = None;
+      self.modal_seq += 1;
     }
-    if let Some(folder) = runner.folder {
-      self.state.tasks.remove(folder);
+    for tab in self.state.tabs.views_mut().filter(|t| t.project.is_none()) {
+      runner.unlist(tab);
+      tab.tasks.remove(runner.folder);
     }
+    self.state.tabs.forget_runner(id);
     self.dirty = true;
+  }
+
+  /// Discovery is shared by all tabs that show every project.
+  pub(super) fn sync_runners(&mut self) {
+    if self.state.tabs.all_projects() {
+      if self.discovery.is_none() {
+        self.discovery = Some(discover(self.tx.clone()));
+      }
+    } else {
+      if let Some(discovery) = self.discovery.take() {
+        discovery.abort();
+      }
+      let unused: Vec<_> = self
+        .runners
+        .iter()
+        .map(|r| r.id)
+        .filter(|&id| !self.state.tabs.retains(id))
+        .collect();
+      // Remember the view without keeping a watch for each project.
+      // A rediscovered runner will have a new local ID.
+      if !unused.is_empty()
+        && let Some(tab) = self.state.tabs.closed_projects_mut()
+      {
+        tab.tasks.seed("");
+        if tab.rediscover.is_none()
+          && let Some(runner) = tab.focused(&self.runners)
+          && unused.contains(&runner.id)
+          && let Some(spec) = runner.link.runner()
+        {
+          let remote = tab.select.take().map(|(_, path)| path).or_else(|| {
+            let (path, _) = tab.tasks.selected()?;
+            path
+              .as_str()
+              .split_once('/')
+              .map(|(_, path)| path.to_string())
+          });
+          tab.rediscover = Some((spec.clone(), remote));
+        }
+      }
+      for id in unused {
+        self.drop_runner(id);
+      }
+    }
   }
 
   /// Why a runner is gone, if it is: more than its link could tell.
@@ -265,6 +476,9 @@ impl App {
   /// Stops showing the runners that are gone, and leaves once none is
   /// shown. In an update a runner can be gone only for the time being.
   pub(super) fn let_go(&mut self) {
+    if self.state.tabs.open.is_empty() {
+      return self.exit(Ended::Left);
+    }
     if self.is_updating() {
       return;
     }
@@ -281,8 +495,11 @@ impl App {
         None => self.toast(format!("{name} stopped."), false),
       }
       last = why.or(last);
+      if self.state.tabs.open.is_empty() {
+        break;
+      }
     }
-    if self.runners.is_empty() {
+    if self.runners.is_empty() || self.state.tabs.open.is_empty() {
       let why = last.unwrap_or_else(|| "the runner stopped".into());
       self.exit(Ended::Closed(why));
     }
@@ -290,16 +507,7 @@ impl App {
 
   /// The runner the selection is in, or the first.
   pub(super) fn focused(&self) -> Option<&Runner> {
-    let selected = match self.state.tasks.selected() {
-      Some((_, Node::Task(task))) => Some(task.runner),
-      Some((path, Node::Group(_))) => {
-        self.runner_at(path.as_str()).map(|(runner, _)| runner)
-      }
-      None => None,
-    };
-    selected
-      .and_then(|id| self.runner(id))
-      .or(self.runners.first())
+    self.state.tab().focused(&self.runners)
   }
 
   /// The runner a path in the list is in, and the path on it: none for
@@ -308,8 +516,8 @@ impl App {
     &self,
     path: &str,
   ) -> Option<(RunnerId, Option<String>)> {
-    if !self.state.all_projects {
-      let runner = self.runners.first()?;
+    if let Some(id) = self.state.tab().project {
+      let runner = self.runner(id)?;
       return Some((runner.id, (!path.is_empty()).then(|| path.to_string())));
     }
     let (name, rest) = match path.split_once('/') {
@@ -324,6 +532,7 @@ impl App {
   pub(super) fn remote_paths(&self, runner: RunnerId) -> Vec<String> {
     self
       .state
+      .tab()
       .tasks
       .iter()
       .filter(|task| task.runner == runner)
@@ -334,7 +543,7 @@ impl App {
   /// The task's path on its runner.
   pub(super) fn remote_path(&self, task: &TaskView) -> Option<String> {
     let runner = self.runner(task.runner)?;
-    match runner.name.is_empty() {
+    match self.state.tab().project.is_some() {
       true => Some(task.path.to_string()),
       false => task
         .path
@@ -347,28 +556,19 @@ impl App {
   /// The selected path, as its runner has it: none for a runner's group.
   /// Until the runner's list comes in, the path to select then.
   pub(super) fn selected_remote(&self) -> Option<String> {
-    if let Some(path) = self.focused().and_then(|r| r.select.as_ref()) {
+    if let Some((_, path)) = &self.state.tab().select {
       return Some(path.clone());
     }
-    match self.state.tasks.selected()? {
+    match self.state.tab().tasks.selected()? {
       (_, Node::Task(task)) => self.remote_path(task),
       (path, Node::Group(_)) => self.runner_at(path.as_str())?.1,
     }
   }
 
-  /// Where a runner's path is in the list.
-  pub(super) fn local_path(
-    &self,
-    runner: RunnerId,
-    remote: &str,
-  ) -> Option<TaskPath> {
-    list_path(&self.runner(runner)?.name, remote)
-  }
-
   /// The selected task, or every task in the selected group, on its
   /// runner.
   pub(super) fn selected_target(&self) -> Option<(RunnerId, Target)> {
-    match self.state.tasks.selected()? {
+    match self.state.tab().tasks.selected()? {
       (_, Node::Task(task)) => Some((task.runner, Target::Id(task.remote))),
       (path, Node::Group(_)) => {
         let (runner, rest) = self.runner_at(path.as_str())?;
@@ -381,19 +581,6 @@ impl App {
     }
   }
 
-  /// The list's id for what a runner lists after: in the runner's own
-  /// group, its folder when it is listed first there.
-  fn local_after(
-    &self,
-    runner: &Runner,
-    after: Option<TaskId>,
-  ) -> Option<TaskId> {
-    match after {
-      Some(after) => runner.local.get(&after).copied().or(runner.folder),
-      None => runner.folder,
-    }
-  }
-
   pub(super) fn runner_event(&mut self, id: RunnerId, event: RunnerEvent) {
     if self.runner(id).is_none() {
       return;
@@ -403,18 +590,19 @@ impl App {
         self.replace_tasks(id, tasks.tasks, tasks.folders);
         self.touch_status(id);
       }
-      RunnerEvent::Task(listed) => self.upsert_task(id, *listed),
+      RunnerEvent::Task(listed) => self.upsert(id, Listed::Task(listed)),
       RunnerEvent::Removed(remote) => {
-        let local = self.runner_mut(id).and_then(|runner| {
-          runner.order.unplace(remote);
-          runner.local.remove(&remote)
-        });
-        if let Some(local) = local {
-          self.state.tasks.remove(local);
+        if let Some(entry) = self
+          .runner_mut(id)
+          .and_then(|r| r.entries.shift_remove(&remote))
+        {
+          for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
+            tab.tasks.remove(entry.id());
+          }
         }
         self.touch_status(id);
       }
-      RunnerEvent::Folder(folder) => self.upsert_folder(id, folder),
+      RunnerEvent::Folder(folder) => self.upsert(id, Listed::Folder(folder)),
       RunnerEvent::ConfigChanged => self.touch_status(id),
       RunnerEvent::Bell(remote) => {
         self.task_event(id, remote, EventWhat::Bell);
@@ -426,16 +614,8 @@ impl App {
         self.task_event(id, ev.id, EventWhat::Exit(ev.end));
       }
       RunnerEvent::Progress(ev) => {
-        let local = self
-          .runner(id)
-          .and_then(|runner| runner.local.get(&ev.id).copied());
-        if let Some(local) = local {
-          let progress = ev.progress.map(Into::into);
-          self
-            .state
-            .tasks
-            .update(local, |task| task.progress = progress);
-        }
+        let progress = ev.progress.map(Into::into);
+        self.update_task(id, ev.id, |task| task.progress = progress);
       }
       RunnerEvent::Version(version) => {
         if let Some(runner) = self.runner_mut(id) {
@@ -453,10 +633,12 @@ impl App {
   /// Runs what `tui.on` binds to what happened to a task, each binding
   /// whose `if` matches in turn.
   fn task_event(&mut self, id: RunnerId, remote: TaskId, what: EventWhat) {
-    let task = (self.runner(id)).and_then(|runner| runner.local.get(&remote));
-    let task = task.copied();
-    let kind = task.and_then(|task| self.state.tasks.task(task));
-    let kind = kind.map(|task| task.kind);
+    if !self.state.tabs.open.iter().any(|t| t.shows(id)) {
+      return;
+    }
+    let record = self.shared_task(id, remote);
+    let task = record.map(|_| (id, remote));
+    let kind = record.map(|t| t.kind);
     let on = &self.config.tui.on;
     let bindings: Vec<&EventBinding> = match &what {
       // Only `task-exit` bindings have an `if`, and it needs the task.
@@ -480,194 +662,151 @@ impl App {
     }
   }
 
-  fn add_task(&mut self, id: RunnerId, listed: RpcListed) {
-    let RpcListed { info, after } = listed;
-    let Some(path) = self.local_path(id, &info.path) else {
-      log::warn!("no place in the list for '{}'", info.path);
-      return;
+  /// Apply a listing once to the runner, then project the change into
+  /// each interested view. Only the path and display order vary by view.
+  fn upsert(&mut self, id: RunnerId, listed: Listed) {
+    let (remote, after) = match &listed {
+      Listed::Task(t) => (t.info.id, t.after),
+      Listed::Folder(f) => (f.id, f.after),
     };
-    let Some(runner) = self.runner(id) else {
-      return;
-    };
-    let remote_after = after;
-    let after = self.local_after(runner, after);
-    let local = self.alloc();
-    let moved = is_moved(&info);
-    let view = TaskView {
-      id: local,
-      runner: id,
-      remote: info.id,
-      label: info.label,
-      path: Arc::new(path),
-      kind: task_kind(info.kind.as_deref()),
-      status: task_state(&info.state),
-      wanted: info.state.wanted,
-      live: info.state.live,
-      spec: info.spec,
-      changes: info.changes,
-      base: info.base,
-      moved,
-      origin: info.origin,
-      attention: false,
-      progress: info.progress.map(Into::into),
-    };
-    if let Some(runner) = self.runner_mut(id) {
-      runner.local.insert(info.id, local);
-      runner.order.place(info.id, remote_after);
-    }
-    self.state.tasks.add(view, after);
-  }
-
-  /// A task the runner lists: added when it is new, else changed, and
-  /// moved when it is listed elsewhere now.
-  fn upsert_task(&mut self, id: RunnerId, listed: RpcListed) {
-    let Some(runner) = self.runner(id) else {
-      return;
-    };
-    let Some(&local) = runner.local.get(&listed.info.id) else {
-      self.add_task(id, listed);
-      return self.touch_status(id);
-    };
-    let RpcListed { info, after } = listed;
-    let path = self.local_path(id, &info.path);
-    let shown = self.state.tasks.task(local).map(|task| task.path.clone());
-    let moved = runner.order.after(info.id) != Some(after)
-      || path.as_ref() != shown.as_deref();
-    if moved && let Some(path) = path {
-      let to = self.local_after(runner, after);
-      self.state.tasks.move_task(local, path, to);
-      if let Some(runner) = self.runner_mut(id) {
-        runner.order.place(info.id, after);
+    let old = self.runner(id).and_then(|r| r.entries.get(&remote));
+    let attention = old.and_then(Entry::task).is_some_and(|t| t.attention);
+    let local = old.map(Entry::id).unwrap_or_else(|| self.alloc());
+    let entry = match listed {
+      Listed::Task(listed) => {
+        let info = listed.info;
+        let Ok(path) = TaskPath::new(info.path.as_str()) else {
+          return;
+        };
+        let moved = is_moved(&info);
+        Entry::Task(Box::new(TaskView {
+          id: local,
+          runner: id,
+          remote,
+          label: info.label,
+          path: Arc::new(path),
+          kind: task_kind(info.kind.as_deref()),
+          status: task_state(&info.state),
+          wanted: info.state.wanted,
+          live: info.state.live,
+          spec: info.spec.map(Arc::new),
+          changes: info.changes.map(Arc::new),
+          base: info.base.map(Arc::new),
+          moved,
+          origin: info.origin,
+          attention,
+          progress: info.progress.map(Into::into),
+        }))
       }
-      self.touch_status(id);
-    }
-    self.change_task(id, info);
-  }
-
-  /// A folder the runner lists: added when it is new, else moved.
-  fn upsert_folder(
-    &mut self,
-    id: RunnerId,
-    folder: crate::protocol::rpc::RpcFolder,
-  ) {
-    let Some(path) = self.local_path(id, &folder.path) else {
-      return;
-    };
-    let Some(runner) = self.runner(id) else {
-      return;
-    };
-    let after = self.local_after(runner, folder.after);
-    match runner.local.get(&folder.id).copied() {
-      Some(local) => self.state.tasks.move_task(local, path, after),
-      None => {
-        let local = self.alloc();
-        self
-          .state
-          .tasks
-          .add_folder(local, path, after, folder.collapsed);
-        if let Some(runner) = self.runner_mut(id) {
-          runner.local.insert(folder.id, local);
+      Listed::Folder(folder) => {
+        let Ok(path) = TaskPath::new(folder.path) else {
+          return;
+        };
+        Entry::Folder {
+          id: local,
+          path,
+          collapsed: folder.collapsed,
         }
       }
+    };
+    let Some(runner) = self.runners.iter_mut().find(|r| r.id == id) else {
+      return;
+    };
+    let old = runner.entries.get(&remote);
+    let new = old.is_none();
+    let moved = old.is_some_and(|old| {
+      old.path() != entry.path()
+        || predecessor(&runner.entries, remote) != after
+    });
+    let redefined = match (old.and_then(Entry::task), entry.task()) {
+      (Some(a), Some(b)) => {
+        a.spec != b.spec
+          || a.changes != b.changes
+          || a.base != b.base
+          || a.origin != b.origin
+          || a.label != b.label
+      }
+      _ => true,
+    };
+    runner.status_dirty |= new || moved || redefined;
+    let local_after =
+      after.and_then(|id| runner.entries.get(&id)).map(Entry::id);
+    for tab in self.state.tabs.views_mut().filter(|tab| tab.shows(id)) {
+      entry.show(tab, runner, local_after, new, moved);
     }
-    if let Some(runner) = self.runner_mut(id) {
-      runner.order.place(folder.id, folder.after);
+    if new || moved {
+      place(&mut runner.entries, remote, after, entry);
+    } else {
+      runner.entries.insert(remote, entry);
     }
-    self.touch_status(id);
   }
 
-  fn change_task(&mut self, id: RunnerId, info: RpcTaskInfo) {
-    let Some(local) = self.runner(id).and_then(|r| r.local.get(&info.id))
+  /// Update shared screen metadata and group counts in all views.
+  pub(super) fn update_task(
+    &mut self,
+    runner: RunnerId,
+    remote: TaskId,
+    change: impl Fn(&mut TaskView),
+  ) {
+    let Some(Entry::Task(task)) = self
+      .runner_mut(runner)
+      .and_then(|r| r.entries.get_mut(&remote))
     else {
       return;
     };
-    let local = *local;
-    let mut redefined = false;
-    self.state.tasks.update(local, |task| {
-      task.moved = is_moved(&info);
-      redefined = task.spec != info.spec
-        || task.changes != info.changes
-        || task.base != info.base
-        || task.origin != info.origin
-        || task.label != info.label;
-      task.label = info.label;
-      task.kind = task_kind(info.kind.as_deref());
-      task.status = task_state(&info.state);
-      task.wanted = info.state.wanted;
-      task.live = info.state.live;
-      task.spec = info.spec;
-      task.changes = info.changes;
-      task.base = info.base;
-      task.origin = info.origin;
-      task.progress = info.progress.map(Into::into);
-    });
-    if redefined {
-      self.touch_status(id);
+    change(task);
+    let id = task.id;
+    for tab in self.state.tabs.views_mut().filter(|tab| tab.shows(runner)) {
+      tab.tasks.update(id, &change);
     }
   }
 
-  /// The runner's list as it is, in place of what was known of it: the
-  /// groups stay open or closed as they were, and the selection where
-  /// it was.
+  pub(super) fn shared_task(
+    &self,
+    runner: RunnerId,
+    remote: TaskId,
+  ) -> Option<&TaskView> {
+    self.runner(runner)?.entries.get(&remote)?.task()
+  }
+
   fn replace_tasks(
     &mut self,
     id: RunnerId,
     tasks: Vec<RpcListed>,
     folders: Vec<crate::protocol::rpc::RpcFolder>,
   ) {
-    let selected = self
-      .state
-      .tasks
-      .selected()
-      .map(|(path, _)| path.to_string());
-    let Some(runner) = self.runner(id) else {
+    let Some(runner) = self.runners.iter_mut().find(|r| r.id == id) else {
       return;
     };
-    let prefix = match runner.name.is_empty() {
-      true => String::new(),
-      false => format!("{}/", runner.name),
-    };
-    let attending: std::collections::HashSet<TaskId> = runner
-      .local
-      .iter()
-      .filter(|(_, local)| {
-        self.state.tasks.task(**local).is_some_and(|t| t.attention)
-      })
-      .map(|(remote, _)| *remote)
-      .collect();
-    let old: Vec<TaskId> = runner.local.values().copied().collect();
-    self.state.tasks.seed(&prefix);
-    for local in old {
-      self.state.tasks.remove(local);
+    let mut selected = Vec::new();
+    for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
+      let path = tab.tasks.selected().map(|(p, _)| p.to_string());
+      selected.push(path);
+      runner.seed(tab);
+      runner.unlist(tab);
     }
-    if let Some(runner) = self.runner_mut(id) {
-      runner.local.clear();
-      runner.order = Order::default();
-    }
+    let old = std::mem::take(&mut runner.entries);
+    runner.loaded = true;
     for listed in in_list_order(tasks, folders) {
-      match listed {
-        Listed::Task(listed) => {
-          let remote = listed.info.id;
-          self.add_task(id, *listed);
-          if attending.contains(&remote)
-            && let Some(local) = self
-              .runner(id)
-              .and_then(|runner| runner.local.get(&remote).copied())
-          {
-            self.state.tasks.update(local, |task| task.attention = true);
-          }
-        }
-        Listed::Folder(folder) => self.upsert_folder(id, folder),
+      self.upsert(id, listed);
+    }
+    for (remote, entry) in old {
+      if entry.task().is_some_and(|t| t.attention) {
+        self.update_task(id, remote, |t| t.attention = true);
       }
     }
-    let first = self.runner_mut(id).and_then(|r| r.select.take());
-    match first.and_then(|remote| self.local_path(id, &remote)) {
-      Some(path) => self.state.tasks.select_path(path.as_str()),
-      None => {
-        if let Some(path) = selected {
-          self.state.tasks.select_path(&path);
-        }
+    let runner = self.runners.iter().find(|r| r.id == id).unwrap();
+    for (tab, selected) in self
+      .state
+      .tabs
+      .views_mut()
+      .filter(|t| t.shows(id))
+      .zip(selected)
+    {
+      if let Some(path) = selected {
+        tab.tasks.select_path(&path);
       }
+      tab.apply_selection(runner);
     }
   }
 
@@ -716,21 +855,12 @@ impl App {
     let Some(focused) = self.focused() else {
       return;
     };
-    let link = focused.link.clone();
+    let id = focused.id;
     let select = self.selected_remote();
-    for id in self.runners.iter().map(|r| r.id).collect::<Vec<_>>() {
-      self.drop_runner(id);
-    }
-    self.state.all_projects = !self.state.all_projects;
-    self.add_runner(link, select);
-    match self.state.all_projects {
-      true => self.discovery = Some(discover(self.tx.clone())),
-      false => {
-        if let Some(discovery) = self.discovery.take() {
-          discovery.abort();
-        }
-      }
-    }
+    let tab = self.state.tab_mut();
+    tab.project = tab.project.is_none().then_some(id);
+    tab.populate(&self.runners, id, select);
+    self.sync_runners();
   }
 
   /// Shows the runner at `root`: its group, when it is shown already;
@@ -740,12 +870,16 @@ impl App {
     let Some(kind) = crate::runner::RunnerKind::from_name(kind) else {
       return self.toast(format!("No runner kind '{kind}'."), true);
     };
+    // A later choice in the same tab replaces an outstanding one.
+    for waiting in self.connecting.values_mut() {
+      waiting.remove(&self.state.tab().id);
+    }
     let spec = match RunnerSpec::exact(kind, std::path::Path::new(root)) {
       Ok(spec) => spec,
       Err(err) => return self.toast(format!("{err:#}"), true),
     };
     match self.shown(&spec) {
-      Some(id) => self.select_runner(id),
+      Some(id) => self.select_runner(self.state.tab().id, id),
       None => self.connect(spec, true),
     }
   }
@@ -753,7 +887,12 @@ impl App {
   /// Connects to a runner off the loop, and shows it once it answers;
   /// with `focus`, selects it then, starting it when it is not running.
   fn connect(&mut self, spec: RunnerSpec, focus: bool) {
-    if !self.connecting.insert(spec.clone()) {
+    let first = !self.connecting.contains_key(&spec);
+    let pending = self.connecting.entry(spec.clone()).or_default();
+    if focus {
+      pending.insert(self.state.tab().id);
+    }
+    if !first {
       return;
     }
     if focus {
@@ -772,13 +911,18 @@ impl App {
       }
       .await;
       move |app: &mut App| {
-        app.connecting.remove(&spec);
+        let mut pending = app.connecting.remove(&spec).unwrap_or_default();
+        pending.retain(|id| app.state.tabs.index(*id).is_some());
         match opened {
-          Ok(link) if focus => app.show_runner(link),
-          // Found while every runner was shown.
+          Ok(link) if !pending.is_empty() => {
+            let id = app.open_runner(link);
+            for tab in pending {
+              app.select_runner(tab, id);
+            }
+          }
           Ok(link) => {
-            if app.state.all_projects {
-              app.add_runner(link, None);
+            if app.state.tabs.all_projects() {
+              app.add_runner(link);
             }
           }
           Err(err) => {
@@ -796,8 +940,17 @@ impl App {
 
   /// The runners found running: each one not shown yet is shown.
   pub(super) fn found(&mut self, running: Vec<RunnerSpec>) {
-    if !self.state.all_projects {
+    if !self.state.tabs.all_projects() {
       return;
+    }
+    for tab in &mut self.state.tabs.open {
+      if tab
+        .rediscover
+        .as_ref()
+        .is_some_and(|(spec, _)| !running.contains(spec))
+      {
+        tab.rediscover = None;
+      }
     }
     let now = Instant::now();
     self.failed.retain(|_, at| now.duration_since(*at) < RETRY);
@@ -1184,7 +1337,7 @@ mod tests {
       crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
     let link =
       Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
-    let Started { mut host, .. } = start(Setup {
+    let Started { app, mut host, .. } = start(Setup {
       keymap: config.keymap.build(),
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
@@ -1193,6 +1346,8 @@ mod tests {
       follow_user_config: false,
       view: Default::default(),
     });
+    // A second view on the same runner must not duplicate event bindings.
+    app.send(AppMsg::Action(Action::CopyTab)).unwrap();
     // What the console tells the terminal, but the paints: `n` things,
     // or what it told by the time `wait` is up.
     let mut told = async |n: usize, wait: Duration| {
@@ -1225,6 +1380,7 @@ mod tests {
       ["bell", "notify fails: Exited with code 3"]
     );
 
+    assert!(told(1, Duration::from_millis(100)).await.is_empty());
     pc.send(KernelCommand::Quit);
     tokio::time::timeout(Duration::from_secs(5), kernel)
       .await
@@ -1369,7 +1525,7 @@ mod tests {
     };
     let bravo = Some("bravo".to_string());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while on_console(|app| (app.state.tasks.iter().count(), None))
+    while on_console(|app| (app.state.tab().tasks.iter().count(), None))
       .await
       .0
       < 2
@@ -1382,18 +1538,21 @@ mod tests {
     let shown_again = on_console(|app| {
       let runner = &app.runners[0];
       app.relink(runner.id, runner.link.clone());
-      (app.state.tasks.iter().count(), app.selected_remote())
+      (app.state.tab().tasks.iter().count(), app.selected_remote())
     });
     assert_eq!(shown_again.await, (0, bravo.clone()));
     // Under a group of its own too, and when shown again before its list
     // came in.
     let twice = on_console(|app| {
-      app.state.all_projects = true;
+      app.toggle_all_projects();
+      if let Some(discovery) = app.discovery.take() {
+        discovery.abort();
+      }
       for _ in 0..2 {
         let runner = &app.runners[0];
         app.relink(runner.id, runner.link.clone());
       }
-      (app.state.tasks.iter().count(), app.selected_remote())
+      (app.state.tab().tasks.iter().count(), app.selected_remote())
     });
     assert_eq!(twice.await, (0, bravo));
 
@@ -1573,7 +1732,7 @@ mod tests {
     let listed = async || {
       let (tx, rx) = tokio::sync::oneshot::channel();
       let ask = ConsoleMsg::new(move |app| {
-        let tasks = &app.state.tasks;
+        let tasks = &app.state.tab().tasks;
         let roots = (0..tasks.row_count())
           .filter_map(|row| tasks.row(row))
           .filter(|(path, _)| path.depth() == 1)
@@ -1614,7 +1773,7 @@ mod tests {
     for root in ["/none/zulu", "/none/b/app", "/none/Bravo", "/none/a/App"] {
       let link = open(Some(root)).await;
       let show = ConsoleMsg::new(move |app| {
-        app.add_runner(link, None);
+        app.add_runner(link);
       });
       app.send(AppMsg::Post(show)).unwrap();
     }
@@ -1631,6 +1790,31 @@ mod tests {
       ]
     );
     assert_eq!(selected.as_deref(), Some("runner/web"));
+
+    // Keep only "runner" open. The closed projects view should hold
+    // neither discovery nor a subscription to any other runner.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let close = ConsoleMsg::new(move |app| {
+      app.tab_action(Action::NewTab);
+      app.tab_action(Action::PrevTab);
+      app.state.tab_mut().tasks.select_path("zulu/web");
+      app.tab_action(Action::CloseTab);
+      let _ = tx.send((app.runners.len(), app.discovery.is_none()));
+    });
+    app.send(AppMsg::Post(close)).unwrap();
+    assert_eq!(rx.await.unwrap(), (1, true));
+
+    // Undo and simulate rediscovery with a fresh connection.
+    let zulu = open(Some("/none/zulu")).await;
+    let restore = ConsoleMsg::new(move |app| {
+      app.tab_action(Action::RestoreTab);
+      app.discovery.take().unwrap().abort();
+      app.add_runner(zulu);
+    });
+    app.send(AppMsg::Post(restore)).unwrap();
+    let (roots, selected) = loaded(2).await;
+    assert_eq!(roots, ["runner", "/none/zulu"]);
+    assert_eq!(selected.as_deref(), Some("zulu/web"));
 
     pc.send(KernelCommand::Quit);
     tokio::time::timeout(Duration::from_secs(5), kernel)
@@ -1755,17 +1939,22 @@ mod tests {
   #[test]
   fn order_follows_its_changes() {
     let [a, b, x] = [TaskId(1), TaskId(2), TaskId(3)];
-    let mut order = Order::default();
-    order.place(a, None);
-    order.place(b, Some(a));
-    order.place(x, Some(a));
-    assert_eq!(order.after(b), Some(Some(x)));
-    order.unplace(x);
-    assert_eq!(order.after(b), Some(Some(a)));
+    let mut order = Entries::default();
+    let item = |id| Entry::Folder {
+      id,
+      path: TaskPath::new("x").unwrap(),
+      collapsed: false,
+    };
+    place(&mut order, a, None, item(a));
+    place(&mut order, b, Some(a), item(b));
+    place(&mut order, x, Some(a), item(x));
+    assert_eq!(predecessor(&order, b), Some(x));
+    order.shift_remove(&x);
+    assert_eq!(predecessor(&order, b), Some(a));
     // A move to the front: what was first follows it.
-    order.place(b, None);
-    assert_eq!(order.after(a), Some(Some(b)));
-    assert_eq!(order.after(b), Some(None));
+    place(&mut order, b, None, item(b));
+    assert_eq!(predecessor(&order, a), Some(b));
+    assert_eq!(predecessor(&order, b), None);
   }
   use crate::protocol::rpc::RpcFolder;
 
