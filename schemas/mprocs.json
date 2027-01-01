@@ -6,253 +6,319 @@
   "type": "object",
   "properties": {
     "procs": {
-      "type": "object",
       "description": "Processes to run. Only allowed in local config.",
-      "additionalProperties": {
-        "$ref": "#/definitions/procConfig"
-      }
+      "allOf": [{ "$ref": "#/definitions/procs" }]
     },
     "server": {
-      "type": "string",
-      "description": "TCP address for the mprocs server to bind to (e.g. \"127.0.0.1:4040\")."
+      "description": "TCP address for the mprocs server to bind to (e.g. \"127.0.0.1:4040\").",
+      "allOf": [{ "$ref": "#/definitions/string" }]
     },
     "hide_keymap_window": {
-      "type": "boolean",
-      "description": "Hide the pane at the bottom of the screen showing key bindings."
+      "description": "Hide the pane at the bottom of the screen showing key bindings.",
+      "allOf": [{ "$ref": "#/definitions/boolean" }]
     },
     "mouse_scroll_speed": {
-      "type": "integer",
-      "description": "Number of lines to scroll per one mouse scroll."
+      "description": "Number of lines to scroll per one mouse scroll.",
+      "allOf": [{ "$ref": "#/definitions/uint" }]
     },
     "scrollback": {
-      "type": "integer",
-      "description": "Scrollback buffer size in lines. Default: 1000."
+      "description": "Scrollback buffer size in lines. Default: 1000.",
+      "allOf": [{ "$ref": "#/definitions/uint" }]
     },
     "proc_list_width": {
-      "type": "integer",
-      "description": "Process list window width."
+      "description": "Process list window width.",
+      "allOf": [{ "$ref": "#/definitions/uint" }]
     },
     "proc_list_title": {
-      "type": "string",
-      "description": "Title shown above the process list."
+      "description": "Title shown above the process list.",
+      "allOf": [{ "$ref": "#/definitions/string" }]
     },
     "proc_log": {
-      "$ref": "#/definitions/logConfig",
-      "description": "Default logging config for processes. Per-process `log` values merge with this."
+      "description": "Default logging config for processes. Per-process `log` values merge with this.",
+      "allOf": [{ "$ref": "#/definitions/logConfig" }]
+    },
+    "on_init": {
+      "description": "Event to fire when mprocs starts. Only allowed in local config.",
+      "allOf": [{ "$ref": "#/definitions/hook" }]
     },
     "on_all_finished": {
-      "$ref": "#/definitions/appEvent",
-      "description": "Event to fire when all processes have finished."
+      "description": "Event to fire when all processes have finished.",
+      "allOf": [{ "$ref": "#/definitions/hook" }]
     },
     "keymap_procs": {
-      "$ref": "#/definitions/keymap",
-      "description": "Key bindings for process list."
+      "description": "Key bindings for process list.",
+      "allOf": [{ "$ref": "#/definitions/keymap" }]
     },
     "keymap_term": {
-      "$ref": "#/definitions/keymap",
-      "description": "Key bindings for terminal window."
+      "description": "Key bindings for terminal window.",
+      "allOf": [{ "$ref": "#/definitions/keymap" }]
     },
     "keymap_copy": {
-      "$ref": "#/definitions/keymap",
-      "description": "Key bindings for copy mode."
+      "description": "Key bindings for copy mode.",
+      "allOf": [{ "$ref": "#/definitions/keymap" }]
     }
   },
   "additionalProperties": false,
   "definitions": {
+    "procs": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/procs" }
+          }
+        ]
+      },
+      "else": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/definitions/procConfig"
+        }
+      }
+    },
     "procConfig": {
       "description": "Process configuration. A string is a shell command shorthand; an array is a cmd argv shorthand; null disables the process; an object is the full form.",
-      "oneOf": [
-        {
-          "type": "null"
-        },
-        {
-          "type": "string"
-        },
-        {
-          "type": "array",
-          "items": {
-            "type": "string"
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/procConfig" }
           }
-        },
-        {
-          "type": "object",
-          "title": "Process Configuration",
-          "properties": {
-            "shell": {
-              "description": "Shell command to run (exactly one of shell or cmd must be provided).",
-              "oneOf": [
-                {
-                  "$ref": "#/definitions/selectOperator"
-                },
-                {
-                  "type": "string"
-                }
-              ]
-            },
-            "cmd": {
-              "type": "array",
-              "items": {
-                "type": "string"
+        ]
+      },
+      "else": {
+        "oneOf": [
+          { "type": "null" },
+          { "type": "string" },
+          {
+            "type": "array",
+            "items": { "$ref": "#/definitions/string" }
+          },
+          {
+            "type": "object",
+            "title": "Process Configuration",
+            "properties": {
+              "shell": {
+                "description": "Shell command to run (exactly one of shell or cmd must be provided).",
+                "allOf": [{ "$ref": "#/definitions/string" }]
               },
-              "description": "Array of command and args to run (exactly one of shell or cmd must be provided)."
-            },
-            "cwd": {
-              "type": "string",
-              "description": "Set working directory for the process. Prefix <CONFIG_DIR> will be replaced with the path of the directory where the config is located."
-            },
-            "env": {
-              "type": "object",
-              "description": "Set env variables. Object keys are variable names. Assign variable to null, to clear variables inherited from parent process.",
-              "additionalProperties": {
-                "oneOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/definitions/selectOperator"
-                  }
-                ]
+              "cmd": {
+                "description": "Array of command and args to run (exactly one of shell or cmd must be provided).",
+                "allOf": [{ "$ref": "#/definitions/strings" }]
+              },
+              "cwd": {
+                "description": "Set working directory for the process. Prefix <CONFIG_DIR> will be replaced with the path of the directory where the config is located.",
+                "allOf": [{ "$ref": "#/definitions/string" }]
+              },
+              "env": {
+                "description": "Set env variables. Object keys are variable names. Assign variable to null, to clear variables inherited from parent process.",
+                "allOf": [{ "$ref": "#/definitions/env" }]
+              },
+              "add_path": {
+                "description": "Add entries to the PATH environment variable.",
+                "allOf": [{ "$ref": "#/definitions/addPath" }]
+              },
+              "autostart": {
+                "description": "Start process when mprocs starts. Default: true.",
+                "allOf": [{ "$ref": "#/definitions/boolean" }]
+              },
+              "autorestart": {
+                "description": "Restart process when it exits. Default: false. Note: If process exits within 1 second of starting, it will not be restarted.",
+                "allOf": [{ "$ref": "#/definitions/boolean" }]
+              },
+              "stop": {
+                "description": "How to stop the process (using the `x` key or when quitting mprocs).",
+                "allOf": [{ "$ref": "#/definitions/stop" }]
+              },
+              "deps": {
+                "description": "Names of processes this process depends on.",
+                "allOf": [{ "$ref": "#/definitions/strings" }]
+              },
+              "log": {
+                "description": "Per-process logging config. Merges with the top-level `proc_log` config.",
+                "allOf": [{ "$ref": "#/definitions/logConfig" }]
               }
             },
-            "add_path": {
-              "description": "Add entries to the PATH environment variable.",
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "$ref": "#/definitions/selectOperator"
-                }
-              ]
-            },
-            "autostart": {
-              "type": "boolean",
-              "description": "Start process when mprocs starts. Default: true."
-            },
-            "autorestart": {
-              "type": "boolean",
-              "description": "Restart process when it exits. Default: false. Note: If process exits within 1 second of starting, it will not be restarted."
-            },
-            "stop": {
-              "description": "How to stop the process (using the `x` key or when quitting mprocs).",
-              "oneOf": [
-                {
-                  "enum": ["SIGINT", "SIGTERM", "SIGKILL", "hard-kill"]
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "send-keys": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    }
-                  },
-                  "required": ["send-keys"],
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "cmd": {
-                      "type": "string",
-                      "description": "Shell command to run to stop the process (e.g. `podman compose down`)."
-                    }
-                  },
-                  "required": ["cmd"],
-                  "additionalProperties": false
-                }
-              ]
-            },
-            "deps": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "Names of processes this process depends on."
-            },
-            "log": {
-              "$ref": "#/definitions/logConfig",
-              "description": "Per-process logging config. Merges with the top-level `proc_log` config."
-            }
-          },
-          "oneOf": [
-            {
-              "required": ["shell"]
-            },
-            {
-              "required": ["cmd"]
-            }
-          ],
-          "additionalProperties": false
+            "oneOf": [
+              { "required": ["shell"] },
+              { "required": ["cmd"] }
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "env": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/env" }
+          }
+        ]
+      },
+      "else": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/definitions/nullableString"
         }
-      ]
+      }
+    },
+    "addPath": {
+      "$comment": "mprocs reads individual PATH entries as literal strings, so $select is not supported on array elements.",
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/addPath" }
+          }
+        ]
+      },
+      "else": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        ]
+      }
+    },
+    "stop": {
+      "$comment": "mprocs resolves a $select around stop before reading its fields directly.",
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/stop" }
+          }
+        ]
+      },
+      "else": {
+        "oneOf": [
+          {
+            "enum": ["SIGINT", "SIGTERM", "SIGKILL", "hard-kill"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "send-keys": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^<[^>]+>$"
+                },
+                "description": "Keys to send, e.g. \"<C-c>\"."
+              }
+            },
+            "required": ["send-keys"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "description": "Shell command to run to stop the process (e.g. `podman compose down`)."
+              }
+            },
+            "required": ["cmd"],
+            "additionalProperties": false
+          }
+        ]
+      }
     },
     "logConfig": {
       "description": "Logging config. `true` enables defaults; `false` disables; a string is shorthand for `{ dir: ... }`; an object is the full form. Paths support the <CONFIG_DIR> prefix.",
-      "oneOf": [
-        {
-          "type": "null"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "string"
-        },
-        {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "description": "Enable or disable logging. Default: true."
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/logConfig" }
+          }
+        ]
+      },
+      "else": {
+        "oneOf": [
+          { "type": "null" },
+          { "type": "boolean" },
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "description": "Enable or disable logging. Default: true.",
+                "allOf": [{ "$ref": "#/definitions/boolean" }]
+              },
+              "dir": {
+                "description": "Directory for per-process log files.",
+                "allOf": [{ "$ref": "#/definitions/nullableString" }]
+              },
+              "file": {
+                "description": "Log file path (relative to `dir` when both are set). Supports {name}, {id}, {pid}, {ts} placeholders. Default: \"{name}.log\".",
+                "allOf": [{ "$ref": "#/definitions/nullableString" }]
+              },
+              "mode": {
+                "description": "Whether to append to or replace an existing log file. Default: \"append\".",
+                "allOf": [{ "$ref": "#/definitions/logMode" }]
+              },
+              "append": {
+                "description": "Deprecated alias for `mode`. true = append, false = truncate. Cannot be combined with `mode`.",
+                "allOf": [{ "$ref": "#/definitions/boolean" }]
+              }
             },
-            "dir": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Directory for per-process log files."
+            "not": {
+              "required": ["mode", "append"]
             },
-            "file": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Log file path (relative to `dir` when both are set). Supports {name}, {id}, {pid}, {ts} placeholders. Default: \"{name}.log\"."
-            },
-            "mode": {
-              "enum": ["append", "truncate"],
-              "description": "Whether to append to or replace an existing log file. Default: \"append\"."
-            },
-            "append": {
-              "type": "boolean",
-              "description": "Deprecated alias for `mode`. true = append, false = truncate. Cannot be combined with `mode`."
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "logMode": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/logMode" }
+          }
+        ]
+      },
+      "else": {
+        "enum": ["append", "truncate"]
+      }
+    },
+    "hook": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/hook" }
+          }
+        ]
+      },
+      "else": {
+        "$ref": "#/definitions/appEvent"
+      }
     },
     "appEvent": {
+      "$comment": "mprocs deserializes events directly; only the enclosing hook or key binding can be wrapped in $select.",
       "description": "An mprocs command/event. Discriminated by the `c` tag (e.g. {c: quit}, {c: send-key, key: \"<C-c>\"}, {c: batch, cmds: [...]}).",
       "type": "object",
       "required": ["c"],
@@ -260,10 +326,10 @@
         {
           "title": "Batch",
           "properties": {
-            "c": {"const": "batch"},
+            "c": { "const": "batch" },
             "cmds": {
               "type": "array",
-              "items": {"$ref": "#/definitions/appEvent"},
+              "items": { "$ref": "#/definitions/appEvent" },
               "description": "Sub-events to dispatch in order."
             }
           },
@@ -273,7 +339,7 @@
         {
           "title": "Select process by index",
           "properties": {
-            "c": {"const": "select-proc"},
+            "c": { "const": "select-proc" },
             "index": {
               "type": "integer",
               "minimum": 0,
@@ -286,8 +352,8 @@
         {
           "title": "Rename current process",
           "properties": {
-            "c": {"const": "rename-proc"},
-            "name": {"type": "string"}
+            "c": { "const": "rename-proc" },
+            "name": { "type": "string" }
           },
           "required": ["c", "name"],
           "additionalProperties": false
@@ -295,27 +361,33 @@
         {
           "title": "Add a new process",
           "properties": {
-            "c": {"const": "add-proc"},
-            "cmd": {"type": "string", "description": "Shell command to run."},
-            "name": {"type": "string", "description": "Optional process name."}
+            "c": { "const": "add-proc" },
+            "cmd": {
+              "type": "string",
+              "description": "Shell command to run."
+            },
+            "name": {
+              "type": ["string", "null"],
+              "description": "Optional process name."
+            }
           },
           "required": ["c", "cmd"],
           "additionalProperties": false
         },
         {
-          "title": "Scroll down N lines",
+          "title": "Remove a process",
           "properties": {
-            "c": {"const": "scroll-down-lines"},
-            "n": {"type": "integer", "minimum": 0}
+            "c": { "const": "remove-proc" },
+            "id": { "type": "integer", "minimum": 0 }
           },
-          "required": ["c", "n"],
+          "required": ["c", "id"],
           "additionalProperties": false
         },
         {
-          "title": "Scroll up N lines",
+          "title": "Scroll by N lines",
           "properties": {
-            "c": {"const": "scroll-up-lines"},
-            "n": {"type": "integer", "minimum": 0}
+            "c": { "enum": ["scroll-up-lines", "scroll-down-lines"] },
+            "n": { "type": "integer", "minimum": 0 }
           },
           "required": ["c", "n"],
           "additionalProperties": false
@@ -323,7 +395,7 @@
         {
           "title": "Move copy-mode cursor",
           "properties": {
-            "c": {"const": "copy-mode-move"},
+            "c": { "const": "copy-mode-move" },
             "dir": {
               "enum": ["Up", "Right", "Left", "Down"],
               "description": "Direction (note: PascalCase)."
@@ -335,7 +407,7 @@
         {
           "title": "Send a key to the focused terminal",
           "properties": {
-            "c": {"const": "send-key"},
+            "c": { "const": "send-key" },
             "key": {
               "type": "string",
               "pattern": "^<[^>]+>$",
@@ -388,49 +460,153 @@
       ]
     },
     "keymap": {
-      "type": "object",
       "description": "Keymap configuration. Allowed keys: `reset` and keybinds shaped like `<...>` (e.g. `<C-a>`, `<Enter>`).",
-      "properties": {
-        "reset": {
-          "type": "boolean",
-          "description": "Clear key bindings from previous levels."
-        }
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/keymap" }
+          }
+        ]
       },
-      "patternProperties": {
-        "^<[^>]+>$": {
-          "description": "Keybind to target. Use null to unbind.",
-          "oneOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/definitions/appEvent"
-            }
-          ]
-        }
+      "else": {
+        "type": "object",
+        "properties": {
+          "reset": {
+            "description": "Clear key bindings from previous levels.",
+            "allOf": [{ "$ref": "#/definitions/boolean" }]
+          }
+        },
+        "patternProperties": {
+          "^<[^>]+>$": {
+            "description": "Keybind to target. Use null to unbind.",
+            "allOf": [{ "$ref": "#/definitions/keymapBinding" }]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "keymapBinding": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/keymapBinding" }
+          }
+        ]
       },
-      "additionalProperties": false
+      "else": {
+        "oneOf": [
+          { "type": "null" },
+          { "$ref": "#/definitions/appEvent" }
+        ]
+      }
+    },
+    "string": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/string" }
+          }
+        ]
+      },
+      "else": { "type": "string" }
+    },
+    "nullableString": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/nullableString" }
+          }
+        ]
+      },
+      "else": { "type": ["string", "null"] }
+    },
+    "strings": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/strings" }
+          }
+        ]
+      },
+      "else": {
+        "type": "array",
+        "items": { "$ref": "#/definitions/string" }
+      }
+    },
+    "uint": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/uint" }
+          }
+        ]
+      },
+      "else": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "boolean": {
+      "if": { "$ref": "#/definitions/isSelect" },
+      "then": {
+        "allOf": [
+          { "$ref": "#/definitions/selectOperator" },
+          {
+            "properties": { "$select": {} },
+            "additionalProperties": { "$ref": "#/definitions/boolean" }
+          }
+        ]
+      },
+      "else": { "type": "boolean" }
+    },
+    "isSelect": {
+      "type": "object",
+      "required": ["$select"]
     },
     "selectOperator": {
+      "$comment": "Each $select wrapper combines this with properties: { $select: {} } and additionalProperties: { $ref: <type> }, so every branch (including $else) is validated against the enclosing type.",
       "type": "object",
-      "description": "Operator for OS-specific configurations.",
+      "description": "Operator for OS-specific configurations. Put $select first; mprocs picks the branch for the current OS or falls back to $else (loading fails if neither matches).",
+      "minProperties": 2,
+      "required": ["$select"],
       "properties": {
         "$select": {
           "description": "Parameter the select is targeting.",
           "const": "os"
         },
         "$else": {
-          "description": "Default value used when no OS matches.",
-          "type": "string"
-        }
+          "description": "Default value used when no OS matches."
+        },
+        "windows": {},
+        "macos": {},
+        "linux": {},
+        "freebsd": {},
+        "openbsd": {},
+        "netbsd": {},
+        "dragonfly": {},
+        "solaris": {},
+        "illumos": {},
+        "android": {},
+        "ios": {}
       },
-      "patternProperties": {
-        "^(windows|macos|linux|android|freebsd|openbsd|netbsd|dragonfly|solaris|illumos|ios)$": {
-          "type": "string",
-          "description": "Value specific to OS."
-        }
-      },
-      "required": ["$select"],
       "additionalProperties": false
     }
   }
