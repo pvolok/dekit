@@ -45,10 +45,10 @@ The values of environment variables are hidden. `--env` shows them.
 what it has to know about the files; that text has the real values, so
 mind where it goes. A command or any other setting is shown as it is.
 
-The console's header tells how many tasks were changed here. A click on
-that opens the config changes, which list them beside what `dekit.yaml`
-has for |cli/reload|; `e` shows the values, and `y` copies the text for an
-agent.
+In the console, click the `●` in the task list title or next to the
+project name to see the tasks changed here alongside what `dekit.yaml`
+has for |cli/reload|. Press `e` to show the values or `y` to copy the
+text for an agent.
 
 With `--json` the result is `{"tasks": [...]}`; each has `kind` (`changed`,
 `removed`, or `added`), `path`, `file` and `at` when a file has it, and

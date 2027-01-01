@@ -15,8 +15,6 @@ const HOVER: u8 = 24;
 /// of it and of the console.
 pub struct HeaderInfo<'a> {
   pub runner: Option<&'a RunnerSpec>,
-  /// How many projects the list shows, when it shows every one.
-  pub projects: Option<usize>,
   /// The runner's own dekit version.
   pub version: &'a str,
   /// The console's.
@@ -26,12 +24,6 @@ pub struct HeaderInfo<'a> {
   /// A control drawn highlighted whatever the mouse does: the one whose
   /// menu is open.
   pub held: Option<Rect>,
-  /// How many changes the config on disk has for the tasks.
-  pub config_changes: usize,
-  /// How many tasks were changed, added, or removed here.
-  pub changed_here: usize,
-  /// The config on disk does not load.
-  pub config_error: bool,
 }
 
 /// The clickable cells of the bar as last drawn.
@@ -41,9 +33,6 @@ pub struct HeaderHits {
   pub logo: Option<Rect>,
   /// The runner name; a click opens the runner selector.
   pub runner: Option<Rect>,
-  /// "config changed", or "config error", and "changed here"; a click
-  /// opens the config changes, or says why the config does not load.
-  pub config: [Option<Rect>; 2],
   /// The versions; a click opens what there is to update.
   pub version: Option<Rect>,
 }
@@ -141,41 +130,6 @@ pub fn render_header(
   cells.take_left(1);
   grid.draw_text(cells.take_left(name.width() as u16), &name, project);
   hits.runner = Some(hit);
-  if let Some(n) = info.projects {
-    let all = format!("· {n} project{} ", if n == 1 { "" } else { "s" });
-    if all.width() <= line.width as usize {
-      grid.draw_text(line.take_left(all.width() as u16), &all, dim);
-    }
-  }
-
-  // What the config and the tasks disagree on, each a button.
-  let mut badge = |text: String, fg: Rgb| -> Option<Rect> {
-    let caption = format!(" {text} ");
-    if caption.width() + 1 > line.width as usize {
-      return None;
-    }
-    line.take_left(1);
-    let hit = line.take_left(caption.width() as u16);
-    let mut bg = block.header_bg.blend(fg, 40);
-    if hovered(hit) {
-      bg = bg.blend(block.text, HOVER);
-    }
-    grid.draw_text(hit, &caption, Style::default().bg(bg.into()).fg(fg.into()));
-    Some(hit)
-  };
-  if info.config_error {
-    hits.config[0] =
-      badge("\u{2715} config error".to_string(), theme.tasks.failed);
-  } else {
-    for (hit, (what, count)) in hits.config.iter_mut().zip([
-      ("config changed", info.config_changes),
-      ("changed here", info.changed_here),
-    ]) {
-      if count > 0 {
-        *hit = badge(format!("● {what}: {count}"), block.key);
-      }
-    }
-  }
   hits
 }
 
@@ -215,14 +169,10 @@ mod tests {
   ) -> HeaderInfo<'a> {
     HeaderInfo {
       runner,
-      projects: None,
       version: "0.10.1",
       client_version: "0.10.1",
       hover,
       held: None,
-      config_changes: 0,
-      changed_here: 0,
-      config_error: false,
     }
   }
 
@@ -239,65 +189,6 @@ mod tests {
     assert_eq!(row_text(&grid), " ≡ dekit  app                   v0.10.1 ");
     assert_eq!(hits.logo, Some(Rect::new(0, 0, 9, 1)));
     assert_eq!(hits.runner, Some(Rect::new(9, 0, 5, 1)));
-  }
-
-  /// While every project is shown, the bar says how many, after the
-  /// selected one's name.
-  #[test]
-  fn counts_the_projects_while_all_are_shown() {
-    let mut grid = grid(40);
-    let runner = spec(RunnerKind::Project, "/home/me/app");
-    let info = HeaderInfo {
-      projects: Some(3),
-      ..app_info(Some(&runner), None)
-    };
-    render_header(grid.area(), &mut grid, &info, &Theme::dark());
-    assert_eq!(row_text(&grid), " ≡ dekit  app · 3 projects      v0.10.1 ");
-  }
-
-  /// A config that does not load says so, in place of its changes, which
-  /// are unknown then.
-  #[test]
-  fn a_config_that_does_not_load_says_so() {
-    let mut grid = grid(60);
-    let runner = spec(RunnerKind::Project, "/home/me/app");
-    let info = HeaderInfo {
-      config_changes: 2,
-      changed_here: 3,
-      config_error: true,
-      ..app_info(Some(&runner), None)
-    };
-    let hits = render_header(grid.area(), &mut grid, &info, &Theme::dark());
-    let row = row_text(&grid);
-    assert!(row.contains(" \u{2715} config error "), "{row}");
-    assert!(!row.contains("changed"), "{row}");
-    assert_eq!(hits.config[0].map(|hit| hit.x), Some(15));
-  }
-
-  /// Changes in the config and changes made here each have a badge.
-  #[test]
-  fn counts_the_changes_on_both_sides() {
-    let runner = spec(RunnerKind::Project, "/home/me/app");
-    let draw = |config_changes, changed_here| {
-      let mut grid = grid(70);
-      let info = HeaderInfo {
-        config_changes,
-        changed_here,
-        ..app_info(Some(&runner), None)
-      };
-      let hits = render_header(grid.area(), &mut grid, &info, &Theme::dark());
-      (row_text(&grid), hits.config.map(|hit| hit.is_some()))
-    };
-    let (row, hits) = draw(2, 1);
-    assert!(
-      row.contains("● config changed: 2   ● changed here: 1"),
-      "{row}"
-    );
-    assert_eq!(hits, [true, true]);
-    let (row, hits) = draw(0, 1);
-    assert!(row.contains("app   ● changed here: 1"), "{row}");
-    assert_eq!(hits, [false, true]);
-    assert_eq!(draw(0, 0).1, [false, false]);
   }
 
   #[test]
@@ -341,9 +232,6 @@ mod tests {
       &mut held,
       &HeaderInfo {
         held: Some(Rect::new(0, 0, 9, 1)),
-        config_changes: 0,
-        changed_here: 0,
-        config_error: false,
         ..app_info(Some(&runner), Some((30, 0)))
       },
       &theme,
@@ -360,14 +248,10 @@ mod tests {
       &mut grid,
       &HeaderInfo {
         runner: Some(&runner),
-        projects: None,
         version: "0.10.1",
         client_version: "0.9.6",
         hover: None,
         held: None,
-        config_changes: 0,
-        changed_here: 0,
-        config_error: false,
       },
       &Theme::dark(),
     );

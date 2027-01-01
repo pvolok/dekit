@@ -29,7 +29,7 @@ use crate::{
     },
     pane::{Pane, PaneCtl, PaneEvent},
     reopen::View,
-    state::{ConfigStatus, Copied, Scope, State},
+    state::{Copied, Scope, State},
     task_tree::{Node, TaskTree},
     task_view::TaskView,
     theme::{BlockTheme, Theme},
@@ -69,7 +69,7 @@ mod runners;
 #[path = "app_update.rs"]
 mod update;
 use edit::{ConsoleMsg, Purpose};
-pub(crate) use runners::{Runner, RunnerId};
+pub(crate) use runners::{ConfigStatus, Runner, RunnerId};
 
 /// How long a copy is noted over the terminal.
 const COPIED: Duration = Duration::from_secs(2);
@@ -178,7 +178,7 @@ pub fn start(setup: Setup) -> Started {
       header: Default::default(),
       hover: None,
       toast: None,
-      config: ConfigStatus::default(),
+      config_hits: Vec::new(),
       drag: None,
       copy: false,
       copied: None,
@@ -384,14 +384,10 @@ impl App {
       grid,
       &HeaderInfo {
         runner: runner.as_ref(),
-        projects: self.state.all_projects.then_some(self.runners.len()),
         version: runner_version.as_deref().unwrap_or(own),
         client_version: own,
         hover: self.state.hover,
         held: self.modal.as_ref().and_then(|modal| modal.unshaded()),
-        config_changes: self.state.config.changes,
-        changed_here: self.state.config.here,
-        config_error: self.state.config.broken,
       },
       theme,
     );
@@ -400,6 +396,7 @@ impl App {
       layout.sidebar,
       grid,
       &mut self.state,
+      &self.runners,
       &self.config,
       &self.keymap,
       theme,
@@ -539,8 +536,6 @@ impl App {
         let hits = self.state.header;
         if hits.logo.is_some_and(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowMainMenu);
-        } else if hits.config.iter().flatten().any(|hit| hit.contains(x, y)) {
-          self.handle_action(Action::ShowReload);
         } else if hits.runner.is_some_and(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowRunnerSelect {
             tab: RunnerTab::Switch,
@@ -773,7 +768,11 @@ impl App {
       Action::ShowTaskMenu => self.show_task_menu(None, false),
       Action::MoveTaskUp => self.move_selected(false),
       Action::MoveTaskDown => self.move_selected(true),
-      Action::ShowReload => self.show_reload(),
+      Action::ShowReload => {
+        if let Some(runner) = self.focused() {
+          self.show_reload(runner.id);
+        }
+      }
       Action::ShowSave => {
         if let Some(runner) = self.focused().map(|runner| runner.id) {
           self.show_save(runner);

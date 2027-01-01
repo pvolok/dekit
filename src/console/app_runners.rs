@@ -18,7 +18,6 @@ use crate::console::{
   keymap::Ran,
   link::{Link, RunnerEvent, is_code, socket_connector},
   modal::reload::change_counts,
-  state::ConfigStatus,
   task_tree::Node,
   task_view::TaskView,
   ui_header::runner_name,
@@ -49,6 +48,13 @@ const RETRY: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RunnerId(pub(crate) u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConfigStatus {
+  Clean,
+  Changed,
+  Broken,
+}
+
 pub struct Runner {
   pub id: RunnerId,
   pub link: Link,
@@ -64,7 +70,7 @@ pub struct Runner {
   local: HashMap<TaskId, TaskId>,
   /// Its list order, kept as the runner says it changes.
   order: Order,
-  /// What its config would change, by the list's ids.
+  /// Whether its tasks and config agree.
   pub status: ConfigStatus,
   status_dirty: bool,
   status_running: bool,
@@ -170,7 +176,7 @@ impl App {
       folder,
       local: HashMap::new(),
       order: Order::default(),
-      status: ConfigStatus::default(),
+      status: ConfigStatus::Clean,
       status_dirty: true,
       status_running: false,
       watch,
@@ -245,7 +251,7 @@ impl App {
     if let Some(folder) = runner.folder {
       self.state.tasks.remove(folder);
     }
-    self.sync_status();
+    self.dirty = true;
   }
 
   /// Why a runner is gone, if it is: more than its link could tell.
@@ -696,42 +702,11 @@ impl App {
     }
   }
 
-  fn status_in(
-    &mut self,
-    id: RunnerId,
-    status: anyhow::Result<(usize, usize)>,
-  ) {
-    let status = match status {
-      Ok((changes, here)) => ConfigStatus {
-        broken: false,
-        changes,
-        here,
-      },
-      Err(err) => {
-        if !is_code(&err, codes::BAD_CONFIG) {
-          log::debug!("no config status: {err:#}");
-        }
-        ConfigStatus {
-          broken: is_code(&err, codes::BAD_CONFIG),
-          ..ConfigStatus::default()
-        }
-      }
-    };
+  fn status_in(&mut self, id: RunnerId, status: ConfigStatus) {
     if let Some(runner) = self.runner_mut(id) {
       runner.status = status;
       runner.status_running = false;
     }
-    self.sync_status();
-  }
-
-  /// The status shown: that of the runner in focus.
-  pub(super) fn sync_status(&mut self) {
-    let focused = self.focused();
-    self.state.config = ConfigStatus {
-      broken: focused.is_some_and(|runner| runner.status.broken),
-      changes: focused.map_or(0, |runner| runner.status.changes),
-      here: focused.map_or(0, |runner| runner.status.here),
-    };
     self.dirty = true;
   }
 
@@ -860,11 +835,19 @@ fn is_moved(info: &RpcTaskInfo) -> bool {
   origin.is_some_and(|origin| !origin.is_at(Some(&info.path)))
 }
 
-/// How many changes the config has, and how many were made here; only
-/// reads.
-async fn status(link: &Link) -> anyhow::Result<(usize, usize)> {
-  let (plan, diff) = config_changes(link).await?;
-  Ok(change_counts(&plan, &diff))
+/// A single mark covers both changes on disk and edits to the tasks.
+async fn status(link: &Link) -> ConfigStatus {
+  match config_changes(link).await {
+    Ok((plan, diff)) if change_counts(&plan, &diff) == (0, 0) => {
+      ConfigStatus::Clean
+    }
+    Ok(_) => ConfigStatus::Changed,
+    Err(err) if is_code(&err, codes::BAD_CONFIG) => ConfigStatus::Broken,
+    Err(err) => {
+      log::debug!("no config status: {err:#}");
+      ConfigStatus::Clean
+    }
+  }
 }
 
 /// What a reload has to offer, and what the tasks have otherwise than the

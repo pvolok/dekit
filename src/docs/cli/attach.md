@@ -16,12 +16,16 @@ you leave keeps running. The console closes when the runner it shows
 stops.
 
 `toggle-all-projects`, in the commands menu (`<p>`), shows every
-running project at once, in a list titled Projects: each project's
-tasks under a row like `web ───── 2/3`, its name in color, and in bold
-while the project is open. The projects are listed by name, and one
-that starts later is added in its place. The header says how many
-there are. Running it again goes back to the project the selection is
-in.
+running project at once. The list title shows the count, as in
+`Projects (3)`. Each project's tasks sit under a row like `web ───── 2/3`,
+its name in color and in bold while the project is open. The projects
+are listed by name, and one that starts later is added in its place.
+Running the command again goes back to the selected project.
+
+A `●` after a project name means its tasks and config differ. In the
+single-project view the dot appears in the task list title. Click it
+to review changes on disk and in the console (|cli/reload|). A red
+`×` means the config could not load. Click it to see the error.
 
 The tasks are in the order of `dekit.yaml`, as |cli/ls| prints them.
 A task like `web/dev` sits under a `web/` group, placed where the

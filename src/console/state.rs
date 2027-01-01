@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::console::{
+  app::RunnerId,
   keymap::{KeymapGroup, Pending},
   task_tree::TaskTree,
   task_view::TaskView,
   ui_header::HeaderHits,
 };
 use crate::kernel::task_path::TaskPath;
+use crate::term::grid::Rect;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -55,8 +57,8 @@ pub struct State {
   pub hover: Option<(u16, u16)>,
   /// A line at the bottom of the task list for a few seconds.
   pub toast: Option<Toast>,
-  /// What the config on disk would change, and what changed here only.
-  pub config: ConfigStatus,
+  /// Clickable config marks in the task list as last drawn.
+  pub config_hits: Vec<(Rect, RunnerId)>,
   /// A task or group being dragged in the list.
   pub drag: Option<Drag>,
   /// The shown task's screen is in copy mode.
@@ -79,16 +81,6 @@ pub struct Copied {
   /// How many characters it took.
   pub chars: usize,
   pub until: Instant,
-}
-
-#[derive(Default)]
-pub struct ConfigStatus {
-  /// The config does not load; its changes are unknown then.
-  pub broken: bool,
-  /// Changes in the config for a reload to take.
-  pub changes: usize,
-  /// Tasks changed, added, or removed here.
-  pub here: usize,
 }
 
 /// A press on a row that may become a drag.

@@ -27,9 +27,9 @@ left. One left changes nothing, and the next reload offers it again.
 
 Without `--yes` it only shows that list. With it, it takes the changes
 it marked to take. A changed definition applies at the task's next
-start: restart a running one to use it. The console's config changes
-dialog (the badges in the header) picks change by change, and lists what
-was changed here too.
+start: restart a running one to use it. In the console, click the `●`
+in the task list title or next to the project name to pick changes
+one by one and see what was changed here too.
 
 What the tasks have otherwise than the config is in |cli/tasks-diff|.
 

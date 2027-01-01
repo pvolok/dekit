@@ -96,7 +96,9 @@ impl App {
     F: Future<Output = anyhow::Result<Option<Box<dyn Modal>>>> + Send + 'static,
   {
     let seq = self.modal_seq;
-    let root = self.focused_root();
+    let root = runner
+      .or_else(|| self.focused().map(|runner| runner.id))
+      .map_or_else(std::env::temp_dir, |id| self.root(id));
     self.spawn(async move {
       let modal = f.await;
       move |app: &mut App| {
@@ -142,12 +144,6 @@ impl App {
 
   pub(super) fn handle_console_msg(&mut self, ConsoleMsg(f): ConsoleMsg) {
     f(self);
-  }
-
-  /// The directory relative paths typed for the focused runner are from.
-  fn focused_root(&self) -> std::path::PathBuf {
-    let runner = self.focused().map(|runner| runner.id);
-    runner.map_or_else(std::env::temp_dir, |runner| self.root(runner))
   }
 
   /// A runner's project directory, or where `dekit mprocs` runs.
@@ -627,14 +623,16 @@ impl App {
     );
   }
 
-  /// The config changes of the focused runner. With none in the config to
+  /// A runner's config changes. With none in the config to
   /// pick from, the reload at once, for what it has besides its tasks.
-  pub(super) fn show_reload(&mut self) {
-    let Some(runner) = self.focused() else { return };
+  pub(super) fn show_reload(&mut self, id: RunnerId) {
+    let Some(runner) = self.runner(id) else {
+      return;
+    };
     if runner.link.runner().is_none() {
       return;
     }
-    let (id, link) = (runner.id, runner.link.clone());
+    let link = runner.link.clone();
     let post = self.poster();
     self.spawn_modal(Some(id), async move {
       let (plan, diff) = config_changes(&link).await?;
@@ -733,6 +731,14 @@ impl App {
     let (x, y) = (mouse.x as u16, mouse.y as u16);
     match mouse.kind {
       MouseEventKind::Down(MouseButton::Left) => {
+        if let Some(&(_, id)) = self
+          .state
+          .config_hits
+          .iter()
+          .find(|(hit, _)| hit.contains(x, y))
+        {
+          return self.show_reload(id);
+        }
         let row = self.state.tasks.row_at(x, y);
         self.state.drag = row.and_then(|row| {
           let (path, _) = self.state.tasks.row(row.index)?;

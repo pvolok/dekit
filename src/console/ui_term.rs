@@ -272,10 +272,7 @@ mod tests {
 
   use super::*;
   use crate::console::{
-    app::RunnerId,
-    state::{ConfigStatus, Scope},
-    task_tree::TaskTree,
-    task_view::TaskView,
+    app::RunnerId, state::Scope, task_tree::TaskTree, task_view::TaskView,
   };
   use crate::kernel::task::{TaskId, TaskKind, TaskState};
   use crate::term::{Progress, Size};
@@ -313,7 +310,7 @@ mod tests {
       header: Default::default(),
       hover: None,
       toast: None,
-      config: ConfigStatus::default(),
+      config_hits: Vec::new(),
       drag: None,
       copy: false,
       copied: None,

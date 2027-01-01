@@ -52,10 +52,11 @@ right click opens a task's menu. These change the runner, not
 as the runner's saved tasks do. To keep a change for good, or share it,
 save it (|start/runners#saving|), or make it in `dekit.yaml` and reload:
 once the file says the same, the mark goes away, and a task added here
-that the file now has at its path becomes the file's. The header counts
-the tasks changed here, and a click on it, or "Config changes" in the
-menus, lists them, with `y` to copy them for an agent. |cli/tasks-diff|
-prints the same, and |cli/tasks-dump| the tasks whole, as a config.
+that the file now has at its path becomes the file's. Click the `●` in
+the task list title or next to the project name, or choose "Config
+changes" in the menus, to list the changes. Press `y` to copy them for
+an agent. |cli/tasks-diff| prints the same, and |cli/tasks-dump| the
+tasks whole, as a config.
 
 A task moved to another path, or renamed, is still the one its entry in
 the config makes, and takes what changes there. The deps on it follow it.
@@ -82,8 +83,8 @@ moment, and nothing done to the original later changes it.
 A dep stays on a task's path. While no task is there, there is nothing to
 wait for; a task that comes to the path later is waited for again.
 
-When `dekit.yaml` changes on disk the header says so too, and the same
-dialog takes or leaves each change.
+The same dot marks changes on disk. Click it to choose which changes
+to take. If `dekit.yaml` cannot load, click the red `×` to see why.
 
 Script tasks (`script:` in `dekit.yaml`) get `DEKIT_RUNNER_ROOT` and
 `DEKIT_RUNNER_KIND` in their environment, so the script talks to the runner

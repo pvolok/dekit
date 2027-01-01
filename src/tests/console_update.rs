@@ -196,6 +196,10 @@ impl Console {
     self.terminal.write_all(keys.as_bytes()).unwrap();
   }
 
+  fn click(&mut self, x: u16, y: u16) {
+    self.press(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+  }
+
   fn show_all_projects(&mut self) {
     self.press("pshow all projects");
     self.shows("/ show all projects");
@@ -239,6 +243,49 @@ fn open_pty() -> (File, OwnedFd) {
   unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) }
 }
 
+/// The title marks local edits. With all projects shown, a click on a
+/// collapsed project's dot shows its own changes on disk.
+#[test]
+fn config_marks_follow_their_projects() {
+  let dekit = Dekit::new("cumk");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  dekit.runner.ok(&["spawn", "local", "--", "true"]);
+  console.shows(" Tasks ● ");
+  console.click(9, 2);
+  console.shows("added here");
+  console.press("\r");
+
+  dekit.start_other(&dekit.exe);
+  let file = dekit.runner.work.path.join("other/dekit.yaml");
+  std::fs::write(&file, "tasks: {}\n").unwrap();
+  console.show_all_projects();
+  console.shows("Projects (2)");
+  console.shows("other ● ");
+  console.shows("local");
+  let text = console.text();
+  let header = text.lines().next().unwrap();
+  assert!(
+    !header.contains("project") && !header.contains("changed"),
+    "{text}"
+  );
+  let row = text
+    .lines()
+    .position(|line| line.contains("other ●"))
+    .unwrap();
+  console.click(9, row as u16 + 1);
+  console.shows("gone from the config");
+  console.press("\x1b");
+
+  wait_until("the changes dialog to close", || {
+    !console.text().contains("gone from the config")
+  });
+  std::fs::write(file, "tasks: [\n").unwrap();
+  console.shows("other × ");
+  console.click(9, row as u16 + 1);
+  console.shows("Config error");
+}
+
 /// The development loop: a build with the version it had, then `U` and
 /// Enter. The task and the console's process go on, and the console comes
 /// back on the task it had selected.
@@ -278,14 +325,14 @@ fn a_build_is_taken_by_the_runner_and_the_console() {
 
   // Showing every project, it does so again in the next build.
   console.show_all_projects();
-  console.shows("· 1 project");
+  console.shows("Projects (1)");
   console.shows(&format!("pid {task}"));
   dekit.build();
   console.press("U");
   console.shows("new build, just now");
   console.press("\r");
   console.shows("Updated to a new build");
-  console.shows("· 1 project");
+  console.shows("Projects (1)");
   console.shows(&format!("pid {task}"));
 }
 
@@ -345,7 +392,7 @@ fn shows_a_restarted_runner_as_it_was(dekit: Dekit, all_projects: bool) {
   console.selects("bravo", &format!("pid {task}"));
   if all_projects {
     console.show_all_projects();
-    console.shows("· 2 projects");
+    console.shows("Projects (2)");
     console.shows("other");
   }
 
@@ -386,8 +433,7 @@ fn a_release_is_installed_from_the_console() {
   let installed = inode();
 
   // By a click on the version, at the right end of the header.
-  let (x, y) = (SIZE.width - 3, 1);
-  console.press(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+  console.click(SIZE.width - 3, 1);
   console.shows("→ 99.0.0  installs, then opens here");
   console.press("\r");
   // The release holds this very build.
@@ -500,7 +546,7 @@ fn a_runner_that_dies_stays_so_if_it_is_skipped() {
   console.shows("bravo");
   dekit.start_other(Path::new(DEKIT));
   console.show_all_projects();
-  console.shows("· 2 projects");
+  console.shows("Projects (2)");
 
   dekit.build_that_dies();
   console.press("U");
@@ -509,7 +555,7 @@ fn a_runner_that_dies_stays_so_if_it_is_skipped() {
   console.shows("could not resume the runner");
   console.press("\x1b");
   console.shows("Updated to a new build");
-  console.shows("· 1 project");
+  console.shows("Projects (1)");
   console.shows("zulu");
   assert_eq!(dekit.status()["status"], "failed");
 }

@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::config::Config;
 use crate::console::action::Action;
+use crate::console::app::{ConfigStatus, Runner};
 use crate::console::keymap::{Keymap, KeymapGroup, keys_label};
 use crate::console::state::{Scope, State};
 use crate::console::task_tree::{Group, Node};
@@ -12,7 +13,9 @@ use crate::console::theme::{TaskListTheme, Theme};
 use crate::console::widgets::wrap::wrap;
 use crate::kernel::task::{ExitInfo, TaskKind, TaskState};
 use crate::kernel::task_path::is_at_or_under;
-use crate::term::{Grid, Progress, Rgb, grid::Rect, style::Style};
+use crate::term::{
+  Grid, Progress, Rgb, grid::Rect, style::Style, unicode::str_width,
+};
 
 /// Blank cells between the border and each row.
 pub(crate) const PAD: u16 = 1;
@@ -23,22 +26,60 @@ pub fn render_tasks(
   area: Rect,
   grid: &mut Grid,
   state: &mut State,
+  runners: &[Runner],
   config: &Config,
   keymap: &Keymap,
   theme: &Theme,
 ) {
+  state.config_hits.clear();
+  let mark = |runner: &Runner| {
+    let (symbol, color) = match runner.status {
+      ConfigStatus::Clean => return None,
+      ConfigStatus::Changed => ("●", theme.block.key),
+      ConfigStatus::Broken => ("×", theme.tasks.failed),
+    };
+    Some((runner.id, symbol, color))
+  };
+  let mut draw_mark =
+    |grid: &mut Grid, hit: Rect, (id, symbol, color), bg: Rgb| {
+      if hit.width == 0 || hit.height == 0 {
+        return;
+      }
+      let hovered = state.hover.is_some_and(|(x, y)| hit.contains(x, y));
+      let bg = if hovered { bg.blend(color, 64) } else { bg };
+      let style = Style::default().bg(bg.into()).fg(color.into());
+      grid.draw_text(hit, symbol, style);
+      state.config_hits.push((hit, id));
+    };
   let style = theme.block.panel(state.scope == Scope::Tasks);
   let mut block = style.draw(grid, area);
-  let title = if state.all_projects {
-    "Projects"
+  let mut title_mark = None;
+  if state.all_projects {
+    block.title(&format!(" Projects ({}) ", runners.len()), style.title);
   } else {
-    config.tui.sidebar.title.as_str()
-  };
-  block.title(&format!(" {title} "), style.title);
+    let title = &config.tui.sidebar.title;
+    if let Some(mark) = runners.first().and_then(mark) {
+      // Keep the mark visible even with a long custom title.
+      let mut line = area.inner((0, 1)).take_top(1);
+      let width = str_width(title).saturating_add(2);
+      let label = line.take_left(width.min(line.width.saturating_sub(2)));
+      let hit = line.take_left(1);
+      block.gap(label.width + hit.width).title(" ", style.title);
+      title_mark = Some((label, hit, mark));
+    } else {
+      block.title(&format!(" {title} "), style.title);
+    }
+  }
   if state.quitting {
     block.title(" QUITTING ", style.alert);
   }
   let inner = block.inner();
+  let title_width = inner.width - block.title_width();
+  if let Some((label, hit, mark)) = title_mark {
+    grid.fill_area(label, ' ', style.title);
+    grid.draw_text(label.inner((0, 1)), &config.tui.sidebar.title, style.title);
+    draw_mark(grid, hit, mark, theme.block.bg);
+  }
   let accent = Style::default()
     .bg(theme.block.bg.into())
     .fg(theme.block.border_focused.into());
@@ -53,9 +94,8 @@ pub fn render_tasks(
   {
     // The top of the list: a line on the border above it, after the
     // title.
-    let title = title.width() as u16 + 3;
     let mut line = Rect::new(inner.x, area.y, inner.width, 1);
-    line.take_left(title.min(line.width));
+    line.take_left(title_width + 1);
     grid.fill_area(line, '━', accent);
   }
   let all_projects = state.all_projects;
@@ -132,6 +172,11 @@ pub fn render_tasks(
       }
       Node::Group(_) => (path.name(), "/"),
     };
+    let project_mark = if project {
+      runners.iter().find(|r| r.name == name).and_then(mark)
+    } else {
+      None
+    };
     // A config task with settings changed here.
     let edited = matches!(node, Node::Task(task) if task.changed_here());
     // A task (or a collapsed group holding one) that signalled while unseen.
@@ -142,7 +187,11 @@ pub fn render_tasks(
     if attention {
       text = text.set_bold(true);
     }
-    let edited_w = if edited { 2 } else { 0 };
+    let edited_w = if edited || project_mark.is_some() {
+      2
+    } else {
+      0
+    };
     let attention_w = if attention { 2 } else { 0 };
     let trail_w = if project { 1 } else { 0 };
     let mut name_area = area.take_left(
@@ -150,14 +199,18 @@ pub fn render_tasks(
     );
     let trail_area = name_area.take_right(trail_w);
     let attention_area = name_area.take_right(attention_w);
-    let edited_area = name_area.take_right(edited_w);
+    let mut edited_area = name_area.take_right(edited_w);
     let suffix_area = name_area.take_right(suffix.width() as u16);
     if name.width() > name_area.width as usize {
       grid.draw_text(name_area.take_right(1), "…", text);
     }
     grid.draw_text(name_area, name, text);
     grid.draw_text(suffix_area, suffix, paint(theme.tasks.mark));
-    if edited {
+    if let Some(mark) = project_mark {
+      let hit = edited_area.take_right(1);
+      grid.fill_area(edited_area, ' ', text);
+      draw_mark(grid, hit, mark, bg);
+    } else if edited {
       let mut dot = edited_area;
       dot.take_left(1);
       grid.draw_text(dot, "•", paint(theme.block.key));
@@ -457,7 +510,7 @@ mod tests {
   fn attention_shows_on_task_and_collapsed_group() {
     use crate::console::{
       keymap::Keymap,
-      state::{ConfigStatus, Scope, State},
+      state::{Scope, State},
       task_tree::TaskTree,
     };
     use crate::term::common::Size;
@@ -498,7 +551,7 @@ mod tests {
       header: Default::default(),
       hover: None,
       toast: None,
-      config: ConfigStatus::default(),
+      config_hits: Vec::new(),
       drag: None,
       copy: false,
       copied: None,
@@ -513,7 +566,15 @@ mod tests {
         },
         0,
       );
-      render_tasks(grid.area(), &mut grid, state, &config, &keymap, &theme);
+      render_tasks(
+        grid.area(),
+        &mut grid,
+        state,
+        &[],
+        &config,
+        &keymap,
+        &theme,
+      );
       let frame = crate::term::Frame::of_grid(&grid);
       (0..frame.size.height)
         .map(|row| frame.row_text(row, 0, frame.size.width))
@@ -543,7 +604,7 @@ mod tests {
   fn progress_shows_left_of_status_without_blinking() {
     use crate::console::{
       keymap::Keymap,
-      state::{ConfigStatus, Scope, State},
+      state::{Scope, State},
       task_tree::TaskTree,
     };
     use crate::term::common::Size;
@@ -584,7 +645,7 @@ mod tests {
       header: Default::default(),
       hover: None,
       toast: None,
-      config: ConfigStatus::default(),
+      config_hits: Vec::new(),
       drag: None,
       copy: false,
       copied: None,
@@ -598,7 +659,15 @@ mod tests {
       },
       0,
     );
-    render_tasks(grid.area(), &mut grid, &mut state, &config, &keymap, &theme);
+    render_tasks(
+      grid.area(),
+      &mut grid,
+      &mut state,
+      &[],
+      &config,
+      &keymap,
+      &theme,
+    );
     let row = grid.row_text(1);
     assert!(row.contains("42% UP"), "{row}");
     let col = row[..row.find("42%").unwrap()].chars().count() as u16;
@@ -615,7 +684,15 @@ mod tests {
       },
       0,
     );
-    render_tasks(grid.area(), &mut grid, &mut state, &config, &keymap, &theme);
+    render_tasks(
+      grid.area(),
+      &mut grid,
+      &mut state,
+      &[],
+      &config,
+      &keymap,
+      &theme,
+    );
     let row = grid.row_text(1);
     assert!(row.contains("0% UP"), "{row}");
     let col = row[..row.find("0%").unwrap()].chars().count() as u16;
