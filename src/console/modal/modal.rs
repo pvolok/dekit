@@ -48,6 +48,12 @@ pub struct IssueError {
 pub trait Modal: Send {
   fn handle_key(&mut self, key: &Key) -> ModalResult;
 
+  /// Whether what it does is done to whatever has the focus by then, so
+  /// it is of no use once that is another project or tab.
+  fn acts_on_focus(&self) -> bool {
+    false
+  }
+
   /// Mouse input inside the modal while it is open. Ignored unless the
   /// modal says otherwise.
   fn handle_mouse(&mut self, _mouse: &MouseEvent) -> ModalResult {

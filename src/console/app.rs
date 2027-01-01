@@ -24,13 +24,13 @@ use crate::{
       commands_menu::CommandsMenuModal,
       menu::{MenuItem, MenuModal},
       modal::{Modal, ModalResult},
-      quit::QuitModal,
+      quit::{PausedModal, QuitModal},
       runner_select::RunnerSelectModal,
     },
     pane::{Pane, PaneCtl, PaneEvent},
-    reopen::View,
+    reopen::Reopen,
     state::{Copied, Scope, State},
-    tabs::{TabId, Tabs},
+    tabs::{Listing, TabId, Tabs},
     task_tree::Node,
     task_view::TaskView,
     theme::{BlockTheme, Theme},
@@ -142,12 +142,17 @@ pub struct Setup {
   /// The terminal's size, and what it can show.
   pub geometry: Geometry,
   pub caps: TermCaps,
-  /// The runners shown from the start, the first with the focus.
-  pub links: Vec<Link>,
+  pub open: Open,
   /// Draw again as the user config changes.
   pub follow_user_config: bool,
-  /// What of them it shows.
-  pub view: View,
+}
+
+/// What a console shows from its start.
+pub enum Open {
+  /// One project, or the tasks of `dekit mprocs`.
+  Runner(Link),
+  /// The tabs of the console it goes on for, which connect by themselves.
+  Tabs(Reopen),
 }
 
 /// A console started: where to tell it things, what it tells its host,
@@ -171,10 +176,9 @@ pub fn start(setup: Setup) -> Started {
     theme: Theme::resolve(setup.config.tui.theme, setup.caps.background),
     background: setup.caps.background,
     state: State {
-      tabs: Tabs::new(None),
+      tabs: Tabs::new(Listing::Empty),
       hide_keymap_window: !setup.config.tui.tips.show,
       pending: Pending::default(),
-      quitting: false,
       header: Default::default(),
       hover: None,
       toast: None,
@@ -187,6 +191,7 @@ pub fn start(setup: Setup) -> Started {
     caps: setup.caps,
     modal: None,
     modal_seq: 0,
+    pause_after: None,
     modal_runner: None,
     msgs,
     tx: tx.clone(),
@@ -209,21 +214,20 @@ pub fn start(setup: Setup) -> Started {
     stop: false,
     dirty: true,
   };
-  for (index, link) in setup.links.into_iter().enumerate() {
-    let id = app.open_runner(link);
-    if index == 0 {
-      if !setup.view.all_projects {
-        app.state.tabs = Tabs::new(Some(id));
+  match setup.open {
+    Open::Runner(link) => app.show_runner(link),
+    Open::Tabs(Reopen {
+      tabs,
+      active,
+      toast,
+    }) => {
+      app.state.tabs = Tabs::restored(tabs, active);
+      if let Some(toast) = toast {
+        app.toast(toast, false);
       }
-      app.state.tab_mut().select =
-        setup.view.select.clone().map(|path| (id, path));
+      app.resume_connections();
+      app.sync_runners();
     }
-  }
-  if setup.view.all_projects {
-    app.discovery = Some(runners::discover(tx.clone()));
-  }
-  if let Some(toast) = setup.view.toast {
-    app.toast(toast, false);
   }
   tokio::spawn(app.run());
   Started {
@@ -247,6 +251,8 @@ pub struct App {
   modal: Option<Box<dyn Modal>>,
   /// How many modals were opened: the number of the one open.
   modal_seq: u64,
+  /// What to show once the open modal closes: the focus moved under it.
+  pause_after: Option<PausedModal>,
   /// The runner the open modal's commands go to.
   modal_runner: Option<RunnerId>,
   msgs: UnboundedReceiver<AppMsg>,
@@ -284,7 +290,6 @@ pub struct App {
   /// The task whose screen could not be shown: not tried again until
   /// another is selected.
   pane_failed: Option<TaskId>,
-
   /// How many runners are being switched, restarted or stopped.
   updating: usize,
   /// The number of the update dialog last opened.
@@ -308,6 +313,11 @@ impl App {
 
   async fn run(mut self) {
     let mut msgs = Vec::new();
+    if self.runners.is_empty() {
+      // Else the first picture waits for the first list.
+      self.dirty = false;
+      self.render();
+    }
     while !self.stop {
       tokio::select! {
         n = self.msgs.recv_many(&mut msgs, 512) => {
@@ -316,7 +326,7 @@ impl App {
           }
           for msg in msgs.drain(..) {
             self.handle_msg(msg);
-            if self.stop || self.state.tabs.open.is_empty() { break; }
+            if self.stop { break; }
           }
           if !self.stop { self.let_go(); }
         }
@@ -380,32 +390,49 @@ impl App {
   fn render(&mut self) {
     let layout = self.layout();
     let focused = self.focused();
-    let runner = focused.and_then(|runner| runner.link.runner().cloned());
+    let runner = focused
+      .and_then(|runner| runner.link.runner().cloned())
+      .or_else(|| {
+        self
+          .state
+          .tab()
+          .waiting
+          .as_ref()
+          .map(|view| view.runner.clone())
+      });
     let runner_version = focused.map(|runner| runner.version.clone());
     let tabs = &self.state.tabs;
     let mut labels = Vec::new();
-    if tabs.open.len() > 1 {
-      for (index, tab) in tabs.open.iter().enumerate() {
-        let project =
-          tab.focused(&self.runners).map_or("", |r| r.name.as_str());
-        let title = if let Some((path, node)) = tab.tasks.selected()
-          && (tab.project.is_some() || path.depth() > 1)
-        {
-          match node {
-            Node::Task(task) => task.name(),
-            Node::Group(_) => path.name().to_owned(),
-          }
+    if tabs.open().len() > 1 {
+      for (index, tab) in tabs.open().iter().enumerate() {
+        let (project, title) = if let Some(view) = &tab.waiting {
+          (super::ui_header::runner_name(&view.runner), "…".into())
         } else {
-          String::new()
+          let project = tab
+            .focused(&self.runners)
+            .map_or_else(|| "no project".into(), |r| r.name.clone());
+          let title = match tab.tasks.selected() {
+            Some((_, Node::Task(task))) => task.name(),
+            Some((path, Node::Group(_)))
+              if !tab.all_projects() || path.depth() > 1 =>
+            {
+              path.name().to_owned()
+            }
+            _ => String::new(),
+          };
+          (project, title)
         };
         labels.push(TabLabel {
           number: (index + 1).to_string(),
           project,
           title,
+          attention: (index != tabs.active() || tabs.moving())
+            && tab.tasks.current().is_some_and(|task| task.attention),
         });
       }
     }
     let shown = self.shown_frame();
+    let is_mprocs = self.is_mprocs();
     let theme = &self.theme;
     let vt = &mut self.screen;
     let grid = vt.grid_mut();
@@ -418,22 +445,8 @@ impl App {
     grid.cursor_style = CursorStyle::Default;
 
     let own = env!("CARGO_PKG_VERSION");
-    let header = render_header(
-      layout.header,
-      grid,
-      &HeaderInfo {
-        runner: runner.as_ref(),
-        tabs: &labels,
-        active: tabs.active,
-        moving: tabs.moving,
-        version: runner_version.as_deref().unwrap_or(own),
-        client_version: own,
-        hover: self.state.hover,
-        held: self.modal.as_ref().and_then(|modal| modal.unshaded()),
-      },
-      theme,
-    );
-    self.state.header = header;
+    let active = tabs.highlighted();
+    let moving = tabs.moving();
     render_tasks(
       layout.sidebar,
       grid,
@@ -452,7 +465,34 @@ impl App {
       hints = grid.area().take_bottom(AppLayout::HINTS_HEIGHT);
     }
     render_keymap(hints, grid, &self.state, &self.keymap, theme);
-    render_zoom_tip(layout.zoom_banner, grid, &self.keymap, theme);
+    // In zoom, borrow the top row while moving without resizing the PTY.
+    let header_area = if moving {
+      grid.area().take_top(1)
+    } else {
+      render_zoom_tip(layout.zoom_banner, grid, &self.keymap, theme);
+      layout.header
+    };
+    if moving {
+      grid.cursor_pos = None;
+    }
+    let header = render_header(
+      header_area,
+      grid,
+      &HeaderInfo {
+        runner: runner.as_ref(),
+        updates: !is_mprocs,
+        tabs: &labels,
+        active,
+        moving,
+        version: runner_version.as_deref().unwrap_or(own),
+        client_version: own,
+        hover: self.state.hover,
+        held: self.modal.as_ref().and_then(|modal| modal.unshaded()),
+      },
+      theme,
+    );
+    self.state.header = header;
+
     if let Some(modal) = &mut self.modal {
       shade(grid, &theme.block, modal.unshaded());
       grid.cursor_pos = None;
@@ -483,7 +523,7 @@ impl App {
   fn layout(&self) -> AppLayout {
     AppLayout::new(
       self.frame(),
-      self.state.tab().scope.is_zoomed() && !self.state.tabs.moving,
+      self.state.tab().scope.is_zoomed(),
       self.state.hide_keymap_window,
       &self.config,
     )
@@ -506,7 +546,8 @@ impl App {
         if let Some(modal) = &mut self.modal {
           let result = modal.handle_paste(&text);
           self.modal_result(result);
-        } else if !self.state.tabs.moving && self.state.tab().scope.is_term() {
+        } else if !self.state.tabs.moving() && self.state.tab().scope.is_term()
+        {
           self.to_pane(PaneCtl::Input(TermEvent::Paste(text)));
         }
       }
@@ -533,7 +574,8 @@ impl App {
     let press = self.pane_press;
     if matches!(
       mouse.kind,
-      MouseEventKind::Down(_) | MouseEventKind::Up(MouseButton::Left)
+      MouseEventKind::Down(MouseButton::Left)
+        | MouseEventKind::Up(MouseButton::Left)
     ) {
       self.pane_press = None;
     }
@@ -557,7 +599,7 @@ impl App {
         return;
       }
     }
-    if self.state.tabs.moving {
+    if self.state.tabs.moving() {
       return;
     }
     let layout = self.layout();
@@ -592,6 +634,7 @@ impl App {
     }
     if layout.header.contains(x, y) {
       if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        self.state.pending.clear();
         let hits = &self.state.header;
         if hits.logo.is_some_and(|hit| hit.contains(x, y)) {
           self.handle_action(Action::ShowMainMenu);
@@ -609,6 +652,9 @@ impl App {
           self.handle_action(Action::ShowUpdate);
         }
       }
+      return;
+    }
+    if self.state.tab().waiting.is_some() {
       return;
     }
     let pressed = match mouse.kind {
@@ -643,40 +689,80 @@ impl App {
     let project = self.focused().map(|r| r.id);
     let tabs = &mut self.state.tabs;
     match action {
-      Action::CopyTab => tabs.create(None),
+      Action::CopyTab => tabs.copy_current(),
       Action::NewTab => {
         let Some(id) = project else { return };
-        tabs.create(Some(id));
-        tabs.current_mut().populate(&self.runners, id, None);
+        tabs.new_clean(id, &self.runners);
       }
       Action::CloseTab => {
-        if tabs.open.len() == 1 {
-          return self.exit(Ended::Left);
+        if !tabs.close() {
+          // Leaving `dekit mprocs` would stop its tasks.
+          if !self.is_mprocs() {
+            self.exit(Ended::Left);
+          }
+          return;
         }
-        tabs.close();
       }
-      Action::RestoreTab => tabs.restore(),
+      Action::RestoreTab => {
+        tabs.restore();
+        self.resume_connections();
+      }
       Action::NextTab => tabs.cycle(true),
       Action::PrevTab => tabs.cycle(false),
       Action::LastTab => tabs.back(),
       Action::SelectTab { index } => tabs.select(index),
       Action::MoveTab => {
-        tabs.moving = tabs.open.len() > 1;
+        tabs.begin_move();
         self.state.drag = None;
       }
       _ => unreachable!(),
     }
     if before != self.state.tab().id {
-      self.state.drag = None;
-      self.state.pending.clear();
-      self.state.copied = None;
-      self.state.toast = None;
-      self.modal_seq += 1;
+      self.focus_changed(None);
       self.sync_runners();
       // Input following a switch in the same batch goes to the new screen.
       self.sync_pane();
     }
     self.dirty = true;
+  }
+
+  /// Everything that changes the project in focus ends up here. A
+  /// half-typed command, a drag, a menu or a pending dialog belongs to the
+  /// old view. When one of them is cut off, or the project was `lost`,
+  /// input pauses: what is typed on must not reach a different process,
+  /// or be taken for task-list shortcuts. A dialog that does not depend
+  /// on the focus stays, with its number, and input pauses after it.
+  fn focus_changed(&mut self, lost: Option<&str>) {
+    let stale = self.modal.as_ref().is_some_and(|modal| {
+      let gone = |id| self.runner(id).is_none() || !self.state.tabs.retains(id);
+      modal.acts_on_focus() || self.modal_runner.is_some_and(gone)
+    });
+    let cut_off = stale || self.state.pending.is_active();
+    if stale {
+      self.modal = None;
+    }
+    self.state.drag = None;
+    self.pane_press = None;
+    self.state.pending.clear();
+    self.state.copied = None;
+    self.state.toast = None;
+    if lost.is_some() {
+      self.state.tabs.cancel_move();
+    }
+    let paused = match lost {
+      Some(name) => Some(PausedModal::unavailable(name)),
+      None if cut_off || self.modal.is_some() => {
+        self.state.tabs.cancel_move();
+        let name = self.focused().map(|r| r.name.as_str());
+        Some(PausedModal::switched(name))
+      }
+      None => None,
+    };
+    self.pause_after = paused;
+    if self.modal.is_none() {
+      self.modal_seq += 1;
+      self.close_modal();
+    }
   }
 
   fn handle_key(&mut self, key: Key) {
@@ -695,14 +781,21 @@ impl App {
       self.modal_result(result);
       return;
     }
-    if self.state.tabs.moving {
+    if self.state.tabs.moving() {
       if key.mods.is_empty() {
         match key.code {
           KeyCode::Char('h') => self.state.tabs.shift(-1),
           KeyCode::Char('l') => self.state.tabs.shift(1),
           KeyCode::Char('j') => self.tab_action(Action::NextTab),
           KeyCode::Char('k') => self.tab_action(Action::PrevTab),
-          KeyCode::Esc | KeyCode::Enter => self.state.tabs.moving = false,
+          KeyCode::Esc | KeyCode::Enter => {
+            let before = self.state.tab().id;
+            self.state.tabs.finish_move();
+            if before != self.state.tab().id {
+              self.focus_changed(None);
+            }
+            self.sync_pane();
+          }
           _ => (),
         }
       }
@@ -750,9 +843,29 @@ impl App {
         }
       }
 
+      Action::CopyTab
+      | Action::NewTab
+      | Action::CloseTab
+      | Action::RestoreTab
+      | Action::NextTab
+      | Action::PrevTab
+      | Action::LastTab
+      | Action::MoveTab
+      | Action::SelectTab { .. } => self.tab_action(action),
+      // While restoring, the visible list may still belong to another
+      // project. Keep navigation between tabs available during the wait.
+      _ if self.state.tab().waiting.is_some()
+        && event.is_none()
+        && !matches!(action, Action::OpenTable { .. } | Action::Detach) => {}
+
       Action::ShowQuit => {
-        if let Some(id) = self.focused().map(|runner| runner.id) {
-          self.open_for(id, Box::new(QuitModal::default()));
+        match self.focused().map(|runner| runner.id) {
+          Some(id) => self.open_for(id, Box::new(QuitModal::default())),
+          None if self.state.tabs.open().len() > 1 => {
+            self.open(Box::new(QuitModal::without_runner()));
+          }
+          // There is nothing to stop, and no other tab to lose.
+          None => self.exit(Ended::Left),
         }
       }
       Action::Detach => self.exit(Ended::Left),
@@ -761,21 +874,18 @@ impl App {
           Action::Down => Command::Down,
           _ => Command::Quit,
         };
-        let Some(runner) = self.focused().map(|runner| runner.id) else {
-          return self.exit(Ended::Left);
+        let focused = self.focused().map(|runner| runner.id);
+        let Some(runner) = focused.and_then(|id| self.runner_mut(id)) else {
+          return self.handle_action(Action::ShowQuit);
         };
-        self.state.quitting = true;
-        let leave = self.state.tabs.open.len() == 1;
-        // Other tabs may still be using a different runner.
-        self.issue_then(runner, command, move |app, result| match result {
-          Ok(()) => {
-            app.state.quitting = false;
-            if leave {
-              app.exit(Ended::Left);
-            }
-          }
+        runner.quitting = true;
+        let runner = runner.id;
+        // The console goes with it, whatever its other tabs show.
+        self.issue_then(runner, command, |app, result| match result {
+          Ok(()) => app.exit(Ended::Left),
           Err(err) => {
-            app.state.quitting = false;
+            // No runner refuses. It is going down already, or it is gone
+            // before its answer came, which `let_go` sees to.
             app.toast(err, true);
           }
         });
@@ -790,7 +900,8 @@ impl App {
       Action::Zoom => self.state.tab_mut().scope = Scope::TermZoom,
 
       Action::ShowCommandsMenu => {
-        self.open(Box::new(CommandsMenuModal::new(self.has_project())));
+        let menu = CommandsMenuModal::new(|action| self.offers(action));
+        self.open(Box::new(menu));
       }
       Action::ShowMainMenu => {
         let anchor = self.state.header.logo.unwrap_or_default();
@@ -798,15 +909,11 @@ impl App {
         let item =
           |label: &str, action: Action| MenuItem::new(label, action, keymap);
         let mut items = vec![item("All commands", Action::ShowCommandsMenu)];
-        if self.has_project() {
+        if !self.is_mprocs() {
           items.extend([
             item("Copy tab", Action::CopyTab).separated(),
             item("New clean tab", Action::NewTab),
             item("Close tab", Action::CloseTab),
-          ]);
-        }
-        if self.focused().is_some_and(|r| r.link.runner().is_some()) {
-          items.extend([
             item(
               "Open project",
               Action::ShowRunnerSelect {
@@ -821,32 +928,34 @@ impl App {
             ),
           ]);
         }
-        if self.has_project() {
+        if self.project_in_focus() {
           items.extend([
             item(edit::CONFIG_ITEM, Action::ShowReload).separated(),
             item(edit::SAVE_ITEM, Action::ShowSave),
+          ]);
+        }
+        if !self.is_mprocs() {
+          items.push(
             MenuItem::new(
               format!("Update dekit v{}…", env!("CARGO_PKG_VERSION")),
               Action::ShowUpdate,
               keymap,
             )
             .separated(),
-          ]);
+          );
         }
         items.push(item("Quit", Action::ShowQuit).separated());
         self.open(Box::new(MenuModal::new(anchor, items)));
       }
       Action::ShowRunnerSelect { tab } => {
-        // `dekit mprocs` has no runner to switch from.
-        let Some(runner) =
-          self.focused().and_then(|r| r.link.runner().cloned())
-        else {
+        if self.is_mprocs() {
           return;
-        };
+        }
+        let runner = self.focused().and_then(|r| r.link.runner().cloned());
         self.spawn_modal(None, async move {
           // It reads the runners' records and a directory.
           let modal = tokio::task::spawn_blocking(move || {
-            RunnerSelectModal::new(Some(&runner), tab)
+            RunnerSelectModal::new(runner.as_ref(), tab)
           })
           .await;
           Ok(modal.ok().map(|modal| Box::new(modal) as Box<dyn Modal>))
@@ -854,12 +963,11 @@ impl App {
       }
       Action::SwitchRunner { kind, root } => self.switch_runner(&kind, &root),
       Action::ToggleAllProjects => {
-        // `dekit mprocs` has no other runners.
-        if self.focused().is_some_and(|r| r.link.runner().is_some()) {
+        if !self.is_mprocs() {
           self.toggle_all_projects();
         }
       }
-      Action::CloseCurrentModal => self.modal = None,
+      Action::CloseCurrentModal => self.close_modal(),
       Action::ToggleKeymapWindow => {
         self.state.hide_keymap_window = !self.state.hide_keymap_window;
       }
@@ -871,15 +979,6 @@ impl App {
         };
       }
 
-      Action::CopyTab
-      | Action::NewTab
-      | Action::CloseTab
-      | Action::RestoreTab
-      | Action::NextTab
-      | Action::PrevTab
-      | Action::LastTab
-      | Action::MoveTab
-      | Action::SelectTab { .. } => self.tab_action(action),
       Action::NextTask => self.state.tab_mut().tasks.next(),
       Action::PrevTask => self.state.tab_mut().tasks.prev(),
       Action::Expand => self.state.tab_mut().tasks.expand(),
@@ -1046,7 +1145,7 @@ impl App {
         urgency,
       } => self.notify(event, title, body, urgency),
       Action::Attention { task } => {
-        let shown = self.shown_task();
+        let shown = self.pane.as_ref().map(|(id, _, _)| *id);
         if let Some(task) = self.subject(task, event)
           && shown != Some(task.id)
         {
@@ -1135,13 +1234,25 @@ impl App {
     });
   }
 
-  /// Whether a runner shown has a project to reload;
-  /// `dekit mprocs` has none.
-  fn has_project(&self) -> bool {
-    self
-      .runners
-      .iter()
-      .any(|runner| runner.link.runner().is_some())
+  /// Whether this is `dekit mprocs`, which has its tasks in this very
+  /// process: one runner, with no project, from start to end.
+  fn is_mprocs(&self) -> bool {
+    self.runners.iter().any(|r| r.link.runner().is_none())
+  }
+
+  /// Whether the runner in focus has a config to reload or save to.
+  fn project_in_focus(&self) -> bool {
+    self.focused().is_some_and(|r| r.link.runner().is_some())
+  }
+
+  /// Whether the commands menu lists an action: `dekit mprocs` is no
+  /// dekit to update, and its last tab can't be closed.
+  fn offers(&self, action: &Action) -> bool {
+    match action {
+      Action::ShowUpdate => !self.is_mprocs(),
+      Action::CloseTab => !self.is_mprocs() || self.state.tabs.open().len() > 1,
+      _ => true,
+    }
   }
 
   /// `unique`, among a runner's paths: one taken while a task is there
@@ -1161,10 +1272,10 @@ impl App {
     base: &str,
     exclude: Option<TaskId>,
   ) -> String {
+    let runner = self.runner(runner);
     unique(base, |name| {
-      self.state.tab().tasks.iter().any(|t| {
-        t.runner == runner && Some(t.id) != exclude && t.name() == name
-      })
+      let mut tasks = runner.into_iter().flat_map(Runner::tasks);
+      tasks.any(|t| Some(t.id) != exclude && t.name() == name)
     })
   }
 
@@ -1228,6 +1339,9 @@ impl App {
 
   /// The task whose terminal the console shows.
   pub(super) fn shown_task(&self) -> Option<TaskId> {
+    if self.state.tab().waiting.is_some() {
+      return None;
+    }
     match self.state.tab().tasks.selected() {
       Some((_, Node::Task(task))) => Some(task.id),
       _ => None,
@@ -1242,8 +1356,12 @@ impl App {
   /// Attaches to the selected task's screen once it is selected, and
   /// keeps it the size of the pane.
   fn sync_pane(&mut self) {
+    if self.state.tabs.moving() {
+      return;
+    }
     let shown = self.shown_task();
     if let Some(task) = self.state.current_task()
+      && shown == Some(task.id)
       && task.attention
     {
       self.update_task(task.runner, task.remote, |t| t.attention = false);

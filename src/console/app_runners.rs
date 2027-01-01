@@ -16,9 +16,11 @@ use crate::console::{
   action::Action,
   app::{EventWhat, TaskEvent},
   keymap::Ran,
-  link::{Link, RunnerEvent, is_code, socket_connector},
+  link::{Link, RunnerEvent, is_code},
   modal::reload::change_counts,
-  tabs::{Tab, TabId},
+  reopen::{Spot, TabView},
+  state::Scope,
+  tabs::{Listing, Tab, TabId},
   task_tree::{Node, TaskTree},
   task_view::TaskView,
   ui_header::runner_name,
@@ -45,7 +47,6 @@ const TICK: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(50);
 /// How long a runner that could not be shown waits to be tried again.
 const RETRY: Duration = Duration::from_secs(30);
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RunnerId(pub(crate) u64);
 
@@ -63,6 +64,8 @@ pub struct Runner {
   pub version: String,
   /// Set once it is gone, until it is let go.
   pub lost: Option<Lost>,
+  /// The user asked it to quit, and the console with it.
+  pub quitting: bool,
   /// Unique group name for all-projects views.
   pub name: String,
   pub folder: TaskId,
@@ -123,23 +126,28 @@ impl Entry {
     new: bool,
     moved: bool,
   ) {
+    if !new && !moved {
+      if let Self::Task(task) = self {
+        tab.tasks.replace_data(task.id, &task.data);
+      }
+      return;
+    }
     let prefix = runner.prefix(tab);
     let Some(path) = list_path(prefix, self.path().as_str()) else {
       return;
     };
-    let after =
-      after.or_else(|| tab.project.is_none().then_some(runner.folder));
+    let after = after.or_else(|| tab.all_projects().then_some(runner.folder));
     if moved {
       tab.tasks.move_task(self.id(), path.clone(), after);
     }
     match self {
       Self::Task(task) => {
-        let mut view = (**task).clone();
-        view.path = Arc::new(path);
         if new {
+          let mut view = (**task).clone();
+          view.path = Arc::new(path);
           tab.tasks.add(view, after);
         } else {
-          tab.tasks.update(view.id, |old| *old = view);
+          tab.tasks.replace_data(task.id, &task.data);
         }
       }
       Self::Folder { id, collapsed, .. } if new => {
@@ -176,12 +184,13 @@ impl Drop for Runner {
 }
 
 impl Runner {
+  /// Its tasks, with the paths it has them at.
+  pub fn tasks(&self) -> impl Iterator<Item = &TaskView> {
+    self.entries.values().filter_map(Entry::task)
+  }
+
   pub fn prefix(&self, tab: &Tab) -> &str {
-    if tab.project.is_none() {
-      &self.name
-    } else {
-      ""
-    }
+    if tab.all_projects() { &self.name } else { "" }
   }
 
   fn list(&self, tab: &mut Tab) {
@@ -192,11 +201,18 @@ impl Runner {
     }
   }
 
-  fn seed(&self, tab: &mut Tab) {
-    if tab.project.is_some() {
-      tab.tasks.seed("");
-    } else {
+  /// Takes its tasks off the list for a new one to come: the groups and
+  /// the selection will be as they are now.
+  fn relist(&self, tab: &mut Tab) {
+    let target = tab.tasks.target().cloned();
+    if tab.all_projects() {
       tab.tasks.seed(&format!("{}/", self.name));
+    } else {
+      tab.tasks.seed("");
+    }
+    self.unlist(tab);
+    if let Some(path) = target {
+      tab.tasks.select_path(path.as_str());
     }
   }
 
@@ -208,9 +224,61 @@ impl Runner {
 }
 
 impl Tab {
+  /// The path on the runner, including one waiting for its list.
+  pub(super) fn selected_remote(&self) -> Option<String> {
+    let path = self.tasks.target()?.as_str();
+    if self.all_projects() {
+      path.split_once('/').map(|(_, remote)| remote.to_owned())
+    } else {
+      Some(path.to_owned())
+    }
+  }
+
+  /// Selects a path of the project `name`, which the tab shows, or the
+  /// project's own row.
+  fn go_to(&mut self, name: &str, remote: Option<&str>) {
+    let prefix = if self.all_projects() { name } else { "" };
+    match remote.and_then(|remote| list_path(prefix, remote)) {
+      Some(path) => self.tasks.select_path(path.as_str()),
+      None if prefix.is_empty() => (),
+      None => self.tasks.select_path(prefix),
+    }
+  }
+
+  /// Where it is, to get back to. None without a project, or with one
+  /// that is gone.
+  fn spot(&self, runners: &[Runner]) -> Option<Spot> {
+    if let Some(spot) = &self.waiting {
+      return Some(spot.clone());
+    }
+    let focused = self.focused(runners)?;
+    let (runner, select) = if focused.lost.is_none() {
+      (focused, self.selected_remote())
+    } else if self.all_projects() {
+      (runners.iter().find(|r| r.lost.is_none())?, None)
+    } else {
+      return None;
+    };
+    let runner = runner.link.runner()?.clone();
+    Some(Spot { runner, select })
+  }
+
+  /// What another console needs to show it. None when its project is gone.
+  pub(super) fn view(&self, runners: &[Runner]) -> Option<TabView> {
+    let at = self.spot(runners);
+    let gone = at.is_none() && self.project().is_some();
+    (!gone).then(|| TabView {
+      all_projects: self.all_projects(),
+      at,
+    })
+  }
+
   pub fn focused<'a>(&self, runners: &'a [Runner]) -> Option<&'a Runner> {
-    if let Some(id) = self.project {
-      return runners.iter().find(|r| r.id == id);
+    match self.listing {
+      Listing::One(id) => return runners.iter().find(|r| r.id == id),
+      Listing::Empty => return None,
+      Listing::All if self.waiting.is_some() => return None,
+      Listing::All => (),
     }
     let name = self
       .tasks
@@ -225,40 +293,30 @@ impl Tab {
   pub fn populate(
     &mut self,
     runners: &[Runner],
-    focus: RunnerId,
+    focus: Option<RunnerId>,
     selected: Option<String>,
   ) {
     self.tasks = TaskTree::new();
-    self.rediscover = None;
-    self.select = selected.map(|path| (focus, path));
+    self.waiting = None;
     let mut after = None;
     for runner in runners {
       if !self.shows(runner.id) {
         continue;
       }
-      let focused = runner.id == focus;
-      if self.project.is_none()
+      let focused = Some(runner.id) == focus;
+      if self.all_projects()
         && let Ok(path) = TaskPath::new(runner.name.as_str())
       {
         self.tasks.add_folder(runner.folder, path, after, !focused);
         after = Some(runner.folder);
-        if focused {
-          self.tasks.select_path(&runner.name);
-        }
       }
       runner.list(self);
-      if focused && runner.loaded {
-        self.apply_selection(runner);
+      if focused {
+        self.go_to(&runner.name, selected.as_deref());
+        if runner.loaded {
+          self.tasks.settle(runner.prefix(self));
+        }
       }
-    }
-  }
-
-  fn apply_selection(&mut self, runner: &Runner) {
-    if self.select.as_ref().is_some_and(|(id, _)| *id == runner.id)
-      && let Some((_, remote)) = self.select.take()
-      && let Some(path) = list_path(runner.prefix(self), &remote)
-    {
-      self.tasks.select_path(path.as_str());
     }
   }
 }
@@ -268,7 +326,7 @@ impl App {
     self.runners.iter().find(|runner| runner.id == id)
   }
 
-  fn runner_mut(&mut self, id: RunnerId) -> Option<&mut Runner> {
+  pub(super) fn runner_mut(&mut self, id: RunnerId) -> Option<&mut Runner> {
     self.runners.iter_mut().find(|runner| runner.id == id)
   }
 
@@ -289,20 +347,23 @@ impl App {
     });
     let folder = self.alloc();
     let after = at.checked_sub(1).map(|i| self.runners[i].folder);
-    for tab in self.state.tabs.views_mut().filter(|t| t.project.is_none()) {
-      if let Ok(path) = TaskPath::new(name.as_str()) {
-        tab
-          .tasks
-          .add_folder(folder, path, after, !self.runners.is_empty());
-        if tab
-          .rediscover
-          .as_ref()
-          .is_some_and(|(spec, _)| Some(spec) == link.runner())
-          && let Some((_, remote)) = tab.rediscover.take()
-        {
-          tab.tasks.select_path(&name);
-          tab.select = remote.map(|path| (id, path));
+    for tab in self.state.tabs.views_mut() {
+      let restoring = link.runner().is_some_and(|spec| tab.waits_for(spec));
+      if tab.all_projects()
+        && let Ok(path) = TaskPath::new(name.as_str())
+      {
+        tab.tasks.add_folder(
+          folder,
+          path,
+          after,
+          !restoring && !self.runners.is_empty(),
+        );
+      }
+      if restoring && let Some(spot) = tab.waiting.take() {
+        if !tab.all_projects() {
+          tab.listing = Listing::One(id);
         }
+        tab.go_to(&name, spot.select.as_deref());
       }
     }
     let runner = self.watch_runner(id, link, name, folder);
@@ -326,6 +387,7 @@ impl App {
       version: link.hello().version.clone(),
       link,
       lost: None,
+      quitting: false,
       name,
       folder,
       entries: Entries::default(),
@@ -344,27 +406,29 @@ impl App {
     self.add_runner(link)
   }
 
-  #[cfg(test)]
-  fn show_runner(&mut self, link: Link) {
+  /// Shows a runner in the active tab.
+  pub(super) fn show_runner(&mut self, link: Link) {
     let id = self.open_runner(link);
     self.select_runner(self.state.tab().id, id);
   }
 
   fn select_runner(&mut self, tab_id: TabId, id: RunnerId) {
-    let Some(index) = self.state.tabs.index(tab_id) else {
+    let before = self.focused().map(|r| r.id);
+    let Some(tab) = self.state.tabs.get_mut(tab_id) else {
       return;
     };
-    let tab = &mut self.state.tabs.open[index];
-    if tab.project.is_none() {
+    if tab.all_projects() {
       if let Some(runner) = self.runners.iter().find(|r| r.id == id) {
-        tab.rediscover = None;
-        tab.select = None;
-        tab.tasks.select_path(&runner.name);
+        tab.waiting = None;
+        tab.go_to(&runner.name, None);
         tab.tasks.expand();
       }
-    } else if tab.project != Some(id) {
-      tab.project = Some(id);
-      tab.populate(&self.runners, id, None);
+    } else if tab.project() != Some(id) {
+      tab.listing = Listing::One(id);
+      tab.populate(&self.runners, Some(id), None);
+    }
+    if self.focused().map(|r| r.id) != before {
+      self.focus_changed(None);
     }
     self.sync_runners();
   }
@@ -378,25 +442,9 @@ impl App {
     let new = RunnerId(self.next_runner);
     let old = &self.runners[at];
     for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
-      if let Some((path, _)) = tab.tasks.selected() {
-        let remote = if tab.project.is_some() {
-          Some(path.as_str())
-        } else {
-          path.as_str().strip_prefix(&format!("{}/", old.name))
-        };
-        if let Some(path) = remote {
-          tab.select = Some((id, path.to_string()));
-        }
-      }
-      old.seed(tab);
-      old.unlist(tab);
-      if tab.project == Some(id) {
-        tab.project = Some(new);
-      }
-      if let Some((runner, _)) = &mut tab.select
-        && *runner == id
-      {
-        *runner = new;
+      old.relist(tab);
+      if tab.project() == Some(id) {
+        tab.listing = Listing::One(new);
       }
     }
     self.runners[at] =
@@ -408,18 +456,32 @@ impl App {
     else {
       return;
     };
+    let lost_focus = self.focused().is_some_and(|r| r.id == id);
+    let in_dialog = self.modal.is_some() && self.modal_runner == Some(id);
     let runner = self.runners.remove(at);
-    if self.modal_runner == Some(id) {
-      self.modal = None;
-      self.modal_runner = None;
-      self.modal_seq += 1;
-    }
-    for tab in self.state.tabs.views_mut().filter(|t| t.project.is_none()) {
+    for tab in self.state.tabs.views_mut().filter(|t| t.all_projects()) {
+      tab.tasks.settle(&runner.name);
       runner.unlist(tab);
       tab.tasks.remove(runner.folder);
     }
     self.state.tabs.forget_runner(id);
+    if self.runners.is_empty() {
+      // No terminal is left to be in, and the way on is from the list.
+      for tab in self.state.tabs.views_mut() {
+        tab.scope = Scope::Tasks;
+      }
+    }
+    self.project_lost(&runner.name, lost_focus || in_dialog);
     self.dirty = true;
+  }
+
+  /// Losing the last other tab also changes where keystrokes go:
+  /// move mode can no longer consume them.
+  fn project_lost(&mut self, name: &str, lost_focus: bool) {
+    let tabs = &self.state.tabs;
+    if lost_focus || tabs.moving() && tabs.open().len() == 1 {
+      self.focus_changed(Some(name));
+    }
   }
 
   /// Discovery is shared by all tabs that show every project.
@@ -444,19 +506,10 @@ impl App {
         && let Some(tab) = self.state.tabs.closed_projects_mut()
       {
         tab.tasks.seed("");
-        if tab.rediscover.is_none()
-          && let Some(runner) = tab.focused(&self.runners)
+        if let Some(runner) = tab.focused(&self.runners)
           && unused.contains(&runner.id)
-          && let Some(spec) = runner.link.runner()
         {
-          let remote = tab.select.take().map(|(_, path)| path).or_else(|| {
-            let (path, _) = tab.tasks.selected()?;
-            path
-              .as_str()
-              .split_once('/')
-              .map(|(_, path)| path.to_string())
-          });
-          tab.rediscover = Some((spec.clone(), remote));
+          tab.waiting = tab.spot(&self.runners);
         }
       }
       for id in unused {
@@ -473,35 +526,31 @@ impl App {
     }
   }
 
-  /// Stops showing the runners that are gone, and leaves once none is
-  /// shown. In an update a runner can be gone only for the time being.
+  /// Stops showing the runners that are gone. The console goes on without
+  /// any, unless quitting is what the user asked for. In an update a runner
+  /// can be gone only for the time being.
   pub(super) fn let_go(&mut self) {
-    if self.state.tabs.open.is_empty() {
-      return self.exit(Ended::Left);
-    }
     if self.is_updating() {
       return;
     }
-    let mut last = None;
     while let Some(runner) = self.runners.iter_mut().find(|r| r.lost.is_some())
     {
       let id = runner.id;
       let why = runner.lost.take().and_then(|Lost(why)| why);
-      let name = runner.link.runner();
-      let name = name.map_or("the runner".to_string(), runner_name);
+      let name = runner.link.runner().map(runner_name);
+      if runner.quitting {
+        return self.exit(Ended::Left);
+      }
+      let Some(name) = name else {
+        // `dekit mprocs`: its tasks were in this process.
+        let why = why.unwrap_or_else(|| "the runner stopped".into());
+        return self.exit(Ended::Closed(why));
+      };
       self.drop_runner(id);
       match &why {
         Some(why) => self.toast(format!("Lost {name}: {why}"), true),
         None => self.toast(format!("{name} stopped."), false),
       }
-      last = why.or(last);
-      if self.state.tabs.open.is_empty() {
-        break;
-      }
-    }
-    if self.runners.is_empty() || self.state.tabs.open.is_empty() {
-      let why = last.unwrap_or_else(|| "the runner stopped".into());
-      self.exit(Ended::Closed(why));
     }
   }
 
@@ -516,8 +565,8 @@ impl App {
     &self,
     path: &str,
   ) -> Option<(RunnerId, Option<String>)> {
-    if let Some(id) = self.state.tab().project {
-      let runner = self.runner(id)?;
+    if !self.state.tab().all_projects() {
+      let runner = self.runner(self.state.tab().project()?)?;
       return Some((runner.id, (!path.is_empty()).then(|| path.to_string())));
     }
     let (name, rest) = match path.split_once('/') {
@@ -530,38 +579,20 @@ impl App {
 
   /// The paths of a runner's tasks, as it has them.
   pub(super) fn remote_paths(&self, runner: RunnerId) -> Vec<String> {
-    self
-      .state
-      .tab()
-      .tasks
-      .iter()
-      .filter(|task| task.runner == runner)
-      .filter_map(|task| self.remote_path(task))
-      .collect()
+    let tasks = self.runner(runner).into_iter().flat_map(Runner::tasks);
+    tasks.map(|task| task.path.to_string()).collect()
   }
 
   /// The task's path on its runner.
   pub(super) fn remote_path(&self, task: &TaskView) -> Option<String> {
     let runner = self.runner(task.runner)?;
-    match self.state.tab().project.is_some() {
-      true => Some(task.path.to_string()),
-      false => task
+    match self.state.tab().all_projects() {
+      false => Some(task.path.to_string()),
+      true => task
         .path
         .as_str()
         .strip_prefix(&format!("{}/", runner.name))
         .map(str::to_string),
-    }
-  }
-
-  /// The selected path, as its runner has it: none for a runner's group.
-  /// Until the runner's list comes in, the path to select then.
-  pub(super) fn selected_remote(&self) -> Option<String> {
-    if let Some((_, path)) = &self.state.tab().select {
-      return Some(path.clone());
-    }
-    match self.state.tab().tasks.selected()? {
-      (_, Node::Task(task)) => self.remote_path(task),
-      (path, Node::Group(_)) => self.runner_at(path.as_str())?.1,
     }
   }
 
@@ -620,6 +651,8 @@ impl App {
       RunnerEvent::Version(version) => {
         if let Some(runner) = self.runner_mut(id) {
           runner.version = version;
+          // Another dekit took it over, which was not asked.
+          runner.quitting = false;
         }
       }
       RunnerEvent::Lost(why) => {
@@ -633,7 +666,7 @@ impl App {
   /// Runs what `tui.on` binds to what happened to a task, each binding
   /// whose `if` matches in turn.
   fn task_event(&mut self, id: RunnerId, remote: TaskId, what: EventWhat) {
-    if !self.state.tabs.open.iter().any(|t| t.shows(id)) {
+    if !self.state.tabs.open().iter().any(|t| t.shows(id)) {
       return;
     }
     let record = self.shared_task(id, remote);
@@ -680,22 +713,24 @@ impl App {
         };
         let moved = is_moved(&info);
         Entry::Task(Box::new(TaskView {
-          id: local,
-          runner: id,
-          remote,
-          label: info.label,
           path: Arc::new(path),
-          kind: task_kind(info.kind.as_deref()),
-          status: task_state(&info.state),
-          wanted: info.state.wanted,
-          live: info.state.live,
-          spec: info.spec.map(Arc::new),
-          changes: info.changes.map(Arc::new),
-          base: info.base.map(Arc::new),
-          moved,
-          origin: info.origin,
-          attention,
-          progress: info.progress.map(Into::into),
+          data: Arc::new(crate::console::task_view::TaskData {
+            id: local,
+            runner: id,
+            remote,
+            label: info.label,
+            kind: task_kind(info.kind.as_deref()),
+            status: task_state(&info.state),
+            wanted: info.state.wanted,
+            live: info.state.live,
+            spec: info.spec.map(Arc::new),
+            changes: info.changes.map(Arc::new),
+            base: info.base.map(Arc::new),
+            moved,
+            origin: info.origin,
+            attention,
+            progress: info.progress.map(Into::into),
+          }),
         }))
       }
       Listed::Folder(folder) => {
@@ -746,7 +781,7 @@ impl App {
     &mut self,
     runner: RunnerId,
     remote: TaskId,
-    change: impl Fn(&mut TaskView),
+    change: impl FnOnce(&mut crate::console::task_view::TaskData),
   ) {
     let Some(Entry::Task(task)) = self
       .runner_mut(runner)
@@ -754,10 +789,11 @@ impl App {
     else {
       return;
     };
-    change(task);
+    change(Arc::make_mut(&mut task.data));
     let id = task.id;
+    let data = task.data.clone();
     for tab in self.state.tabs.views_mut().filter(|tab| tab.shows(runner)) {
-      tab.tasks.update(id, &change);
+      tab.tasks.replace_data(id, &data);
     }
   }
 
@@ -778,12 +814,8 @@ impl App {
     let Some(runner) = self.runners.iter_mut().find(|r| r.id == id) else {
       return;
     };
-    let mut selected = Vec::new();
     for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
-      let path = tab.tasks.selected().map(|(p, _)| p.to_string());
-      selected.push(path);
-      runner.seed(tab);
-      runner.unlist(tab);
+      runner.relist(tab);
     }
     let old = std::mem::take(&mut runner.entries);
     runner.loaded = true;
@@ -796,17 +828,8 @@ impl App {
       }
     }
     let runner = self.runners.iter().find(|r| r.id == id).unwrap();
-    for (tab, selected) in self
-      .state
-      .tabs
-      .views_mut()
-      .filter(|t| t.shows(id))
-      .zip(selected)
-    {
-      if let Some(path) = selected {
-        tab.tasks.select_path(&path);
-      }
-      tab.apply_selection(runner);
+    for tab in self.state.tabs.views_mut().filter(|t| t.shows(id)) {
+      tab.tasks.settle(runner.prefix(tab));
     }
   }
 
@@ -852,14 +875,15 @@ impl App {
   /// Shows every running project, or goes back to the one the selection
   /// is in. The selection stays on what it was on.
   pub(super) fn toggle_all_projects(&mut self) {
-    let Some(focused) = self.focused() else {
-      return;
-    };
-    let id = focused.id;
-    let select = self.selected_remote();
+    let focus = self.focused().map(|runner| runner.id);
+    let select = self.state.tab().selected_remote();
     let tab = self.state.tab_mut();
-    tab.project = tab.project.is_none().then_some(id);
-    tab.populate(&self.runners, id, select);
+    tab.listing = match (tab.all_projects(), focus) {
+      (false, _) => Listing::All,
+      (true, Some(id)) => Listing::One(id),
+      (true, None) => Listing::Empty,
+    };
+    tab.populate(&self.runners, focus, select);
     self.sync_runners();
   }
 
@@ -878,79 +902,109 @@ impl App {
       Ok(spec) => spec,
       Err(err) => return self.toast(format!("{err:#}"), true),
     };
+    self.reach(self.state.tab().id, spec, true);
+  }
+
+  /// Shows a runner in a tab: the one connected to, or else once it is.
+  fn reach(&mut self, tab: TabId, spec: RunnerSpec, picked: bool) {
     match self.shown(&spec) {
-      Some(id) => self.select_runner(self.state.tab().id, id),
-      None => self.connect(spec, true),
+      Some(id) => self.select_runner(tab, id),
+      None => self.connect(spec, picked),
+    }
+  }
+
+  /// Restore each distinct project in the background. `connect` also
+  /// coalesces these requests with discovery and project switches.
+  pub(super) fn resume_connections(&mut self) {
+    let waiting: Vec<_> = self
+      .state
+      .tabs
+      .open()
+      .iter()
+      .filter_map(|tab| Some((tab.id, tab.waiting.as_ref()?.runner.clone())))
+      .collect();
+    for (tab, spec) in waiting {
+      self.reach(tab, spec, false);
     }
   }
 
   /// Connects to a runner off the loop, and shows it once it answers;
-  /// with `focus`, selects it then, starting it when it is not running.
-  fn connect(&mut self, spec: RunnerSpec, focus: bool) {
+  /// picked for the active tab, in that tab, starting it when it is not
+  /// running.
+  fn connect(&mut self, spec: RunnerSpec, picked: bool) {
     let first = !self.connecting.contains_key(&spec);
-    let pending = self.connecting.entry(spec.clone()).or_default();
-    if focus {
-      pending.insert(self.state.tab().id);
-    }
-    if !first {
-      return;
-    }
-    if focus {
+    let tabs = self.connecting.entry(spec.clone()).or_default();
+    if picked {
+      tabs.insert(self.state.tab().id);
       self.toast(format!("Opening {}…", runner_name(&spec)), false);
     }
+    if first {
+      self.dial(spec, picked);
+    }
+  }
+
+  fn dial(&self, spec: RunnerSpec, start: bool) {
     self.spawn(async move {
-      let opened = async {
-        let conn =
-          crate::runner::socket::connect_client_socket(&spec, focus).await?;
-        Link::open_with(
-          Some(spec.clone()),
-          socket_connector(spec.clone()),
-          conn,
-        )
-        .await
-      }
-      .await;
-      move |app: &mut App| {
-        let mut pending = app.connecting.remove(&spec).unwrap_or_default();
-        pending.retain(|id| app.state.tabs.index(*id).is_some());
-        match opened {
-          Ok(link) if !pending.is_empty() => {
-            let id = app.open_runner(link);
-            for tab in pending {
-              app.select_runner(tab, id);
-            }
-          }
-          Ok(link) => {
-            if app.state.tabs.all_projects() {
-              app.add_runner(link);
-            }
-          }
-          Err(err) => {
-            app.failed.insert(spec.clone(), Instant::now());
-            if focus {
-              app.toast(format!("{}: {err:#}", runner_name(&spec)), true);
-            } else {
-              log::debug!("not showing {}: {err:#}", spec.root.display());
-            }
-          }
+      let opened = Link::to_runner(spec.clone(), start).await;
+      move |app: &mut App| app.dialed(spec, start, opened)
+    });
+  }
+
+  /// What is made of it depends on who wants the runner by now, not on
+  /// what it was connected to for.
+  fn dialed(
+    &mut self,
+    spec: RunnerSpec,
+    started: bool,
+    opened: anyhow::Result<Link>,
+  ) {
+    let mut picked = self.connecting.remove(&spec).unwrap_or_default();
+    picked.retain(|id| self.state.tabs.index(*id).is_some());
+    let restoring = self
+      .state
+      .tabs
+      .open()
+      .iter()
+      .any(|tab| tab.waits_for(&spec));
+    match opened {
+      Ok(link) if !picked.is_empty() => {
+        let id = self.open_runner(link);
+        for tab in picked {
+          self.select_runner(tab, id);
         }
       }
-    });
+      Ok(link) => {
+        if restoring || self.state.tabs.all_projects() {
+          self.add_runner(link);
+        }
+      }
+      Err(_) if !picked.is_empty() && !started => {
+        self.connecting.insert(spec.clone(), picked);
+        self.dial(spec, true);
+      }
+      Err(err) => {
+        self.connection_failed(&spec);
+        if restoring || !picked.is_empty() {
+          self.toast(format!("{}: {err:#}", runner_name(&spec)), true);
+        } else {
+          log::debug!("not showing {}: {err:#}", spec.root.display());
+        }
+        self.failed.insert(spec, Instant::now());
+      }
+    }
+  }
+
+  fn connection_failed(&mut self, spec: &RunnerSpec) {
+    // A projects tab survives, but its selection now targets another runner.
+    let lost_focus = self.state.tab().waits_for(spec);
+    self.state.tabs.unavailable(spec);
+    self.project_lost(&runner_name(spec), lost_focus);
   }
 
   /// The runners found running: each one not shown yet is shown.
   pub(super) fn found(&mut self, running: Vec<RunnerSpec>) {
     if !self.state.tabs.all_projects() {
       return;
-    }
-    for tab in &mut self.state.tabs.open {
-      if tab
-        .rediscover
-        .as_ref()
-        .is_some_and(|(spec, _)| !running.contains(spec))
-      {
-        tab.rediscover = None;
-      }
     }
     let now = Instant::now();
     self.failed.retain(|_, at| now.duration_since(*at) < RETRY);
@@ -1157,6 +1211,655 @@ pub(super) fn discover(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::console::{
+    app::Open, modal::config_error::ConfigErrorModal, reopen::Reopen,
+  };
+
+  #[tokio::test]
+  async fn a_failed_projects_restore_cannot_redirect_a_shortcut() {
+    use crate::{
+      console::app::{ConsoleMsg, Setup, start},
+      kernel::{kernel::Kernel, kernel_message::KernelCommand},
+      term::{
+        Geometry,
+        key::{Key, KeyCode},
+      },
+    };
+
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    let config = Arc::new(Config::make_default());
+    let ctx =
+      crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+    let link = Link::open(None, crate::mprocs::mprocs::local_connector(ctx))
+      .await
+      .unwrap();
+    let started = start(Setup {
+      keymap: config.keymap.build(),
+      config,
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      open: Open::Runner(link),
+      follow_user_config: false,
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let check = ConsoleMsg::new(move |app| {
+      let spec = RunnerSpec {
+        kind: crate::runner::RunnerKind::Project,
+        root: "/slow".into(),
+      };
+      let survivor = app.runners[0].id;
+      app.tab_action(Action::CopyTab);
+      app.toggle_all_projects();
+      app.discovery.take().unwrap().abort();
+      app.state.tab_mut().waiting = Some(Spot {
+        runner: spec.clone(),
+        select: Some("web".into()),
+      });
+      app.handle_key(Key::parse("<C-a>").unwrap());
+      app.handle_key(KeyCode::Char('t').into());
+      assert!(app.state.pending.is_active());
+      app.connection_failed(&spec);
+      assert_eq!(app.focused().unwrap().id, survivor);
+      assert!(!app.state.pending.is_active());
+      app.handle_key(KeyCode::Char('x').into());
+      assert!(app.modal.is_some());
+      app.handle_key(KeyCode::Esc.into());
+      assert!(app.modal.is_none());
+      let _ = tx.send(());
+    });
+    started.app.send(AppMsg::Post(check)).unwrap();
+    rx.await.unwrap();
+    pc.send(KernelCommand::Quit);
+    kernel.await.unwrap();
+  }
+
+  /// Runs `check` on a console that started with no runner, given links
+  /// to a runner of no project, and of `/none/a` and `/none/b`.
+  async fn on_an_empty_console(
+    check: impl FnOnce(&mut App, [Link; 3]) + Send + 'static,
+  ) {
+    use crate::{
+      console::app::{ConsoleMsg, Setup, start},
+      kernel::{kernel::Kernel, kernel_message::KernelCommand},
+      term::Geometry,
+    };
+
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    let config = Arc::new(Config::make_default());
+    let open = async |root: Option<&str>| {
+      let ctx =
+        crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+      let spec = root.map(|root| RunnerSpec {
+        kind: crate::runner::RunnerKind::Project,
+        root: root.into(),
+      });
+      let connector = crate::mprocs::mprocs::local_connector(ctx);
+      Link::open(spec, connector).await.unwrap()
+    };
+    let links = [
+      open(None).await,
+      open(Some("/none/a")).await,
+      open(Some("/none/b")).await,
+    ];
+    let started = start(Setup {
+      keymap: config.keymap.build(),
+      config: config.clone(),
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      open: Open::Tabs(Reopen::default()),
+      follow_user_config: false,
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let check = ConsoleMsg::new(move |app| {
+      check(app, links);
+      let _ = tx.send(());
+    });
+    started.app.send(AppMsg::Post(check)).unwrap();
+    rx.await.expect("the check failed");
+    pc.send(KernelCommand::Quit);
+    kernel.await.unwrap();
+  }
+
+  fn press(app: &mut App, keys: &str) {
+    for key in keys.chars() {
+      app.handle_key(crate::term::key::KeyCode::Char(key).into());
+    }
+  }
+
+  fn press_esc(app: &mut App) {
+    app.handle_key(crate::term::key::KeyCode::Esc.into());
+  }
+
+  fn drawn(app: &mut App) -> String {
+    app.render();
+    let frame = app.handle.load();
+    (0..frame.size.height)
+      .map(|row| frame.row_text(row, 0, frame.size.width) + "\n")
+      .collect()
+  }
+
+  /// Opens `link` in the active tab, as picking its project does.
+  fn show(app: &mut App, link: Link) -> RunnerId {
+    let id = app.add_runner(link);
+    app.select_runner(app.state.tab().id, id);
+    id
+  }
+
+  fn lose(app: &mut App, id: RunnerId) {
+    app.runner_mut(id).unwrap().lost = Some(Lost(None));
+    app.let_go();
+  }
+
+  #[tokio::test]
+  async fn a_console_goes_on_without_runners() {
+    on_an_empty_console(|app, [_, a, b]| {
+      // Its first picture waited for nothing.
+      let text = app.handle.load().row_text(3, 0, 80);
+      assert!(text.contains("No project is open."), "{text}");
+      assert!(!app.is_mprocs());
+      for action in [
+        Action::ShowAddTask,
+        Action::ShowReload,
+        Action::ShowSave,
+        Action::ShowTaskMenu,
+        Action::ShowMainMenu,
+        Action::RestartAll,
+        Action::CopyTab,
+        Action::NewTab,
+        Action::CloseTab,
+      ] {
+        app.handle_action(action);
+        app.modal = None;
+        drawn(app);
+      }
+      assert!(!app.stop && app.state.tabs.open().len() == 1);
+
+      let a = show(app, a);
+      app.handle_action(Action::CopyTab);
+      app.handle_action(Action::Zoom);
+      lose(app, a);
+      assert!(!app.stop && app.runners.is_empty());
+      assert_eq!(app.state.tabs.open().len(), 1);
+      assert!(drawn(app).contains("Press Esc to continue."));
+      press_esc(app);
+      assert!(app.modal.is_none());
+      assert!(drawn(app).contains("No project is open."));
+      // The keys are those of the list again, and another can be opened.
+      assert_eq!(app.state.tab().scope, Scope::Tasks);
+      let b = show(app, b);
+      assert_eq!(app.focused().unwrap().id, b);
+
+      // Every project, of which there is none.
+      app.toggle_all_projects();
+      app.discovery.take().unwrap().abort();
+      lose(app, b);
+      press_esc(app);
+      assert!(drawn(app).contains("No projects are running."));
+      app.toggle_all_projects();
+      assert_eq!(app.state.tab().listing, Listing::Empty);
+      assert!(!app.stop);
+      press(app, "q");
+      assert!(app.stop, "there is nothing to ask about");
+    })
+    .await;
+  }
+
+  #[tokio::test]
+  async fn a_quit_closes_the_console_whatever_its_tabs_show() {
+    on_an_empty_console(|app, [_, a, b]| {
+      app.handle_action(Action::CopyTab);
+      show(app, a);
+      app.handle_action(Action::CopyTab);
+      let b = show(app, b);
+      // With no project to stop, it asks for the sake of the other tabs.
+      app.tab_action(Action::SelectTab { index: 0 });
+      for action in [Action::ShowQuit, Action::Quit, Action::Down] {
+        app.handle_action(action);
+        let text = drawn(app);
+        assert!(text.contains("leave everything running"), "{text}");
+        assert!(!text.contains("stop this runner"), "{text}");
+        press_esc(app);
+        assert!(!app.stop && app.modal.is_none());
+      }
+      app.tab_action(Action::SelectTab { index: 2 });
+      app.handle_action(Action::Quit);
+      assert!(!app.stop);
+      lose(app, b);
+      assert!(app.stop);
+    })
+    .await;
+  }
+
+  /// The runner is gone before it answers: the request fails first, then
+  /// the watch ends.
+  #[tokio::test]
+  async fn a_quit_without_an_answer_still_closes_the_console() {
+    use crate::{
+      console::app::{ConsoleMsg, HostMsg, Setup, start},
+      kernel::{kernel::Kernel, kernel_message::KernelCommand},
+      term::Geometry,
+    };
+
+    let kernel = Kernel::new();
+    let pc = kernel.context();
+    let kernel = tokio::spawn(kernel.run());
+    let config = Arc::new(Config::make_default());
+    let ctx =
+      crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
+    let spec = RunnerSpec {
+      kind: crate::runner::RunnerKind::Project,
+      root: "/none/a".into(),
+    };
+    let connector = crate::mprocs::mprocs::local_connector(ctx);
+    let link = Link::open(Some(spec), connector).await.unwrap();
+    pc.send(KernelCommand::Quit);
+    kernel.await.unwrap();
+
+    let mut started = start(Setup {
+      keymap: config.keymap.build(),
+      config,
+      geometry: Geometry::cells(80, 16),
+      caps: Default::default(),
+      open: Open::Tabs(Reopen::default()),
+      follow_user_config: false,
+    });
+    let on_console = async |f: fn(&mut App) -> bool| {
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      let msg = ConsoleMsg::new(move |app| tx.send(f(app)).unwrap());
+      started.app.send(AppMsg::Post(msg)).unwrap();
+      rx.await.unwrap()
+    };
+    let quit = ConsoleMsg::new(move |app| {
+      let id = show(app, link);
+      // It tells of the loss only when the test does.
+      app.runner(id).unwrap().watch.abort();
+      app.handle_action(Action::Quit);
+    });
+    started.app.send(AppMsg::Post(quit)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !on_console(|app| app.state.toast.is_some()).await {
+      assert!(tokio::time::Instant::now() < deadline, "the quit went in");
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let lost = ConsoleMsg::new(|app| {
+      app.runners[0].lost = Some(Lost(None));
+    });
+    started.app.send(AppMsg::Post(lost)).unwrap();
+    let ended = async {
+      loop {
+        if let HostMsg::Exit(ended) = started.host.recv().await.unwrap() {
+          return ended;
+        }
+      }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+    assert!(matches!(ended, Ok(Ended::Left)));
+  }
+
+  fn list(app: &mut App, id: RunnerId, tasks: &[usize]) {
+    let after = std::iter::once(None).chain(tasks.iter().copied().map(Some));
+    let tasks = tasks
+      .iter()
+      .zip(after)
+      .map(|(id, after)| listed(*id, after));
+    app.replace_tasks(id, tasks.collect(), Vec::new());
+  }
+
+  fn selected(app: &App) -> &str {
+    app.state.tab().tasks.selected().unwrap().0.as_str()
+  }
+
+  /// What the tab was on is selected once it is listed, unless the user
+  /// went elsewhere by then.
+  #[tokio::test]
+  async fn a_late_list_does_not_take_the_selection_back() {
+    on_an_empty_console(|app, [_, a, b]| {
+      let moves: [fn(&mut App); 4] = [
+        |app| app.handle_action(Action::NextTask),
+        |app| app.state.tab_mut().tasks.click(1),
+        |app| app.state.tab_mut().tasks.select_row(1),
+        |_| (),
+      ];
+      app.toggle_all_projects();
+      app.discovery.take().unwrap().abort();
+      let mut a = show(app, a);
+      let b = app.add_runner(b);
+      list(app, b, &[1]);
+      for (index, go) in moves.into_iter().enumerate() {
+        list(app, a, &[1, 2]);
+        app.state.tab_mut().tasks.select_path("a/t2");
+        // Its list is gone for now, and the cursor on its project.
+        let link = app.runner(a).unwrap().link.clone();
+        app.relink(a, link);
+        a = app.runners[0].id;
+        assert_eq!(selected(app), "a");
+        assert_eq!(app.state.tab().selected_remote().unwrap(), "t2");
+        // Another list coming in changes nothing.
+        list(app, b, &[1, 3]);
+        assert_eq!(app.state.tab().selected_remote().unwrap(), "t2");
+        go(app);
+        let at = selected(app).to_owned();
+        list(app, a, &[1, 2]);
+        let want = if index == 3 { "a/t2" } else { &at };
+        assert_eq!(selected(app), want);
+        assert_eq!(at == "a", index == 3, "{at}");
+      }
+      // One that is not there any more is not waited for.
+      let link = app.runner(a).unwrap().link.clone();
+      app.relink(a, link);
+      let a = app.runners[0].id;
+      list(app, a, &[1]);
+      assert_eq!(app.state.tab().selected_remote(), None);
+      list(app, a, &[1, 2]);
+      assert_eq!(selected(app), "a");
+    })
+    .await;
+  }
+
+  /// A dialog adds to the project it was opened for, and leaves the tasks
+  /// of the one the tab went on to alone.
+  #[tokio::test]
+  async fn a_task_is_selected_only_where_its_project_is_shown() {
+    on_an_empty_console(|app, [_, a, b]| {
+      let a = show(app, a);
+      app.handle_action(Action::CopyTab);
+      let first = app.state.tab().id;
+      list(app, a, &[1, 2]);
+      // Any that stays when the focus moves.
+      let err = anyhow::anyhow!("bad");
+      let modal = ConfigErrorModal::new(&err, std::path::Path::new("/"));
+      app.open_for(a, Box::new(modal));
+      let dialog = app.modal_seq;
+      let b = app.add_runner(b);
+      list(app, b, &[1, 2]);
+      app.select_runner(first, b);
+      assert!(app.modal_seq == dialog && app.modal.is_some());
+      assert_eq!(selected(app), "t1");
+      app.issued(dialog, a, Ok(()), Some("t2".into()));
+      assert_eq!(selected(app), "t1", "it is the other project's");
+      // That closed it.
+      assert!(drawn(app).contains("Switched to b."));
+      press(app, "x");
+      assert!(app.modal.is_some());
+      press_esc(app);
+      assert!(app.modal.is_none());
+      // In the view of every project too, under its own.
+      app.toggle_all_projects();
+      app.discovery.take().unwrap().abort();
+      app.issued(app.modal_seq, a, Ok(()), Some("t2".into()));
+      assert_eq!(selected(app), "a/t2");
+      // The answer may come before the task does: the selection stays, and
+      // not on the project, until it is there.
+      app.issued(app.modal_seq, a, Ok(()), Some("t3".into()));
+      assert_eq!(selected(app), "a/t2");
+      app.upsert(a, Listed::Task(Box::new(listed(3, Some(2)))));
+      assert_eq!(selected(app), "a/t3");
+    })
+    .await;
+  }
+
+  /// Another button leaves a drag in the terminal as it is: its release
+  /// still has to get there.
+  #[tokio::test]
+  async fn only_the_left_button_ends_a_left_drag() {
+    use crate::term::{
+      key::KeyMods,
+      mouse::{MouseButton, MouseEvent, MouseEventKind},
+    };
+    on_an_empty_console(|app, _| {
+      let press = Some((app.state.tab().id, 1));
+      app.pane_press = press;
+      let mut mouse = |kind| {
+        app.handle_mouse(MouseEvent {
+          kind,
+          x: 60,
+          y: 8,
+          mods: KeyMods::NONE,
+        });
+        app.pane_press
+      };
+      assert_eq!(mouse(MouseEventKind::Down(MouseButton::Right)), press);
+      assert_eq!(mouse(MouseEventKind::Up(MouseButton::Right)), press);
+      assert_eq!(mouse(MouseEventKind::Up(MouseButton::Left)), None);
+    })
+    .await;
+  }
+
+  /// The tab was closed as its project was lost, so it waits for one that
+  /// is open.
+  #[tokio::test]
+  async fn a_restored_tab_uses_the_open_connection() {
+    on_an_empty_console(|app, [_, a, _]| {
+      let spec = a.runner().unwrap().clone();
+      let a = show(app, a);
+      app.state.tabs.copy_current();
+      app.toggle_all_projects();
+      app.discovery.take().unwrap().abort();
+      app.state.tab_mut().waiting = Some(Spot {
+        runner: spec,
+        select: None,
+      });
+      app.resume_connections();
+      app.discovery.take().unwrap().abort();
+      assert!(app.connecting.is_empty());
+      assert_eq!(app.focused().unwrap().id, a);
+    })
+    .await;
+  }
+
+  /// A connection made in the background is the user's as soon as they
+  /// pick the project.
+  #[tokio::test]
+  async fn a_project_picked_while_it_connects_reports_back() {
+    on_an_empty_console(|app, [..]| {
+      let spec = RunnerSpec {
+        kind: crate::runner::RunnerKind::Project,
+        root: "/none/c".into(),
+      };
+      let text = |app: &App| app.state.toast.as_ref().map(|t| t.text.clone());
+      let failed = || Err(anyhow::anyhow!("no answer"));
+      app.connecting.insert(spec.clone(), Default::default());
+      app.dialed(spec.clone(), false, failed());
+      assert_eq!(text(app), None, "nobody asked for it");
+
+      app.connecting.insert(spec.clone(), Default::default());
+      app.connect(spec.clone(), true);
+      assert_eq!(text(app).unwrap(), "Opening c…");
+      app.dialed(spec.clone(), true, failed());
+      assert_eq!(text(app).unwrap(), "c: no answer");
+      assert!(app.connecting.is_empty());
+    })
+    .await;
+  }
+
+  /// A binding of `tui.on` acts on tasks the active tab does not show.
+  #[tokio::test]
+  async fn a_name_is_free_on_the_runner_not_in_the_tab() {
+    on_an_empty_console(|app, [_, a, b]| {
+      let a = show(app, a);
+      let mut task = listed(1, None);
+      task.info.label = Some("web".into());
+      app.upsert(a, Listed::Task(Box::new(task)));
+      app.handle_action(Action::CopyTab);
+      show(app, b);
+      assert!(app.state.tab().tasks.iter().next().is_none());
+      assert_ne!(app.unique_label(a, "web", None), "web");
+      assert_eq!(app.unique_label(a, "api", None), "api");
+      let own = app.shared_task(a, TaskId(1)).unwrap().id;
+      assert_eq!(app.unique_label(a, "web", Some(own)), "web");
+      assert_ne!(app.unique_path(a, "t1"), "t1");
+    })
+    .await;
+  }
+
+  /// The runner behind every tab is stopped in an update, while another
+  /// is still being restarted.
+  #[tokio::test]
+  async fn an_update_can_stop_the_last_runner_shown() {
+    use crate::{
+      binary::{Build, FileStamp},
+      console::modal::{
+        modal::{Modal, ModalResult},
+        update::{How, Switch, UpdateEvent, UpdateModal},
+      },
+      dekit::update::{Found, FoundClient, FoundRunner, Release},
+      term::key::KeyCode,
+    };
+    on_an_empty_console(|app, [_, a, b]| {
+      let spec = a.runner().unwrap().clone();
+      let next = || {
+        let stamp = FileStamp {
+          size: 1,
+          modified_ms: 0,
+        };
+        let version = "1.0.0".to_string();
+        Ok(Some(Build { version, stamp }))
+      };
+      let runner = |link: &Link| FoundRunner {
+        runner: link.runner().unwrap().clone(),
+        version: "0.1.0".into(),
+        binary: "/none/dekit".into(),
+        next: next(),
+      };
+      let found = Found {
+        runners: vec![runner(&a), runner(&b)],
+        client: FoundClient {
+          binary: "/none/dekit".into(),
+          version: "0.1.0".into(),
+          next: next(),
+          release: Release::Current,
+        },
+      };
+      let mut dialog = UpdateModal::new();
+      dialog.update(UpdateEvent::Found(Ok(found)));
+      // Both are on their way.
+      let step = dialog.handle_key(&KeyCode::Enter.into());
+      assert!(matches!(step, ModalResult::Update(_)));
+      let a = show(app, a);
+      app.handle_action(Action::CopyTab);
+      app.open(Box::new(dialog));
+      app.update_modal = app.modal_seq;
+      let seq = app.modal_seq;
+      app.updating = 2;
+      app.runner_mut(a).unwrap().lost = Some(Lost(None));
+      let switch = Switch {
+        runner: spec,
+        binary: "/none/dekit".into(),
+        how: How::Stop,
+      };
+      app.runner_updated(seq, switch, Ok(()), None);
+      app.let_go();
+      assert!(!app.stop, "left with a restart under way");
+      assert!(app.modal_at(seq).is_some() && app.is_updating());
+      assert!(app.runners.is_empty());
+      drawn(app);
+
+      // The new console has no project open either.
+      let reopen = app.to_reopen("Updated".into());
+      let empty = TabView {
+        all_projects: false,
+        at: None,
+      };
+      assert_eq!((reopen.tabs, reopen.active), (vec![empty], 0));
+    })
+    .await;
+  }
+
+  /// A project that answers late takes the tab over from under whatever
+  /// the user went on with.
+  #[tokio::test]
+  async fn a_late_switch_pauses_what_it_cuts_off() {
+    on_an_empty_console(|app, [_, a, b]| {
+      let paused = |app: &mut App| {
+        let text = drawn(app);
+        let paused = text.contains("Press Esc to continue.");
+        assert_eq!(paused, text.contains("Switched to "), "{text}");
+        paused
+      };
+      let spare = b.clone();
+      show(app, a.clone());
+      // Nothing was under way.
+      show(app, b);
+      assert!(!paused(app));
+
+      // A dialog of the project left, which nothing shows any more.
+      press(app, "a");
+      assert!(app.modal.is_some());
+      let now = show(app, a.clone());
+      assert_eq!(app.runners.len(), 1);
+      assert!(paused(app));
+      press(app, "xq");
+      assert!(paused(app));
+      press_esc(app);
+      assert!(app.modal.is_none());
+      assert_eq!(app.focused().unwrap().id, now);
+
+      // A binding half typed.
+      app.handle_key(crate::term::key::Key::parse("<C-a>").unwrap());
+      press(app, "t");
+      assert!(app.state.pending.is_active());
+      show(app, spare.clone());
+      assert!(paused(app) && !app.state.pending.is_active());
+      press_esc(app);
+
+      // A menu acts on whatever is selected.
+      press(app, "p");
+      show(app, a);
+      assert!(paused(app));
+      press_esc(app);
+
+      // A dialog of a project that another tab still shows goes on.
+      app.handle_action(Action::CopyTab);
+      let of = app.focused().unwrap().id;
+      press(app, "a");
+      let seq = app.modal_seq;
+      show(app, spare);
+      assert!(app.modal_at(seq).is_some());
+      assert_eq!(app.modal_runner, Some(of));
+    })
+    .await;
+  }
+
+  /// `tui.on` can switch tabs at any time.
+  #[tokio::test]
+  async fn an_update_dialog_outlives_a_switch_of_tabs() {
+    use crate::console::modal::update::UpdateModal;
+    on_an_empty_console(|app, [_, a, b]| {
+      show(app, a);
+      app.handle_action(Action::CopyTab);
+      show(app, b);
+      app.open(Box::new(UpdateModal::new()));
+      app.update_modal = app.modal_seq;
+      let seq = app.modal_seq;
+      app.handle_action(Action::NextTab);
+      assert!(app.modal_at(seq).is_some(), "it gets no more replies");
+      assert!(app.is_updating());
+    })
+    .await;
+  }
+
+  #[tokio::test]
+  async fn the_last_tab_of_mprocs_stays() {
+    on_an_empty_console(|app, [own, ..]| {
+      let own = show(app, own);
+      assert!(app.is_mprocs());
+      assert!(!app.offers(&Action::CloseTab));
+      app.handle_action(Action::CloseTab);
+      assert!(!app.stop);
+      app.handle_action(Action::CopyTab);
+      assert!(app.offers(&Action::CloseTab));
+      app.handle_action(Action::CloseTab);
+      assert!(!app.stop && app.state.tabs.open().len() == 1);
+      // It goes with its tasks.
+      lose(app, own);
+      assert!(app.stop);
+    })
+    .await;
+  }
 
   /// The console follows the runner's list from its events: a task
   /// added in the middle, a change that moves nothing, a move, and a
@@ -1181,14 +1884,13 @@ mod tests {
       crate::dekit::server::ServerCtx::local(pc.clone(), config.clone());
     let link =
       Link::open(None, crate::mprocs::mprocs::local_connector(ctx)).await;
-    let Started { screen, .. } = start(Setup {
+    let Started { screen, app, .. } = start(Setup {
       keymap: config.keymap.build(),
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps: Default::default(),
-      links: vec![link.unwrap()],
+      open: Open::Runner(link.unwrap()),
       follow_user_config: false,
-      view: Default::default(),
     });
     // The names down the list, as drawn.
     let listed = || {
@@ -1245,6 +1947,55 @@ mod tests {
     })
     .await;
     shows(&["renamed", "alpha"]).await;
+
+    // Both projections point at the same updated record. Browsing in
+    // move mode must neither attach the other PTY nor clear its mark.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let check = super::super::edit::ConsoleMsg::new(move |app| {
+      app.tab_action(Action::CopyTab);
+      app.handle_action(Action::SelectTask { index: 0 });
+      app.sync_pane();
+      let first = app.state.current_task().unwrap().clone();
+      app.tab_action(Action::PrevTab);
+      app.handle_action(Action::SelectTask { index: 1 });
+      app.handle_action(Action::Zoom);
+      app.sync_pane();
+      app.update_task(first.runner, first.remote, |task| task.attention = true);
+      let data = &app.shared_task(first.runner, first.remote).unwrap().data;
+      assert!(app.state.tabs.open().iter().all(|tab| {
+        Arc::ptr_eq(&tab.tasks.task(first.id).unwrap().data, data)
+      }));
+      let geometry = app.pane_geometry();
+      let panes = app.panes;
+      app.tab_action(Action::MoveTab);
+      app.tab_action(Action::NextTab);
+      app.sync_pane();
+      assert_eq!(app.pane_geometry(), geometry);
+      assert_eq!(app.panes, panes);
+      assert!(
+        app
+          .shared_task(first.runner, first.remote)
+          .unwrap()
+          .attention
+      );
+      app.render();
+      let frame = app.handle.load();
+      let title = frame.row_text(0, 0, frame.size.width);
+      assert!(
+        title.contains("MOVE") && title.contains("renamed !"),
+        "{title}"
+      );
+      app.handle_key(crate::term::key::KeyCode::Enter.into());
+      assert!(
+        !app
+          .shared_task(first.runner, first.remote)
+          .unwrap()
+          .attention
+      );
+      let _ = tx.send(());
+    });
+    app.send(AppMsg::Post(check)).unwrap();
+    rx.await.unwrap();
 
     pc.send(KernelCommand::Quit);
     tokio::time::timeout(Duration::from_secs(5), kernel)
@@ -1342,9 +2093,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps: Default::default(),
-      links: vec![link.unwrap()],
+      open: Open::Runner(link.unwrap()),
       follow_user_config: false,
-      view: Default::default(),
     });
     // A second view on the same runner must not duplicate event bindings.
     app.send(AppMsg::Action(Action::CopyTab)).unwrap();
@@ -1431,9 +2181,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps: Default::default(),
-      links,
+      open: Open::Runner(links.pop().unwrap()),
       follow_user_config: false,
-      view: Default::default(),
     });
     let listed = || {
       let frame = screen.load();
@@ -1510,12 +2259,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps: Default::default(),
-      links: vec![link.unwrap()],
+      open: Open::Runner(link.unwrap()),
       follow_user_config: false,
-      view: crate::console::reopen::View {
-        select: Some("bravo".to_string()),
-        ..Default::default()
-      },
     });
     let on_console = async |f: fn(&mut App) -> (usize, Option<String>)| {
       let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1536,9 +2281,13 @@ mod tests {
 
     // All in one message, so no list comes in between.
     let shown_again = on_console(|app| {
+      app.state.tab_mut().tasks.select_path("bravo");
       let runner = &app.runners[0];
       app.relink(runner.id, runner.link.clone());
-      (app.state.tab().tasks.iter().count(), app.selected_remote())
+      (
+        app.state.tab().tasks.iter().count(),
+        app.state.tab().selected_remote(),
+      )
     });
     assert_eq!(shown_again.await, (0, bravo.clone()));
     // Under a group of its own too, and when shown again before its list
@@ -1552,7 +2301,10 @@ mod tests {
         let runner = &app.runners[0];
         app.relink(runner.id, runner.link.clone());
       }
-      (app.state.tab().tasks.iter().count(), app.selected_remote())
+      (
+        app.state.tab().tasks.iter().count(),
+        app.state.tab().selected_remote(),
+      )
     });
     assert_eq!(twice.await, (0, bravo));
 
@@ -1618,9 +2370,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps,
-      links,
+      open: Open::Runner(links.pop().unwrap()),
       follow_user_config: false,
-      view: Default::default(),
     });
     // Each name down the list as drawn, '*' on the selected row.
     let drawn = || {
@@ -1723,9 +2474,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps: TermCaps::default(),
-      links: vec![first],
+      open: Open::Runner(first),
       follow_user_config: false,
-      view: Default::default(),
     });
     // The root of each project down the list, the path selected, and
     // how many of the runners' lists are in, each with one task.
@@ -1899,9 +2649,8 @@ mod tests {
       config: config.clone(),
       geometry: Geometry::cells(80, 16),
       caps,
-      links: vec![link.unwrap()],
+      open: Open::Runner(link.unwrap()),
       follow_user_config: false,
-      view: Default::default(),
     });
     // Each name down the list as drawn, and whether its row is selected.
     let drawn = || {

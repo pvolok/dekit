@@ -33,6 +33,11 @@ pub fn render_term(
   let active = state.tab().scope.is_term();
   let style = theme.block.panel(active);
 
+  if state.tab().waiting.is_some() {
+    style.draw(grid, area).title(" Connecting… ", style.title);
+    return;
+  }
+
   match state.tab().tasks.selected() {
     Some((_, Node::Task(_))) => (),
     Some((path, Node::Group(group))) => {
@@ -282,35 +287,38 @@ mod tests {
     let mut tree = TaskTree::new();
     tree.add(
       TaskView {
-        id: TaskId(1),
-        runner: RunnerId(1),
-        remote: TaskId(1),
-        label: None,
         path: Arc::new(TaskPath::new("api").unwrap()),
-        kind: TaskKind::Service,
-        status: TaskState::Ready,
-        wanted: true,
-        live: true,
-        spec: None,
-        changes: None,
-        base: None,
-        origin: None,
-        moved: false,
-        attention: false,
-        progress: None,
+        data: Arc::new(crate::console::task_view::TaskData {
+          id: TaskId(1),
+          runner: RunnerId(1),
+          remote: TaskId(1),
+          label: None,
+          kind: TaskKind::Service,
+          status: TaskState::Ready,
+          wanted: true,
+          live: true,
+          spec: None,
+          changes: None,
+          base: None,
+          origin: None,
+          moved: false,
+          attention: false,
+          progress: None,
+        }),
       },
       None,
     );
     let state = State {
       tabs: {
-        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        let mut tabs = crate::console::tabs::Tabs::new(
+          crate::console::tabs::Listing::One(RunnerId(1)),
+        );
         tabs.current_mut().tasks = tree;
         tabs.current_mut().scope = Scope::Term;
         tabs
       },
       hide_keymap_window: true,
       pending: Default::default(),
-      quitting: false,
       header: Default::default(),
       hover: None,
       toast: None,

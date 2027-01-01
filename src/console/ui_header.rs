@@ -11,13 +11,14 @@ const LOGO: &str = " ≡ dekit ";
 /// How far a hovered cell's background moves toward the text color.
 const HOVER: u8 = 24;
 
-pub struct TabLabel<'a> {
+pub struct TabLabel {
   pub number: String,
-  pub project: &'a str,
+  pub project: String,
   pub title: String,
+  pub attention: bool,
 }
 
-impl TabLabel<'_> {
+impl TabLabel {
   fn width(&self) -> usize {
     // Outer padding, number, project and optional title.
     2 + self.number.len()
@@ -25,6 +26,7 @@ impl TabLabel<'_> {
       + self.project.width()
       + usize::from(!self.title.is_empty())
       + self.title.width()
+      + usize::from(self.attention) * 2
   }
 
   fn draw(&self, grid: &mut Grid, hit: Rect, style: Style, theme: &Theme) {
@@ -39,18 +41,26 @@ impl TabLabel<'_> {
       &self.number,
       number,
     );
+    if self.attention && cells.width >= 2 {
+      let mark = cells.take_right(2);
+      grid.draw_text(
+        mark,
+        " !",
+        style.fg(theme.tasks.attention.into()).set_bold(true),
+      );
+    }
     cells.take_left(1);
 
     // Leave room for the task even when the project name is long.
     let project = style.fg(theme.block.header_project.into());
     if self.title.is_empty() || cells.width < 3 {
-      draw_name(grid, cells, self.project, project);
+      draw_name(grid, cells, &self.project, project);
       return;
     }
     let available = cells.width as usize - 1;
     let reserved = self.title.width().min(available.div_ceil(2));
     let width = self.project.width().min(available - reserved);
-    draw_name(grid, cells.take_left(width as u16), self.project, project);
+    draw_name(grid, cells.take_left(width as u16), &self.project, project);
     cells.take_left(1);
     draw_name(grid, cells, &self.title, style);
   }
@@ -63,11 +73,29 @@ fn draw_name(grid: &mut Grid, mut cells: Rect, name: &str, style: Style) {
   grid.draw_text(cells, name, style);
 }
 
+/// Give short labels their natural width, then share the rest among long
+/// ones. Drawing order should not decide which titles get cut off.
+fn tab_widths(tabs: &[TabLabel], mut available: usize) -> Vec<usize> {
+  let mut widths: Vec<_> = tabs.iter().map(TabLabel::width).collect();
+  if widths.iter().sum::<usize>() > available {
+    let mut order: Vec<_> = (0..tabs.len()).collect();
+    order.sort_unstable_by_key(|&i| widths[i]);
+    for (n, index) in order.into_iter().enumerate() {
+      widths[index] = widths[index].min(available / (tabs.len() - n));
+      available -= widths[index];
+    }
+  }
+  widths
+}
+
 /// What the header bar shows: the runner in focus, and the dekit versions
 /// of it and of the console.
 pub struct HeaderInfo<'a> {
   pub runner: Option<&'a RunnerSpec>,
-  pub tabs: &'a [TabLabel<'a>],
+  /// Whether there is a dekit to update, as in `dekit mprocs` there is
+  /// not.
+  pub updates: bool,
+  pub tabs: &'a [TabLabel],
   pub active: usize,
   pub moving: bool,
   /// The runner's own dekit version.
@@ -150,8 +178,7 @@ pub fn render_header(
   } else {
     0
   });
-  // `dekit mprocs` is no dekit to update.
-  hits.version = (version_fits && info.runner.is_some()).then_some(right_area);
+  hits.version = (version_fits && info.updates).then_some(right_area);
   let lit = hits.version.is_some_and(hovered);
   for (s, style) in &right {
     let mut style = *style;
@@ -193,28 +220,30 @@ pub fn render_header(
     // full labels fit they take only their own width.
     let plus = if line.width >= 8 { 3 } else { 0 };
     let available = (line.width - plus) as usize;
-    let count = info.tabs.len().min((available / 12).max(1));
+    let total = info.tabs.len();
     let count = if tabs_w <= available {
-      info.tabs.len()
+      total
     } else {
-      count
+      (available.saturating_sub(2) / 12).clamp(1, total)
     };
-    let first = (info.active + 1).saturating_sub(count);
-    let mut remaining = available - (count - 1);
-    for index in first..first + count {
-      if index > first {
+    let first = info.active.saturating_sub(count / 2).min(total - count);
+    let end = first + count;
+    let left = first > 0 && available > 3;
+    let right = end < total && available > 3;
+    let budget =
+      available - usize::from(left) - usize::from(right) - (count - 1);
+    let widths = tab_widths(&info.tabs[first..end], budget);
+    if left {
+      grid.draw_text(line.take_left(1), "‹", dim);
+    }
+    for (offset, width) in widths.into_iter().enumerate() {
+      let index = first + offset;
+      if offset > 0 {
         grid.draw_text(line.take_left(1), "│", dim);
       }
       let label = &info.tabs[index];
       let active = index == info.active;
-      let budget = if tabs_w <= available {
-        remaining
-      } else {
-        remaining / (first + count - index)
-      };
-      let width = budget.min(label.width());
       let hit = line.take_left(width as u16);
-      remaining -= width;
       let bg = if active {
         block.bg
       } else if hovered(hit) {
@@ -226,6 +255,9 @@ pub fn render_header(
       grid.fill_area(hit, ' ', style);
       label.draw(grid, hit, style, theme);
       hits.tabs.push((hit, index));
+    }
+    if right {
+      grid.draw_text(line.take_left(1), "›", dim);
     }
     if plus > 0 {
       let hit = line.take_left(plus);
@@ -300,6 +332,7 @@ mod tests {
   ) -> HeaderInfo<'a> {
     HeaderInfo {
       runner,
+      updates: runner.is_some(),
       tabs: &[],
       active: 0,
       moving: false,
@@ -331,17 +364,20 @@ mod tests {
     let tabs = [
       TabLabel {
         number: "1".into(),
-        project: "app",
+        project: "app".into(),
+        attention: false,
         title: "server".into(),
       },
       TabLabel {
         number: "2".into(),
-        project: "app",
+        project: "app".into(),
+        attention: false,
         title: "日誌".into(),
       },
       TabLabel {
         number: "3".into(),
-        project: "db",
+        project: "db".into(),
+        attention: false,
         title: "sql".into(),
       },
     ];
@@ -394,10 +430,56 @@ mod tests {
   }
 
   #[test]
+  fn spare_width_is_given_to_longer_labels_even_on_the_left() {
+    let label = |title: &str| TabLabel {
+      number: "1".into(),
+      project: "a".into(),
+      title: title.into(),
+      attention: false,
+    };
+    let long = label("a very long task");
+    let short = label("b");
+    assert_eq!(tab_widths(&[long, short], 25), [18, 7]);
+  }
+
+  #[test]
+  fn overflow_marks_bound_the_visible_tabs_and_keep_attention_visible() {
+    let tabs: Vec<_> = (1..=9)
+      .map(|i| TabLabel {
+        number: i.to_string(),
+        project: "project".into(),
+        title: "long task".into(),
+        attention: i == 4,
+      })
+      .collect();
+    let mut bar = grid(52);
+    let info = HeaderInfo {
+      tabs: &tabs,
+      active: 4,
+      ..app_info(None, None)
+    };
+    let hits = render_header(bar.area(), &mut bar, &info, &Theme::dark());
+    let line = row_text(&bar);
+    assert!(
+      line.contains("‹ 4") && line.contains("! │ 5") && line.contains("› + "),
+      "{line}"
+    );
+    assert_eq!(
+      hits.tabs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+      [3, 4, 5]
+    );
+    assert!(hits.tabs.iter().all(|(rect, index)| {
+      line.chars().nth(rect.x as usize + 1)
+        == char::from_digit(*index as u32 + 1, 10)
+    }));
+  }
+
+  #[test]
   fn short_names_fit_at_their_exact_width() {
     let label = TabLabel {
       number: "1".into(),
-      project: "a",
+      project: "a".into(),
+      attention: false,
       title: "b".into(),
     };
     let mut row = grid(label.width() as u16);
@@ -414,7 +496,8 @@ mod tests {
   fn a_long_project_leaves_the_task_visible() {
     let label = TabLabel {
       number: "2".into(),
-      project: "development",
+      project: "development".into(),
+      attention: false,
       title: "logs".into(),
     };
     let mut narrow = grid(14);
@@ -480,6 +563,7 @@ mod tests {
       &mut grid,
       &HeaderInfo {
         runner: Some(&runner),
+        updates: true,
         tabs: &[],
         active: 0,
         moving: false,

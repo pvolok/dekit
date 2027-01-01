@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -42,6 +43,9 @@ pub fn socket_connector(runner: RunnerSpec) -> Connector {
   })
 }
 
+/// How long a runner has to say hello once it is reached.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+
 type Reply = oneshot::Sender<anyhow::Result<Value>>;
 
 #[derive(Clone)]
@@ -58,6 +62,30 @@ struct Inner {
 }
 
 impl Link {
+  /// Connects to the runner of `spec`; with `start`, starts it when it is
+  /// not running.
+  pub async fn to_runner(
+    spec: RunnerSpec,
+    start: bool,
+  ) -> anyhow::Result<Link> {
+    let conn =
+      crate::runner::socket::connect_client_socket(&spec, start).await?;
+    Link::say_hello(spec, conn).await
+  }
+
+  async fn say_hello(
+    spec: RunnerSpec,
+    conn: (ConnSender, ConnReceiver),
+  ) -> anyhow::Result<Link> {
+    let connect = socket_connector(spec.clone());
+    tokio::time::timeout(
+      HELLO_TIMEOUT,
+      Link::open_with(Some(spec), connect, conn),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out connecting to the runner."))?
+  }
+
   /// Connects, and serves requests until the link is dropped.
   pub async fn open(
     runner: Option<RunnerSpec>,
@@ -68,7 +96,7 @@ impl Link {
   }
 
   /// `open`, with the first connection made already.
-  pub async fn open_with(
+  async fn open_with(
     runner: Option<RunnerSpec>,
     connect: Connector,
     (mut sender, mut receiver): (ConnSender, ConnReceiver),
@@ -314,4 +342,24 @@ pub fn is_code(err: &anyhow::Error, code: &str) -> bool {
   err
     .downcast_ref::<RpcError>()
     .is_some_and(|error| error.code == code)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test(start_paused = true)]
+  async fn a_silent_runner_cannot_hold_a_connection_open_forever() {
+    let spec = RunnerSpec {
+      kind: crate::runner::RunnerKind::Project,
+      root: "/slow".into(),
+    };
+    let (client, _silent_server) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(client);
+    let conn = (ConnSender::new(write), ConnReceiver::new(read));
+    let Err(err) = Link::say_hello(spec, conn).await else {
+      panic!("unexpected handshake")
+    };
+    assert!(err.to_string().contains("Timed out"));
+  }
 }

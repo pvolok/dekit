@@ -5,20 +5,19 @@
 use crate::binary;
 use crate::console::{
   host::Ended,
-  link::{Link, is_code, socket_connector},
+  link::{Link, is_code},
   modal::update::{How, Refusal, Switch, UpdateEvent, UpdateModal, UpdateStep},
-  reopen::{Reopen, View},
+  reopen::Reopen,
+  tabs::Tab,
 };
 use crate::dekit::update;
 use crate::protocol::codes;
-use crate::runner::RunnerSpec;
 
 use super::App;
 
 impl App {
   pub(super) fn show_update(&mut self) {
-    // `dekit mprocs` has its tasks in this very process.
-    if !self.has_project() {
+    if self.is_mprocs() {
       return;
     }
     self.open(Box::new(UpdateModal::new()));
@@ -60,7 +59,9 @@ impl App {
             let result = carry_out(&switch).await;
             // The runner started again is another one, to be followed anew.
             let link = match (&result, switch.how) {
-              (Ok(()), How::Restart) => Some(link(&switch.runner).await),
+              (Ok(()), How::Restart) => {
+                Some(Link::to_runner(switch.runner.clone(), false).await)
+              }
               _ => None,
             };
             move |app: &mut App| app.runner_updated(seq, switch, result, link)
@@ -72,7 +73,7 @@ impl App {
   }
 
   /// A runner is done being switched, restarted or stopped.
-  fn runner_updated(
+  pub(super) fn runner_updated(
     &mut self,
     seq: u64,
     Switch { runner, how, .. }: Switch,
@@ -99,16 +100,19 @@ impl App {
       || (self.modal.is_some() && self.modal_seq == self.update_modal)
   }
 
-  /// The runner and the path to go on with: those shown, or if that
-  /// runner was left stopped, another runner if there is one.
-  fn to_reopen(&self) -> Option<(RunnerSpec, Option<String>)> {
-    let focused = self.focused()?;
-    if focused.lost.is_some()
-      && let Some(other) = self.runners.iter().find(|r| r.lost.is_none())
-    {
-      return Some((other.link.runner().cloned()?, None));
+  /// Leaves stopped projects out. In place of the active tab, if it is
+  /// one of those, comes the next that is not, or the last.
+  pub(super) fn to_reopen(&self, toast: String) -> Reopen {
+    let tabs = &self.state.tabs;
+    let views = |tabs: &[Tab]| -> Vec<_> {
+      let tabs = tabs.iter();
+      tabs.filter_map(|tab| tab.view(&self.runners)).collect()
+    };
+    Reopen {
+      tabs: views(tabs.open()),
+      active: views(&tabs.open()[..tabs.active()]).len(),
+      toast: Some(toast),
     }
-    Some((focused.link.runner().cloned()?, self.selected_remote()))
   }
 
   /// Goes on in the dekit now at this one's path, if it runs, in place of
@@ -125,24 +129,10 @@ impl App {
           let why = format!("{err:#}");
           return app.tell_update(seq, UpdateEvent::NotReopened(why));
         }
-        let Some((runner, select)) = app.to_reopen() else {
-          // Every runner was stopped: `let_go` leaves.
-          app.modal = None;
-          return;
-        };
-        let view = View {
-          all_projects: app.state.tab().project.is_none(),
-          select,
-          toast: Some(toast),
-        };
-        app.exit(Ended::Reopen(Reopen { runner, view }));
+        app.exit(Ended::Reopen(app.to_reopen(toast)));
       }
     });
   }
-}
-
-async fn link(runner: &RunnerSpec) -> anyhow::Result<Link> {
-  Link::open(Some(runner.clone()), socket_connector(runner.clone())).await
 }
 
 async fn carry_out(switch: &Switch) -> Result<(), Refusal> {

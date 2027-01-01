@@ -29,9 +29,18 @@ If `update` itself fails, install again as in |start/getting-started|.
 `<U>` in the console, a click on the version in its header, or "Update
 dekit" in its menus shows what there is to update: the console's own dekit
 and each running runner. The latest release is looked up then, and only
-then. `<CR>` updates it all: the release is installed, the runners switch
-with their tasks running, and the console opens again in the new dekit,
-on the task it had selected. `<Space>` leaves a runner out.
+then. `<CR>` installs the release, switches the runners with their tasks
+running, and opens the console again in the new dekit. `<Space>` leaves
+a runner out.
+
+The console returns to the active tab and keeps the tabs in order. It
+opens at once, and each tab connects to its project by itself: you can
+switch tabs meanwhile. Each tab reopens on its project and selected task
+or group, including in the all-projects view. A project that doesn't
+answer in time is unavailable and its tab drops out; if none is
+left, the console opens with no project. The all-projects view keeps
+showing the projects it can reach. Each tab starts with focus on the
+list. Zoom, folds, scroll position and the last closed tab reset.
 
 A runner that can't switch live stays as it is, and is offered a restart:
 that stops its tasks, then starts them as |cli/down| and |cli/up| do, with

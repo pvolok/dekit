@@ -20,7 +20,10 @@ task in one tab restarts it everywhere.
 
 With multiple tabs, the header shows their numbers, projects and
 selections. Click a tab to select it or `+` to open a clean tab for
-the current project at the end.
+the current project at the end. A `!` marks a selected task asking for
+attention in a background tab. The arrows `‹` and `›` show where more
+tabs are off screen.
+
 These shortcuts work from the task list and the terminal.
 
 - `<C-a>1` through `<C-a>9` select a tab by position.
@@ -30,9 +33,22 @@ These shortcuts work from the task list and the terminal.
 - `<C-a>bx` closes the active tab.
 - `<C-a>bu` restores the last closed tab in its original position.
 
-Press `<C-a>bm` to enter move mode. Use `h` and `l` to move the active
-tab left and right, and `j` and `k` to select the next and previous
-tabs. Moves take effect immediately. Enter or Esc leaves move mode.
+Press `<C-a>bm` to enter move mode. Use `h` and `l` to move the highlighted
+tab left and right, and `j` and `k` to highlight the next and previous
+tabs. The order changes immediately. The terminal stays on the original
+tab until you press Enter or Esc to switch to the highlighted tab.
+If the highlighted tab disappears, the highlight returns to the
+visible tab.
+
+The console pauses input if the focused project stops unexpectedly,
+fails to reconnect, or a project disappears during a move and leaves
+only one tab. It also does when another project or tab takes the focus
+while a menu, a dialog or a half-typed shortcut is open. A dialog of a
+project that another tab still shows stays open, and input pauses once it
+closes. Press Esc to continue.
+
+A tab closes when its project stops. The last one stays open without a
+project, and the console keeps running: press `<P>` to open another.
 
 Tabs belong to this console session. Closing the last tab detaches
 the console and leaves the runners running.
@@ -69,9 +85,11 @@ task in it.
 The runner is started if it is not running, with no tasks (|cli/up|
 starts them); `--no-start` fails instead. In the console, `q` opens the quit
 dialog. Press `s` to save and stop the focused runner, `x` to stop it
-without saving, or `d` to detach the whole console. `Q` stops the
-focused runner without asking. Stopping a runner affects all tabs
-using it. The other keys are in |config/user|.
+without saving, or `d` to leave everything running. `Q` does what `s`
+does without asking. Each closes the whole console, whatever its other
+tabs show; their projects keep running. In a tab with no project `q`
+and `Q` ask whether to detach if there are other tabs, else close the
+console. The other keys are in |config/user|.
 
 The console runs in `dekit`, not in the runner: it talks to the runner
 as any client does. A runner older than the console can't be shown:

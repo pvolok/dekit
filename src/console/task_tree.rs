@@ -122,6 +122,9 @@ pub struct TaskTree {
   /// The visible paths, rebuilt on every change.
   rows: Vec<Arc<TaskPath>>,
   list: ListState,
+  /// Where the selection goes once that is listed, unless the user moves
+  /// it first.
+  awaited: Option<TaskPath>,
   /// Whether each group not listed yet starts collapsed, by path: as the
   /// console had them when it was saved. Each is taken once.
   seeds: HashMap<String, bool>,
@@ -134,6 +137,7 @@ impl TaskTree {
       paths: HashMap::new(),
       rows: Vec::new(),
       list: ListState::new(1),
+      awaited: None,
       seeds: HashMap::new(),
     }
   }
@@ -154,6 +158,7 @@ impl TaskTree {
       .nodes
       .insert(path.to_string(), Node::Task(Box::new(task)));
     self.rebuild();
+    self.arrive();
   }
 
   /// A folder, `collapsed` unless its group is listed already or was
@@ -182,6 +187,16 @@ impl TaskTree {
     }
     self.paths.insert(id, path);
     self.rebuild();
+    self.arrive();
+  }
+
+  /// Selects the awaited path if it is listed by now.
+  fn arrive(&mut self) {
+    let nodes = &self.nodes;
+    let listed = |path: &mut TaskPath| nodes.contains_key(path.as_str());
+    if let Some(path) = self.awaited.take_if(listed) {
+      self.select_path(path.as_str());
+    }
   }
 
   /// Lists `path` in each group above it, the groups not there made,
@@ -324,8 +339,8 @@ impl TaskTree {
     }
     self.rebuild();
     match was {
-      _ if selected => self.select(&path),
-      Some(was) => self.select(&was),
+      _ if selected => self.place(&path),
+      Some(was) => self.place(&was),
       None => (),
     }
   }
@@ -359,8 +374,8 @@ impl TaskTree {
     }
     self.rebuild();
     match was {
-      _ if selected => self.select(&path),
-      Some(was) => self.select(&was),
+      _ if selected => self.place(&path),
+      Some(was) => self.place(&was),
       None => (),
     }
   }
@@ -382,7 +397,22 @@ impl TaskTree {
 
   /// Changes a task as `f` does, keeping the counts of the groups above
   /// it. Not for where it is: `move_task` moves it.
-  pub fn update(&mut self, id: TaskId, f: impl FnOnce(&mut TaskView)) {
+  #[cfg(test)]
+  pub fn update(
+    &mut self,
+    id: TaskId,
+    f: impl FnOnce(&mut crate::console::task_view::TaskData),
+  ) {
+    let mut data = self.task(id).unwrap().data.clone();
+    f(Arc::make_mut(&mut data));
+    self.replace_data(id, &data);
+  }
+
+  pub fn replace_data(
+    &mut self,
+    id: TaskId,
+    data: &Arc<crate::console::task_view::TaskData>,
+  ) {
     let Some(path) = self.paths.get(&id).cloned() else {
       return;
     };
@@ -390,7 +420,7 @@ impl TaskTree {
       return;
     };
     let was = Counts::of(task);
-    f(task);
+    task.data = data.clone();
     debug_assert!(task.id == id && task.path == path, "update moved a task");
     let now = Counts::of(task);
     if was == now {
@@ -450,6 +480,12 @@ impl TaskTree {
     self.row(self.list.selected()?)
   }
 
+  /// The selected path, or the one the selection waits for.
+  pub fn target(&self) -> Option<&TaskPath> {
+    let selected = || self.selected().map(|(path, _)| path);
+    self.awaited.as_ref().or_else(selected)
+  }
+
   /// The task of the selected row; None on a group row.
   pub fn current(&self) -> Option<&TaskView> {
     match self.selected()? {
@@ -459,10 +495,12 @@ impl TaskTree {
   }
 
   pub fn next(&mut self) {
+    self.awaited = None;
     self.list.next();
   }
 
   pub fn prev(&mut self) {
+    self.awaited = None;
     self.list.prev();
   }
 
@@ -489,6 +527,7 @@ impl TaskTree {
 
   /// Opens the selected group, or steps into it when it is open.
   pub fn expand(&mut self) {
+    self.awaited = None;
     let Some(path) = self.selected_path() else {
       return;
     };
@@ -504,6 +543,7 @@ impl TaskTree {
 
   /// Closes the selected group, or steps out to the group it is in.
   pub fn collapse(&mut self) {
+    self.awaited = None;
     let Some(path) = self.selected_path() else {
       return;
     };
@@ -525,6 +565,7 @@ impl TaskTree {
   /// in. Toggling several closes them all unless all are closed. A
   /// selection that a group closes over moves up to it.
   pub fn fold(&mut self, op: FoldOp, target: Option<&str>) {
+    self.awaited = None;
     let paths: Vec<String> = match target {
       Some(pattern) => self
         .nodes
@@ -565,16 +606,8 @@ impl TaskTree {
       }
     }
     self.rebuild();
-    // Up to the nearest group still shown.
-    if let Some(selected) = selected
-      && self.row_of(&selected).is_none()
-    {
-      let shown = std::iter::successors(selected.parent(), TaskPath::parent)
-        .take_while(|path| !path.is_root())
-        .find(|path| self.row_of(path).is_some());
-      if let Some(shown) = shown {
-        self.select(&shown);
-      }
+    if let Some(selected) = selected {
+      self.place_near(&selected);
     }
   }
 
@@ -592,12 +625,28 @@ impl TaskTree {
   }
 
   /// Selects the row at a path, a task's or a group's, opening the groups
-  /// it is in.
+  /// it is in. One not listed is waited for on the nearest group above.
   pub fn select_path(&mut self, path: &str) {
     self.reveal(path);
     if let Ok(path) = TaskPath::new(path) {
-      self.select(&path);
+      self.place_near(&path);
+      let listed = self.nodes.contains_key(path.as_str());
+      self.awaited = (!listed).then_some(path);
     }
+  }
+
+  /// Selects a path once it is listed; the selection stays until then.
+  pub fn select_listed(&mut self, path: TaskPath) {
+    self.awaited = Some(path);
+    self.arrive();
+  }
+
+  /// What is under `group`, or anything for "", is listed by now: a path
+  /// there that is not is no longer waited for.
+  pub fn settle(&mut self, group: &str) {
+    self
+      .awaited
+      .take_if(|path| group.is_empty() || is_at_or_under(path.as_str(), group));
   }
 
   /// Opens the collapsed groups above `path`, so its row shows.
@@ -667,8 +716,22 @@ impl TaskTree {
   }
 
   fn select(&mut self, path: &TaskPath) {
+    self.awaited = None;
+    self.place(path);
+  }
+
+  /// `select`, for a move that is not the user's.
+  fn place(&mut self, path: &TaskPath) {
     if let Some(index) = self.row_of(path) {
       self.list.select(index);
+    }
+  }
+
+  /// `place`, on the nearest group above a path that has no row.
+  fn place_near(&mut self, path: &TaskPath) {
+    let mut up = std::iter::successors(Some(path.clone()), TaskPath::parent);
+    if let Some(shown) = up.find(|path| self.row_of(path).is_some()) {
+      self.place(&shown);
     }
   }
 
@@ -752,22 +815,24 @@ mod tests {
 
   fn task(id: usize, path: &str) -> TaskView {
     TaskView {
-      id: TaskId(id),
-      runner: RunnerId(1),
-      remote: TaskId(id),
-      label: None,
       path: Arc::new(TaskPath::new(path).unwrap()),
-      kind: crate::kernel::task::TaskKind::Service,
-      status: TaskState::Idle,
-      wanted: false,
-      live: false,
-      spec: None,
-      changes: None,
-      base: None,
-      origin: None,
-      moved: false,
-      attention: false,
-      progress: None,
+      data: Arc::new(crate::console::task_view::TaskData {
+        id: TaskId(id),
+        runner: RunnerId(1),
+        remote: TaskId(id),
+        label: None,
+        kind: crate::kernel::task::TaskKind::Service,
+        status: TaskState::Idle,
+        wanted: false,
+        live: false,
+        spec: None,
+        changes: None,
+        base: None,
+        origin: None,
+        moved: false,
+        attention: false,
+        progress: None,
+      }),
     }
   }
 

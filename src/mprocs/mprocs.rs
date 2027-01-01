@@ -24,7 +24,7 @@ use crate::mprocs::yaml_val::Val;
 use crate::task::config_tasks::register_config_tasks;
 use crate::{
   console::{
-    app::{AppMsg, Setup, start},
+    app::{AppMsg, Open, Setup, start},
     host::{Ended, run_on_terminal},
     link::{Connector, Link},
   },
@@ -285,9 +285,8 @@ pub async fn run_app(args: Vec<String>) -> anyhow::Result<()> {
           keymap,
           geometry,
           caps,
-          links: vec![link],
+          open: Open::Runner(link),
           follow_user_config: false,
-          view: Default::default(),
         });
         let app = started.app.clone();
         tokio::spawn(async move {

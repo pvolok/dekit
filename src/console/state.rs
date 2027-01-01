@@ -49,7 +49,6 @@ pub struct State {
   pub hide_keymap_window: bool,
   /// How far typing is into a binding.
   pub pending: Pending,
-  pub quitting: bool,
   /// The clickable parts of the header as last drawn.
   pub header: HeaderHits,
   /// Where the mouse was last seen, for hover highlights.

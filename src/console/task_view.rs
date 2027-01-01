@@ -9,15 +9,29 @@ use crate::spec::{Source, TaskEntryYaml};
 
 #[derive(Clone)]
 pub struct TaskView {
+  /// Where it is in the list: under its runner's group, when the list
+  /// has one.
+  pub path: Arc<TaskPath>,
+  pub(super) data: Arc<TaskData>,
+}
+
+impl std::ops::Deref for TaskView {
+  type Target = TaskData;
+  fn deref(&self) -> &TaskData {
+    &self.data
+  }
+}
+
+/// One runner record shared by all tab trees, including the undo slot.
+/// Only the path in the tree differs between single and all-project views.
+#[derive(Clone)]
+pub struct TaskData {
   /// Its id in the list.
   pub id: TaskId,
   /// The runner it is on, and its id there.
   pub runner: RunnerId,
   pub remote: TaskId,
   pub label: Option<String>,
-  /// Where it is in the list: under its runner's group, when the list
-  /// has one.
-  pub path: Arc<TaskPath>,
   pub kind: TaskKind,
   pub status: TaskState,
   /// Started, or needed by a started task: idle, it waits on its deps.

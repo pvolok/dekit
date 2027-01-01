@@ -13,9 +13,68 @@ use crate::term::{
 
 use super::modal::{Modal, ModalResult};
 
+/// Keep input meant for the project that was in focus away from the next.
+pub struct PausedModal {
+  title: &'static str,
+  text: String,
+}
+
+impl PausedModal {
+  pub fn unavailable(name: &str) -> Self {
+    PausedModal {
+      title: " Project unavailable ",
+      text: name.to_owned(),
+    }
+  }
+
+  /// `name` is the project in focus now.
+  pub fn switched(name: Option<&str>) -> Self {
+    PausedModal {
+      title: " Input paused ",
+      text: format!("Switched to {}.", name.unwrap_or("another tab")),
+    }
+  }
+}
+
+impl Modal for PausedModal {
+  /// Another takes its place, to say where the focus is now.
+  fn acts_on_focus(&self) -> bool {
+    true
+  }
+
+  fn click_outside(&mut self) -> ModalResult {
+    ModalResult::Keep
+  }
+
+  fn handle_key(&mut self, key: &Key) -> ModalResult {
+    if key.code == KeyCode::Esc && key.mods.is_empty() {
+      ModalResult::Close
+    } else {
+      ModalResult::Keep
+    }
+  }
+
+  fn size(&self, frame: Rect) -> (u16, u16) {
+    (frame.width.min(48), 4)
+  }
+
+  fn render(&mut self, grid: &mut Grid, _keymap: &Keymap, theme: &Theme) {
+    let area = self.area(grid.area());
+    let style = theme.block.modal();
+    let mut inner = style
+      .draw(grid, area)
+      .title(self.title, style.title)
+      .inner()
+      .inner((0, 1));
+    grid.draw_text(inner.take_top(1), &self.text, style.text);
+    grid.draw_text(inner.take_top(1), "Press Esc to continue.", style.key);
+  }
+}
+
 /// How to leave: each way has a letter, and the list can be walked too.
 pub struct QuitModal {
   list: ListState,
+  items: &'static [Item],
 }
 
 struct Item {
@@ -25,6 +84,7 @@ struct Item {
   action: Action,
 }
 
+/// Those to stop the runner with, then the others.
 const ITEMS: [Item; 4] = [
   Item {
     key: 'x',
@@ -60,31 +120,49 @@ const LABEL_W: u16 = 16;
 
 impl Default for QuitModal {
   fn default() -> Self {
-    let mut list = ListState::new(0);
-    list.reset(ITEMS.len());
-    QuitModal { list }
+    QuitModal::of(&ITEMS)
   }
 }
 
-fn pick(index: usize) -> ModalResult {
-  ITEMS.get(index).map_or(ModalResult::Close, |item| {
-    ModalResult::Run(item.action.clone())
-  })
+impl QuitModal {
+  /// With no project in focus there is none to stop.
+  pub fn without_runner() -> Self {
+    QuitModal::of(&ITEMS[2..])
+  }
+
+  fn of(items: &'static [Item]) -> Self {
+    let mut list = ListState::new(0);
+    list.reset(items.len());
+    QuitModal { list, items }
+  }
+
+  fn pick(&self, index: usize) -> ModalResult {
+    self.items.get(index).map_or(ModalResult::Close, |item| {
+      ModalResult::Run(item.action.clone())
+    })
+  }
 }
 
 impl Modal for QuitModal {
+  fn acts_on_focus(&self) -> bool {
+    true
+  }
+
   fn handle_key(&mut self, key: &Key) -> ModalResult {
     match (key.code, key.mods) {
       (KeyCode::Enter, KeyMods::NONE) => {
-        return self.list.selected().map_or(ModalResult::Close, pick);
+        return match self.list.selected() {
+          Some(index) => self.pick(index),
+          None => ModalResult::Close,
+        };
       }
       (KeyCode::Esc | KeyCode::Char('q'), KeyMods::NONE) => {
         return ModalResult::Close;
       }
       _ if self.list.handle_vi_key(key) => (),
       (KeyCode::Char(c), KeyMods::NONE) => {
-        if let Some(index) = ITEMS.iter().position(|item| item.key == c) {
-          return pick(index);
+        if let Some(index) = self.items.iter().position(|item| item.key == c) {
+          return self.pick(index);
         }
       }
       _ => (),
@@ -93,14 +171,15 @@ impl Modal for QuitModal {
   }
 
   fn handle_mouse(&mut self, mouse: &MouseEvent) -> ModalResult {
-    self
-      .list
-      .handle_mouse(mouse)
-      .map_or(ModalResult::Keep, pick)
+    match self.list.handle_mouse(mouse) {
+      Some(index) => self.pick(index),
+      None => ModalResult::Keep,
+    }
   }
 
   fn size(&self, _frame: Rect) -> (u16, u16) {
-    let note_w = ITEMS
+    let note_w = self
+      .items
       .iter()
       .map(|item| item.note.width())
       .max()
@@ -108,7 +187,7 @@ impl Modal for QuitModal {
     // Border, padding, key, padding, label, padding, note, padding, border.
     (
       2 + PAD + 1 + PAD + LABEL_W + PAD + note_w as u16 + PAD,
-      ITEMS.len() as u16 + 2,
+      self.items.len() as u16 + 2,
     )
   }
 
@@ -117,7 +196,7 @@ impl Modal for QuitModal {
     let style = theme.block.modal();
     let inner = style.draw(grid, area).title(" Quit ", style.title).inner();
     for row in self.list.rows(inner) {
-      let item = &ITEMS[row.index];
+      let item = &self.items[row.index];
       let style = paint_row(grid, row.area, row.selected, style, &theme.block);
       let mut rest = row.area.inner((0, PAD));
       grid.draw_text(

@@ -133,6 +133,10 @@ impl MenuModal {
 }
 
 impl Modal for MenuModal {
+  fn acts_on_focus(&self) -> bool {
+    true
+  }
+
   fn handle_key(&mut self, key: &Key) -> ModalResult {
     match (key.code, key.mods) {
       (KeyCode::Enter, KeyMods::NONE) => {

@@ -93,6 +93,26 @@ impl Dekit {
     command
   }
 
+  /// A console that goes on from `message`, which the one before leaves
+  /// for the process it was.
+  fn reopen(&self, message: serde_json::Value) -> Console {
+    let own = self.command();
+    let mut command = Command::new("sh");
+    command.current_dir(own.get_current_dir().unwrap());
+    for (name, value) in own.get_envs() {
+      match value {
+        Some(value) => command.env(name, value),
+        None => command.env_remove(name),
+      };
+    }
+    let run = "DEKIT_REOPEN=\"{\\\"pid\\\":$$,${0#?}\" exec \"$1\"";
+    command
+      .args(["-c", run])
+      .arg(message.to_string())
+      .arg(&self.exe);
+    Console::start(command)
+  }
+
   fn json(&self, args: &[&str]) -> serde_json::Value {
     let out = self.command().arg("--json").args(args).output().unwrap();
     serde_json::from_slice(&out.stdout).unwrap()
@@ -286,6 +306,29 @@ fn config_marks_follow_their_projects() {
   console.shows("Config error");
 }
 
+/// Quitting stops the project in focus, and leaves the console for good:
+/// the project in another tab keeps running.
+#[test]
+fn a_quit_closes_the_console_with_its_other_tabs() {
+  let dekit = Dekit::new("cqt");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  dekit.start_other(&dekit.exe);
+  console.press("\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("2 other zulu");
+  console.press("q");
+  console.shows("stop this runner without saving");
+  console.press("x");
+  wait_until("the console to close", || {
+    console.child.try_wait().unwrap().is_some()
+  });
+  let status = |root: &str| dekit.json(&["-C", root, "runner", "status"]);
+  wait_until("the project to stop", || !status("other")["pid"].is_u64());
+  assert!(status(".")["pid"].is_u64());
+}
+
 #[test]
 fn losing_the_active_runner_dismisses_its_quit_dialog() {
   let dekit = Dekit::new("ctq");
@@ -310,6 +353,64 @@ fn losing_the_active_runner_dismisses_its_quit_dialog() {
     "quit dialog still visible after switch to first tab\n{}",
     console.text()
   );
+}
+
+#[test]
+fn a_partial_shortcut_cannot_follow_a_lost_runner() {
+  let dekit = Dekit::new("ctl");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let pid = dekit.new_task_pid(None);
+  dekit.start_other(&dekit.exe);
+  console.press("j\x01l\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("2 other zulu");
+  console.press("\x01t");
+  console.shows("Kill");
+  let stop = dekit
+    .command()
+    .args(["-C", "other", "runner", "stop"])
+    .output()
+    .unwrap();
+  assert!(stop.status.success(), "{stop:?}");
+  console.shows("Press Esc to continue");
+  console.press("x\x01tx");
+  console.press("\x1b");
+  wait_until("resume on the surviving tab", || {
+    !console.text().contains("Press Esc to continue")
+  });
+  console.press("\x01h\x01bc");
+  console.shows("bravo │ 2");
+  assert_eq!(dekit.task_pid(), Some(pid));
+}
+
+#[test]
+fn losing_the_only_other_tab_during_a_move_pauses_terminal_input() {
+  let dekit = Dekit::new("ctv");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  dekit.start_other(&dekit.exe);
+  console.press("j\x01l\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("2 other zulu");
+  console.press("\x011\x01bmj");
+  console.shows("MOVE");
+  let stop = dekit
+    .command()
+    .args(["-C", "other", "runner", "stop"])
+    .output()
+    .unwrap();
+  assert!(stop.status.success(), "{stop:?}");
+  console.shows("Press Esc to continue");
+  console.press("hjkl\r\x01bc\x1b");
+  wait_until("resume after the interrupted move", || {
+    !console.text().contains("Press Esc to continue")
+  });
+  assert!(!console.text().contains("│ 2 "));
+  console.press("\x01bc");
+  console.shows("bravo │ 2");
 }
 
 #[test]
@@ -501,6 +602,145 @@ fn a_build_is_taken_by_the_runner_and_the_console() {
   console.shows(&format!("pid {task}"));
 }
 
+/// A process that stands still while this is held.
+struct Frozen(u64);
+
+impl Frozen {
+  fn new(pid: u64) -> Self {
+    unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+    Frozen(pid)
+  }
+}
+
+impl Drop for Frozen {
+  fn drop(&mut self) {
+    unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+  }
+}
+
+/// The project that was in focus can't be reached by the new console: it
+/// waits for it as for any other, with the other tabs there to go to.
+#[test]
+fn a_reopened_console_does_not_hang_on_the_tab_in_focus() {
+  let dekit = Dekit::new("cuh");
+  dekit.start_other(&dekit.exe);
+  let up = dekit.command().arg("up").output().unwrap();
+  assert!(up.status.success(), "{up:?}");
+  let root = |path: &Path| path.canonicalize().unwrap().display().to_string();
+  let work = &dekit.runner.work.path;
+  let tab = |root: String| serde_json::json!({"at": {"runner": {"kind": "project", "root": root}}});
+  let reopen = |active: usize, tabs: &[serde_json::Value]| {
+    dekit.reopen(serde_json::json!({"active": active, "tabs": tabs}))
+  };
+
+  let silent = Frozen::new(dekit.status()["pid"].as_u64().unwrap());
+  let tabs = [tab(root(work)), tab(root(&work.join("other")))];
+  let mut console = reopen(0, &tabs);
+  console.shows("Connecting…");
+  console.press("\x012");
+  console.shows("zulu");
+  drop(silent);
+  console.press("\x011");
+  console.shows("bravo");
+  drop(console);
+
+  // One that is not running gives its place up at once.
+  let gone = tab("/none/gone".to_string());
+  let mut console = reopen(1, &[tabs[1].clone(), gone.clone()]);
+  console.shows("Press Esc to continue");
+  console.press("\x1b");
+  console.shows("zulu");
+  drop(console);
+  let console = reopen(0, &[gone]);
+  console.shows("No project is open.");
+}
+
+/// A tab waits for a project that hangs, and it is picked in another. The
+/// runner is gone in the end, so it is started, as for any pick. What
+/// there is to tell shows in a tab that is connecting too.
+#[test]
+fn a_project_is_started_though_a_tab_was_waiting_for_it() {
+  let dekit = Dekit::new("cup");
+  dekit.start_other(&dekit.exe);
+  let up = dekit.command().arg("up").output().unwrap();
+  assert!(up.status.success(), "{up:?}");
+  let work = dekit.runner.work.path.canonicalize().unwrap();
+  let other = work.join("other");
+  let status = dekit
+    .command()
+    .current_dir(&other)
+    .args(["--json", "runner", "status"])
+    .output()
+    .unwrap();
+  let status: serde_json::Value =
+    serde_json::from_slice(&status.stdout).unwrap();
+  let pid = status["pid"].as_u64().unwrap();
+  let silent = Frozen::new(pid);
+  let tab = |root: &Path| serde_json::json!({"at": {"runner": {"kind": "project", "root": root}}});
+  let mut console = dekit.reopen(serde_json::json!({
+    "active": 1,
+    "tabs": [tab(&work), tab(&other)],
+    "toast": "All is new.",
+  }));
+  console.shows("Connecting…");
+  console.shows("All is new.");
+  console.press("\x011");
+  console.shows("bravo");
+  console.press("P");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("Opening other…");
+  unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+  std::mem::forget(silent);
+  console.shows("zulu");
+}
+
+/// The middle tab is active, with a different selection on the same
+/// project to the left and another project in the projects view to the right.
+#[test]
+fn an_update_reopens_tabs_in_order_on_their_own_tasks() {
+  let dekit = Dekit::new("cut");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let pid = dekit.new_task_pid(None);
+  let output = format!("pid {pid}");
+  let name = dekit
+    .runner
+    .work
+    .path
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap();
+  dekit.start_other(&dekit.exe);
+  console.press("\x01bcj");
+  console.shows(&output);
+  console.press("\x01bc\x01s");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("3 other zulu");
+  console.press("A");
+  console.shows("Projects (2)");
+  console.press("\x012");
+  console.shows(&output);
+
+  dekit.build();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  console.shows(&format!("1 {name} alpha │ 2 {name} bravo │ 3 other zulu"));
+  console.shows(" Tasks ");
+  console.shows(&output);
+  console.press("\x013");
+  console.shows("Projects (2)");
+  console.shows("zulu");
+  console.press("\x011j");
+  console.shows(&format!("1 {name} bravo"));
+  console.shows(&output);
+  assert_eq!(dekit.task_pid(), Some(pid));
+}
+
 /// A runner that can't switch live is offered a restart, which the
 /// console waits out even when it shows no other runner.
 #[test]
@@ -680,6 +920,66 @@ fn a_runner_whose_folder_is_gone_is_stopped_once_agreed() {
   assert_eq!(runners(), 1);
 }
 
+/// The only project open is the deleted one: the console outlives its
+/// runner, in the new dekit too.
+#[test]
+fn a_console_is_updated_with_its_only_runner_stopped() {
+  let dekit = Dekit::new("cuz");
+  let project = dekit.runner.work.path.join("deleted");
+  std::fs::create_dir_all(&project).unwrap();
+  let yaml = "tasks: {zulu: {cmd: [sleep, '600'], autostart: true}}\n";
+  std::fs::write(project.join("dekit.yaml"), yaml).unwrap();
+  let mut command = dekit.command();
+  command.arg("-C").arg(&project);
+  let mut console = Console::start(command);
+  console.shows("zulu");
+  std::fs::remove_dir_all(&project).unwrap();
+
+  dekit.build_that_refuses();
+  console.press("U");
+  console.shows("new build, just now");
+  console.press("\r");
+  console.shows("stop 1");
+  console.press("\r");
+  console.shows("Updated to a new build");
+  console.shows("No project is open.");
+  assert!(console.child.try_wait().unwrap().is_none());
+  // And a project can be opened from there.
+  dekit.start_other(Path::new(DEKIT));
+  console.press("P");
+  console.shows("● other");
+  console.press("other\r");
+  console.shows("zulu");
+}
+
+/// A runner stopped from elsewhere leaves the console with none, from
+/// which the project can be opened again.
+#[test]
+fn a_console_outlives_its_only_runner() {
+  let dekit = Dekit::new("czr");
+  let mut console = Console::open(&dekit);
+  console.shows("bravo");
+  let stop = dekit.command().args(["runner", "stop"]).output().unwrap();
+  assert!(stop.status.success(), "{stop:?}");
+  console.shows("Press Esc to continue");
+  console.press("\x1b");
+  wait_until("the console to go on", || {
+    !console.text().contains("Press Esc to continue")
+  });
+  console.shows("No project is open.");
+  console.press("A");
+  console.shows("No projects are running.");
+  dekit.start_other(&dekit.exe);
+  console.shows("Projects (1)");
+  console.shows("other");
+  console.press("q");
+  console.shows("Detach");
+  console.press("d");
+  wait_until("the console to detach", || {
+    console.child.try_wait().unwrap().is_some()
+  });
+}
+
 /// A build that takes the runner over and then fails has killed its
 /// tasks: the console stays to say so, and starts the runner again.
 #[test]
@@ -710,8 +1010,13 @@ fn a_runner_that_dies_stays_so_if_it_is_skipped() {
   let mut console = Console::open(&dekit);
   console.shows("bravo");
   dekit.start_other(Path::new(DEKIT));
+  // The first tab needs this runner. The second can keep showing the
+  // remaining projects even though its selected runner is gone.
+  console.press("\x01bc");
   console.show_all_projects();
   console.shows("Projects (2)");
+  console.press("\x011");
+  console.shows(" Tasks ");
 
   dekit.build_that_dies();
   console.press("U");
@@ -722,6 +1027,7 @@ fn a_runner_that_dies_stays_so_if_it_is_skipped() {
   console.shows("Updated to a new build");
   console.shows("Projects (1)");
   console.shows("zulu");
+  assert!(!console.text().lines().next().unwrap().contains(" │ "));
   assert_eq!(dekit.status()["status"], "failed");
 }
 

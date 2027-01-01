@@ -650,6 +650,10 @@ impl OpenPage {
 /// The directory part, up to and including the last `/`, and the name
 /// being typed after it.
 impl Modal for RunnerSelectModal {
+  fn acts_on_focus(&self) -> bool {
+    true
+  }
+
   fn handle_key(&mut self, key: &Key) -> ModalResult {
     match (key.code, key.mods) {
       (KeyCode::Esc, KeyMods::NONE) => ModalResult::Close,

@@ -28,10 +28,10 @@ struct MenuItem {
 }
 
 impl CommandsMenuModal {
-  /// `updates` is whether there is a dekit to update.
-  pub fn new(updates: bool) -> Self {
+  /// `offers` is whether the console has a use for an action.
+  pub fn new(offers: impl Fn(&Action) -> bool) -> Self {
     let mut items = menu_items();
-    items.retain(|item| updates || item.action != Action::ShowUpdate);
+    items.retain(|item| offers(&item.action));
     let mut menu = CommandsMenuModal {
       filter: FilterList::default(),
       items,
@@ -66,6 +66,10 @@ impl CommandsMenuModal {
 }
 
 impl Modal for CommandsMenuModal {
+  fn acts_on_focus(&self) -> bool {
+    true
+  }
+
   fn handle_key(&mut self, key: &Key) -> ModalResult {
     match (key.code, key.mods) {
       (KeyCode::Enter, KeyMods::NONE) => self.run(self.filter.selected()),
@@ -260,13 +264,11 @@ mod tests {
   }
 
   #[test]
-  fn an_update_is_listed_where_there_can_be_one() {
-    let lists = |updates| {
-      let menu = CommandsMenuModal::new(updates);
-      menu.items.iter().any(|i| i.action == Action::ShowUpdate)
-    };
-    assert!(lists(true));
-    assert!(!lists(false));
+  fn what_is_not_offered_is_not_listed() {
+    let menu = CommandsMenuModal::new(|a| *a != Action::ShowUpdate);
+    let lists = |action| menu.items.iter().any(|i| i.action == action);
+    assert!(!lists(Action::ShowUpdate));
+    assert!(lists(Action::CloseTab));
   }
 
   #[test]

@@ -12,10 +12,10 @@ use crate::{
   command::Command,
   config::task::is_script,
   console::{
-    app::{self as console, Setup},
+    app::{self as console, Open, Setup},
     host::{Ended, run_on_terminal},
-    link::{Link, socket_connector},
-    reopen::{self, Reopen, View},
+    link::Link,
+    reopen::{self, Reopen},
   },
   dekit::{
     completions::{self, Shell},
@@ -885,16 +885,8 @@ async fn view_verb(
   }
 }
 
-/// Runs the console here, on `runner`, showing `view`.
-async fn console(
-  runner: RunnerSpec,
-  start: bool,
-  view: View,
-) -> anyhow::Result<()> {
-  let (sender, receiver) = connect_client_socket(&runner, start).await?;
-  let connector = socket_connector(runner.clone());
-  let link =
-    Link::open_with(Some(runner), connector, (sender, receiver)).await?;
+/// Runs the console here.
+async fn console(open: Open) -> anyhow::Result<()> {
   let config = std::sync::Arc::new(crate::config::config::Config::user());
   let ended = run_on_terminal(|geometry, caps| {
     console::start(Setup {
@@ -902,9 +894,8 @@ async fn console(
       config,
       geometry,
       caps,
-      links: vec![link],
+      open,
       follow_user_config: true,
-      view,
     })
   })
   .await?;
@@ -1619,7 +1610,7 @@ async fn run(
 
   // In place of an earlier console, whose command line it still has.
   if let Some(reopen) = reopen {
-    return console(reopen.runner, true, reopen.view).await;
+    return console(Open::Tabs(reopen)).await;
   }
 
   // Clap prints its own parse errors; only their color comes from argv.
@@ -1677,7 +1668,8 @@ async fn run(
           }
         }
         None => {
-          console(resolve_runner(&matches)?, start, View::default()).await?
+          let runner = resolve_runner(&matches)?;
+          console(Open::Runner(Link::to_runner(runner, start).await?)).await?
         }
       }
     }
@@ -2361,7 +2353,7 @@ async fn run(
               .await?;
           }
         }
-        console(runner, true, View::default()).await?;
+        console(Open::Runner(Link::to_runner(runner, true).await?)).await?;
       }
     }
   }

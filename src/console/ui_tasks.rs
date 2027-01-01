@@ -3,10 +3,10 @@ use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::config::Config;
-use crate::console::action::Action;
+use crate::console::action::{Action, RunnerTab};
 use crate::console::app::{ConfigStatus, Runner};
 use crate::console::keymap::{Keymap, KeymapGroup, keys_label};
-use crate::console::state::{Scope, State};
+use crate::console::state::{Scope, State, Toast};
 use crate::console::task_tree::{Group, Node};
 use crate::console::task_view::TaskView;
 use crate::console::theme::{TaskListTheme, Theme};
@@ -54,14 +54,20 @@ pub fn render_tasks(
     };
   let style = theme.block.panel(tab.scope == Scope::Tasks);
   let mut block = style.draw(grid, area);
+  if tab.waiting.is_some() {
+    block.title(" Connecting… ", style.title);
+    let inner = block.inner();
+    draw_toast(grid, inner, state.toast.as_ref(), theme);
+    return;
+  }
   let mut title_mark = None;
-  if tab.project.is_none() {
+  if tab.all_projects() {
     block.title(&format!(" Projects ({}) ", runners.len()), style.title);
   } else {
     let title = &config.tui.sidebar.title;
     if let Some(mark) = runners
       .iter()
-      .find(|r| Some(r.id) == tab.project)
+      .find(|r| Some(r.id) == tab.project())
       .and_then(mark)
     {
       // Keep the mark visible even with a long custom title.
@@ -75,7 +81,8 @@ pub fn render_tasks(
       block.title(&format!(" {title} "), style.title);
     }
   }
-  if state.quitting {
+  let focused = tab.focused(runners);
+  if focused.is_some_and(|runner| runner.quitting) {
     block.title(" QUITTING ", style.alert);
   }
   let inner = block.inner();
@@ -103,7 +110,8 @@ pub fn render_tasks(
     line.take_left(title_width + 1);
     grid.fill_area(line, '━', accent);
   }
-  let all_projects = tab.project.is_none();
+  let all_projects = tab.all_projects();
+  let no_project = focused.is_none();
   let tasks = &mut tab.tasks;
   for list_row in tasks.rows(inner) {
     let Some((path, node)) = tasks.row(list_row.index) else {
@@ -241,30 +249,27 @@ pub fn render_tasks(
     }
   }
 
-  if let Some(toast) = &state.toast {
-    // At the bottom, as many rows as it takes.
-    let lines = wrap(&toast.text, inner.width.saturating_sub(2));
-    let height = (lines.len() as u16).min(inner.height);
-    let area = Rect {
-      y: inner.bottom().saturating_sub(height),
-      height,
-      ..inner
-    };
-    let (fg, bg) = if toast.error {
-      (theme.block.alert, theme.block.alert_bg)
-    } else {
-      (theme.block.text, theme.block.selected_bg)
-    };
-    let style = Style::default().bg(bg.into()).fg(fg.into());
-    grid.fill_area(area, ' ', style);
-    for (row, line) in area.inner((0, 1)).rows().zip(&lines) {
-      grid.draw_text(row, line, style);
-    }
-  }
+  draw_toast(grid, inner, state.toast.as_ref(), theme);
 
   if tasks.row_count() == 0 && inner.height > 2 {
     let mut hint = inner.inner((1, PAD));
     let dim = style.dim;
+    if no_project {
+      let none = match all_projects {
+        true => "No projects are running.",
+        false => "No project is open.",
+      };
+      grid.draw_text(hint.take_top(1), none, dim);
+      let switch = Action::ShowRunnerSelect {
+        tab: RunnerTab::Switch,
+      };
+      let line = match keymap.keys(KeymapGroup::Tasks, &switch) {
+        Some(keys) => format!("Press {} to open one.", keys_label(&keys)),
+        None => "Right-click to open one.".to_string(),
+      };
+      grid.draw_text(hint.take_top(1), &line, dim);
+      return;
+    }
     grid.draw_text(hint.take_top(1), "No tasks yet.", dim);
     match keymap.keys(KeymapGroup::Tasks, &Action::ShowAddTask) {
       Some(keys) => {
@@ -277,6 +282,35 @@ pub fn render_tasks(
         grid.draw_text(hint.take_top(1), "one.", dim);
       }
     }
+  }
+}
+
+/// At the bottom of the list, as many rows as it takes.
+fn draw_toast(
+  grid: &mut Grid,
+  inner: Rect,
+  toast: Option<&Toast>,
+  theme: &Theme,
+) {
+  let Some(toast) = toast else {
+    return;
+  };
+  let lines = wrap(&toast.text, inner.width.saturating_sub(2));
+  let height = (lines.len() as u16).min(inner.height);
+  let area = Rect {
+    y: inner.bottom().saturating_sub(height),
+    height,
+    ..inner
+  };
+  let (fg, bg) = if toast.error {
+    (theme.block.alert, theme.block.alert_bg)
+  } else {
+    (theme.block.text, theme.block.selected_bg)
+  };
+  let style = Style::default().bg(bg.into()).fg(fg.into());
+  grid.fill_area(area, ' ', style);
+  for (row, line) in area.inner((0, 1)).rows().zip(&lines) {
+    grid.draw_text(row, line, style);
   }
 }
 
@@ -409,22 +443,24 @@ mod tests {
     (wanted, live): (bool, bool),
   ) -> (String, Rgb) {
     let task = TaskView {
-      id: TaskId(1),
-      runner: RunnerId(1),
-      remote: TaskId(1),
-      label: None,
       path: Arc::new(TaskPath::new("api").unwrap()),
-      kind,
-      status,
-      wanted,
-      live,
-      spec: None,
-      changes: None,
-      base: None,
-      origin: None,
-      moved: false,
-      attention: false,
-      progress: None,
+      data: Arc::new(crate::console::task_view::TaskData {
+        id: TaskId(1),
+        runner: RunnerId(1),
+        remote: TaskId(1),
+        label: None,
+        kind,
+        status,
+        wanted,
+        live,
+        spec: None,
+        changes: None,
+        base: None,
+        origin: None,
+        moved: false,
+        attention: false,
+        progress: None,
+      }),
     };
     let (text, color) = task_status(&task, &Theme::dark().tasks);
     (text.trim().to_string(), color)
@@ -523,22 +559,24 @@ mod tests {
     let mut tree = TaskTree::new();
     tree.add(
       TaskView {
-        id: TaskId(1),
-        runner: RunnerId(1),
-        remote: TaskId(1),
-        label: None,
         path: Arc::new(TaskPath::new("web/api").unwrap()),
-        kind: TaskKind::Service,
-        status: TaskState::Ready,
-        wanted: true,
-        live: true,
-        spec: None,
-        changes: None,
-        base: None,
-        origin: None,
-        moved: false,
-        attention: false,
-        progress: None,
+        data: Arc::new(crate::console::task_view::TaskData {
+          id: TaskId(1),
+          runner: RunnerId(1),
+          remote: TaskId(1),
+          label: None,
+          kind: TaskKind::Service,
+          status: TaskState::Ready,
+          wanted: true,
+          live: true,
+          spec: None,
+          changes: None,
+          base: None,
+          origin: None,
+          moved: false,
+          attention: false,
+          progress: None,
+        }),
       },
       None,
     );
@@ -549,14 +587,15 @@ mod tests {
     let theme = Theme::dark();
     let mut state = State {
       tabs: {
-        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        let mut tabs = crate::console::tabs::Tabs::new(
+          crate::console::tabs::Listing::One(RunnerId(1)),
+        );
         tabs.current_mut().tasks = tree;
         tabs.current_mut().scope = Scope::Tasks;
         tabs
       },
       hide_keymap_window: true,
       pending: Default::default(),
-      quitting: false,
       header: Default::default(),
       hover: None,
       toast: None,
@@ -625,22 +664,24 @@ mod tests {
     let mut tree = TaskTree::new();
     tree.add(
       TaskView {
-        id: TaskId(1),
-        runner: RunnerId(1),
-        remote: TaskId(1),
-        label: None,
         path: Arc::new(TaskPath::new("api").unwrap()),
-        kind: TaskKind::Service,
-        status: TaskState::Ready,
-        wanted: true,
-        live: true,
-        spec: None,
-        changes: None,
-        base: None,
-        origin: None,
-        moved: false,
-        attention: false,
-        progress: Some(Progress::Normal(42)),
+        data: Arc::new(crate::console::task_view::TaskData {
+          id: TaskId(1),
+          runner: RunnerId(1),
+          remote: TaskId(1),
+          label: None,
+          kind: TaskKind::Service,
+          status: TaskState::Ready,
+          wanted: true,
+          live: true,
+          spec: None,
+          changes: None,
+          base: None,
+          origin: None,
+          moved: false,
+          attention: false,
+          progress: Some(Progress::Normal(42)),
+        }),
       },
       None,
     );
@@ -650,14 +691,15 @@ mod tests {
     let theme = Theme::dark();
     let mut state = State {
       tabs: {
-        let mut tabs = crate::console::tabs::Tabs::new(Some(RunnerId(1)));
+        let mut tabs = crate::console::tabs::Tabs::new(
+          crate::console::tabs::Listing::One(RunnerId(1)),
+        );
         tabs.current_mut().tasks = tree;
         tabs.current_mut().scope = Scope::Tasks;
         tabs
       },
       hide_keymap_window: true,
       pending: Default::default(),
-      quitting: false,
       header: Default::default(),
       hover: None,
       toast: None,

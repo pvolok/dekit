@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::command::Command;
 use crate::console::{
-  action::Action,
+  action::{Action, RunnerTab},
   modal::{
     config_error::ConfigErrorModal,
     menu::{MenuItem, MenuModal},
@@ -115,6 +115,14 @@ impl App {
     });
   }
 
+  /// Closes the modal. When the focus moved under it, input pauses.
+  pub(super) fn close_modal(&mut self) {
+    self.modal = None;
+    if let Some(paused) = self.pause_after.take() {
+      self.open(Box::new(paused));
+    }
+  }
+
   /// Shows a modal in place of any other.
   pub(super) fn open(&mut self, modal: Box<dyn Modal>) {
     self.modal = Some(modal);
@@ -156,16 +164,23 @@ impl App {
   }
 
   /// How the commands modal `issuer` issued went: to it while it is open,
-  /// as a toast otherwise. A task it added is listed by now, and selected.
-  fn issued(
+  /// as a toast otherwise. A task it added to `runner` is selected where
+  /// that is shown.
+  pub(super) fn issued(
     &mut self,
     issuer: u64,
+    runner: RunnerId,
     result: Result<(), IssueError>,
-    added: Vec<String>,
+    added: Option<String>,
   ) {
-    if self.modal_seq == issuer {
-      for path in added {
-        self.state.tab_mut().tasks.select_path(&path);
+    if self.modal_seq == issuer
+      && let Some(runner) = self.runners.iter().find(|r| r.id == runner)
+      && let tab = self.state.tab_mut()
+      && tab.shows(runner.id)
+    {
+      let path = added.and_then(|p| super::list_path(runner.prefix(tab), &p));
+      if let Some(path) = path {
+        tab.tasks.select_listed(path);
       }
     }
     match self.modal_at(issuer) {
@@ -188,19 +203,23 @@ impl App {
       .or_else(|| self.focused().map(|runner| runner.id));
     match result {
       ModalResult::Keep => (),
-      ModalResult::Close => self.modal = None,
+      ModalResult::Close => self.close_modal(),
       ModalResult::CloseWith(text) => {
-        self.modal = None;
+        self.close_modal();
         self.toast(text, false);
       }
       ModalResult::Update(step) => self.update_step(step),
       ModalResult::Run(action) => {
-        self.modal = None;
+        self.close_modal();
         // A pending project switch can finish while Quit is open.
         if matches!(action, Action::Quit | Action::Down)
           && runner != self.focused().map(|r| r.id)
         {
           return;
+        }
+        // For the runner it was opened for, whatever is in focus by now.
+        if let (Action::Command { command }, Some(runner)) = (&action, runner) {
+          return self.issue_on(runner, (**command).clone());
         }
         self.handle_action(action);
       }
@@ -210,19 +229,19 @@ impl App {
         }
       }
       ModalResult::ApplyReload(plan) => {
-        self.modal = None;
+        self.close_modal();
         if let Some(runner) = runner {
           self.apply_reload(runner, *plan);
         }
       }
       ModalResult::ShowSave => {
-        self.modal = None;
+        self.close_modal();
         if let Some(runner) = runner {
           self.show_save(runner);
         }
       }
       ModalResult::Save(plan) => {
-        self.modal = None;
+        self.close_modal();
         if let Some(runner) = runner {
           self.save(runner, plan);
         }
@@ -276,14 +295,9 @@ impl App {
     let Some(link) = self.runner(runner).map(|r| r.link.clone()) else {
       return;
     };
-    let name = self
-      .runner(runner)
-      .filter(|_| self.state.tab().project.is_none())
-      .map(|r| r.name.clone())
-      .unwrap_or_default();
     let issuer = self.modal_seq;
     self.spawn(async move {
-      let mut added = Vec::new();
+      let mut added = None;
       let mut result = Ok(());
       for (done, command) in commands.iter().enumerate() {
         let request = RpcRequest::Command(command.clone());
@@ -299,12 +313,11 @@ impl App {
         };
         if let Some(target) = made
           && let Ok(key) = target.key()
-          && let Some(path) = super::list_path(&name, key.path.as_str())
         {
-          added.push(path.to_string());
+          added = Some(key.path.to_string());
         }
       }
-      move |app: &mut App| app.issued(issuer, result, added)
+      move |app: &mut App| app.issued(issuer, runner, result, added)
     });
   }
 
@@ -354,7 +367,7 @@ impl App {
 
   pub(super) fn show_add_task(&mut self) {
     let Some(runner) = self.focused().map(|runner| runner.id) else {
-      return;
+      return self.toast("Open a project first.", false);
     };
     let (group, after) = match self.state.tab().tasks.selected() {
       Some((path, Node::Group(_))) => {
@@ -554,7 +567,7 @@ impl App {
           },
         ];
         if of_runner {
-          if self.has_project() {
+          if self.project_in_focus() {
             items.push(item(CONFIG_ITEM, Action::ShowReload));
             items.push(item(SAVE_ITEM, Action::ShowSave));
           }
@@ -571,9 +584,17 @@ impl App {
         }
         (format!("{path}/"), items)
       }
+      None if self.focused().is_none() => {
+        let pick = |tab| Action::ShowRunnerSelect { tab };
+        let items = vec![
+          item("Open project", pick(RunnerTab::Open)),
+          item("Switch project", pick(RunnerTab::Switch)),
+        ];
+        ("projects".to_string(), items)
+      }
       None => {
         let mut items = vec![item("Add a task…", Action::ShowAddTask)];
-        if self.has_project() {
+        if self.project_in_focus() {
           items.push(item(CONFIG_ITEM, Action::ShowReload));
           items.push(item(SAVE_ITEM, Action::ShowSave));
         }
@@ -859,7 +880,7 @@ impl App {
       std::cmp::Ordering::Equal => return None,
     };
     // The shallowest a drop goes: into its runner's group.
-    let floor = usize::from(self.state.tab().project.is_none());
+    let floor = usize::from(self.state.tab().all_projects());
     let drop = match after_row {
       None => Drop {
         parent: TaskPath::root(),
